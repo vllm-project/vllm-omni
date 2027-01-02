@@ -19,6 +19,7 @@ from tests.model_executor.models.fish_speech.fast_ar_loader import (
 )
 from vllm_omni.config.stage_config import load_deploy_config
 from vllm_omni.model_executor.models.fish_speech import fish_speech_fast_ar
+from vllm_omni.model_executor.models.fish_speech.fish_speech_slow_ar import FishSpeechSlowARForConditionalGeneration
 from vllm_omni.model_executor.models.fish_speech.fused_fast_ar import FusedFastAR, _check_logits
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -107,6 +108,8 @@ def test_switch_off_builds_nothing(supported, warnings_logged, options):
     finalize_model_weights(fast_ar)
     assert fast_ar._fused is None
     assert warnings_logged == []
+    talker = SimpleNamespace(fast_ar=fast_ar)
+    assert not FishSpeechSlowARForConditionalGeneration.mtp_accepts_per_row_generators.fget(talker)
 
 
 def test_supported_model_builds_with_the_scheduler_capacity(supported, warnings_logged):

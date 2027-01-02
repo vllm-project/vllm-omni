@@ -171,30 +171,19 @@ def test_captured_graph_uses_reloaded_weights(fast_ar):
     assert float((after.float() - before.float()).abs().mean()) > 0.1
 
 
-def test_seeded_rows_do_not_depend_on_their_batch(fast_ar, monkeypatch):
-    """In batch invariant mode a seed gives the same frames alone, at any place of a batch and after others left it."""
+def test_seeded_batch_invariance(fast_ar, monkeypatch):
+    """Called as the runner calls it: a seed gives the same codes alone, at any place of a batch and when others left."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    everyone = list(range(MAX_BATCH))
-    frames = [(everyone, 51), (everyone[::-1], 52), (everyone[1::2], 53)]
-
-    def seeded():
-        return [torch.Generator(device=DEV).manual_seed(seed) for seed in everyone]
-
-    together, alone = seeded(), seeded()
-    for rows, seed in frames:
-        hid, sem, _ = _inputs(MAX_BATCH, seed=seed)
-        batch = fast_ar(hid[rows], sem[rows] + 1000, generators=[together[row] for row in rows], **SAMPLING)
-        single = [fast_ar(hid[[row]], sem[[row]] + 1000, generator=alone[row], **SAMPLING) for row in rows]
-        assert torch.equal(batch, torch.cat(single))
-
-
-@torch.inference_mode()
-def test_talker_mtp_takes_one_generator_per_row(fast_ar):
-    """The runner then keeps seeded requests in one call, instead of one call for each."""
     model = _talker(fast_ar)
     assert model.mtp_accepts_per_row_generators
-    hid, sem, _ = _inputs(2, seed=61)
-    generators = [torch.Generator(device=DEV).manual_seed(seed) for seed in (3, 4)]
-    _, codes = model.talker_mtp(sem + 1000, hid, hid, hid, generators=generators)
-    generators = [torch.Generator(device=DEV).manual_seed(seed) for seed in (3, 4)]
-    assert torch.equal(codes, fast_ar._fused.run(hid, sem, generator=generators, **SAMPLING))
+    everyone = list(range(MAX_BATCH))
+    together, alone = ([torch.Generator(device=DEV).manual_seed(seed) for seed in everyone] for _ in range(2))
+
+    def predict(rows, seed, **noise):
+        hid, sem, _ = _inputs(MAX_BATCH, seed=seed)
+        return model.talker_mtp(sem[rows] + 1000, hid[rows], hid[rows], hid[rows], **noise)[1]
+
+    for seed, rows in enumerate((everyone, everyone[::-1], everyone[1::2], [5, 3])):
+        batch = predict(rows, seed, generators=[together[row] for row in rows])
+        assert torch.equal(batch, torch.cat([predict([row], seed, generator=alone[row]) for row in rows]))
+    assert torch.equal(predict([3], 4, generator=together[3]), predict([3], 4, generator=alone[3]))

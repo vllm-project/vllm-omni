@@ -463,14 +463,14 @@ class FusedFastAR:
         batch = int(slow_ar_hidden.shape[0])
         codes = torch.empty(batch, self.groups, device=self.device, dtype=torch.long)
         codes[:, 0] = semantic_code
-        per_row = isinstance(generator, Sequence)
-        shape = (1 if per_row else batch, self.groups - 1, self.RESIDUAL_CODEBOOK_SIZE)
-        uniforms = torch.cat(
-            [
-                torch.rand(shape, device=self.device, dtype=torch.float32, generator=gen)
-                for gen in (generator if per_row else [generator])
-            ]
+        uniforms = torch.empty(
+            batch, self.groups - 1, self.RESIDUAL_CODEBOOK_SIZE, device=self.device, dtype=torch.float32
         )
+        if isinstance(generator, Sequence):
+            for row, gen in zip(uniforms, generator, strict=True):
+                row.uniform_(generator=gen)
+        else:
+            uniforms.uniform_(generator=generator)
         step_logits = []
         x = self._first_rows(slow_ar_hidden, semantic_code)
         h = self._pass(x, batch, 2, 0).reshape(batch, 2, self.hidden)[:, 1]
