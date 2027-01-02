@@ -347,6 +347,9 @@ class HostUnit(Protocol):
 class HostStorage(Protocol):
     """Host-side storage: private memory, shared mappings or rank shards."""
 
+    def logical_view(self, tensor_key: str) -> torch.Tensor:
+        """Borrow the complete sealed tensor until close. Treat the view as read-only."""
+
     def view(self, tensor_key: str) -> torch.Tensor:
         """Write target (or read-only view) for a tensor key."""
 

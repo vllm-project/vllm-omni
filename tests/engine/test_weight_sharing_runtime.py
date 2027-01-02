@@ -257,6 +257,8 @@ def test_runtime_shutdown_does_not_bypass_unconfirmed_consumer_exit(host, mocker
 
 def test_dead_shared_rank_escalates_instead_of_independent_eviction(host, mocker):
     orchestrator = object.__new__(Orchestrator)
+    orchestrator._stage_replica_weight_memory = {}
+    orchestrator._prom_metrics = None
     group = SharingRuntime(host.plan, host)
     group.state = "READY"
     orchestrator.weight_sharing = group

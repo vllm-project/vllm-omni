@@ -200,8 +200,9 @@ def build_stage_runtime_overrides(
         result[key] = value
 
     # Stage-scoped inputs take precedence regardless of their insertion order.
-    result.update(stage_overrides)
-    return result
+    from vllm_omni.diffusion.weight_management.policy import merge_offload_pair
+
+    return merge_offload_pair(result, stage_overrides)
 
 
 def normalize_pipeline_cli_overrides(
@@ -341,6 +342,39 @@ def reconcile_diffusion_attention_overrides(
                 engine_args.pop("diffusion_attention_config")
     if runtime_overrides.get("diffusion_attention_config") is not None:
         engine_args.pop("diffusion_attention_backend", None)
+
+
+_OFFLOAD_KEYS = ("diffusion_offload", "diffusion_offload_policy")
+
+
+def reconcile_diffusion_offload_overrides(
+    engine_args: dict[str, Any],
+    runtime_overrides: Mapping[str, Any],
+) -> None:
+    """Clear lower policy choices before applying explicit runtime overrides.
+
+    Mutates only the two policy keys in engine_args and raises ConfigError for
+    a same-source preset/custom pair. Other runtime fields remain caller-owned.
+    """
+    from vllm_omni.diffusion.weight_management.policy import merge_offload_pair
+
+    merged = merge_offload_pair(engine_args, runtime_overrides)
+    for key in _OFFLOAD_KEYS:
+        engine_args.pop(key, None)
+        if key in merged:
+            engine_args[key] = merged[key]
+
+
+def _promote_diffusion_offload_extras(engine_args: dict[str, Any], engine_extras: dict[str, Any]) -> None:
+    """Move the resolved policy pair from legacy extras into engine_args.
+
+    Explicit engine_args take precedence. Both mappings are mutated only for
+    the pair; same-source conflicts raise ConfigError through the shared merger.
+    """
+    reconcile_diffusion_offload_overrides(engine_extras, engine_args)
+    for key in _OFFLOAD_KEYS:
+        if key in engine_extras:
+            engine_args[key] = engine_extras.pop(key)
 
 
 class StageType(str, Enum):
@@ -861,6 +895,11 @@ class StageDeployConfig:
 
     # Runtime optimizations used by diffusion loading/execution.
     weight_backend: str | None = None
+    diffusion_offload: str | None = None
+    diffusion_offload_policy: Mapping[str, Any] | str | None = None
+    host_registration_limit_gib: float | None = None
+    max_lora_rank: int | None = None
+    pin_cpu_memory: bool | None = None
     hsdp_weight_load_strategy: str | None = None
     enable_multithread_weight_load: bool | None = None
     enable_broadcast_weight_load: bool | None = None
@@ -901,6 +940,10 @@ class StageDeployConfig:
     def __post_init__(self) -> None:
         _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
         _normalize_stage_engine_fields(self)
+        policy_values = {key: getattr(self, key) for key in _OFFLOAD_KEYS if getattr(self, key) is not None}
+        _promote_diffusion_offload_extras(policy_values, self.engine_extras)
+        for key, value in policy_values.items():
+            setattr(self, key, value)
 
 
 def _validate_gpu_memory_utilization_mapping(utilization: Any, *, stage_id: int) -> None:
@@ -1212,7 +1255,11 @@ def deploy_runtime_override_keys() -> frozenset[str]:
 
 
 def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
-    """Parse a single stage entry from deploy YAML into StageDeployConfig."""
+    """Return typed stage deployment values with nested engine_args precedence.
+
+    Policy choices replace the lower pair atomically; a same-source pair raises
+    ConfigError. Other nested dictionaries retain recursive merging.
+    """
     # Get the non-reserved keys for this stage
     flat_args = {k: v for k, v in stage_data.items() if k not in _STAGE_RESERVED_KEYS}
     explicit_engine_extras = dict(stage_data.get("engine_extras") or {})
@@ -1221,8 +1268,12 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
     num_replicas = runtime_cfg.get("num_replicas", stage_data.get("num_replicas", 1))
     env = runtime_cfg.get("env", stage_data.get("env"))
 
+    _promote_diffusion_offload_extras(flat_args, explicit_engine_extras)
     if "engine_args" in stage_data:
+        reconcile_diffusion_offload_overrides(flat_args, stage_data["engine_args"])
         for k, v in stage_data["engine_args"].items():
+            if k in _OFFLOAD_KEYS:
+                continue
             existing = flat_args.get(k)
             # An explicit engine config replaces a platform selector wholesale.
             if k == "compilation_config" and isinstance(existing, dict) and "default" in existing:
@@ -1267,11 +1318,17 @@ _DEPLOY_DEEP_MERGE_KEYS = frozenset({"speech_cache"})
 
 
 def _merge_config_fields(base: dict, overlay: dict, *, deep_merge_keys: frozenset[str]) -> dict:
-    """Recursively merge selected fields; overlay replaces all other fields."""
+    """Return merged sources, recursing only into deep_merge_keys.
+
+    Policy choices replace the lower pair and documents replace whole values.
+    Same-source preset/custom pairs raise ConfigError; inputs are not mutated.
+    """
     base_nested = {k: v for k, v in base.items() if k in deep_merge_keys}
     overlay_nested = {k: v for k, v in overlay.items() if k in deep_merge_keys}
     merged_nested = _get_recursively_merged_dict(original=base_nested, update=overlay_nested)
-    return {**base, **overlay, **merged_nested}
+    from vllm_omni.diffusion.weight_management.policy import merge_offload_pair
+
+    return {**merge_offload_pair(base, overlay), **merged_nested}
 
 
 def _deep_merge_stage(base: dict, overlay: dict) -> dict:
@@ -1301,10 +1358,17 @@ def _merge_platform_stage(base: dict, overlay: dict) -> dict:
 
 
 def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
-    """Recursively merge two dicts, returning a new dict."""
-    merged = original.copy()
+    """Return a recursive overlay, replacing offload policy documents as a whole.
+
+    Neither input is mutated. Same-source preset/custom pairs raise ConfigError.
+    """
+    from vllm_omni.diffusion.weight_management.policy import merge_offload_pair
+
+    merged = merge_offload_pair(original, update)
     for k, update_v in update.items():
-        orig_v = merged.get(k)
+        orig_v = original.get(k)
+        if k in _OFFLOAD_KEYS:
+            continue
         if isinstance(orig_v, dict) and isinstance(update_v, dict):
             merged[k] = _get_recursively_merged_dict(orig_v, update_v)
         else:
@@ -1597,9 +1661,15 @@ def _extract_platform_overrides(ps: dict[str, Any]) -> PlatformOverrides:
         runtime_cfg = ps.get("runtime", {})
         if "num_replicas" in runtime_cfg:
             overrides["num_replicas"] = runtime_cfg["num_replicas"]
-        return PlatformOverrides(overrides, runtime_cfg.get("devices"), runtime_cfg.get("env"))
-    overrides = {k: v for k, v in ps.items() if k not in ("stage_id", "devices", "env")}
-    return PlatformOverrides(overrides, ps.get("devices"), ps.get("env"))
+        result = PlatformOverrides(overrides, runtime_cfg.get("devices"), runtime_cfg.get("env"))
+    else:
+        overrides = {k: v for k, v in ps.items() if k not in ("stage_id", "devices", "env")}
+        result = PlatformOverrides(overrides, ps.get("devices"), ps.get("env"))
+    if "engine_extras" in overrides:
+        extras = dict(overrides["engine_extras"])
+        _promote_diffusion_offload_extras(overrides, extras)
+        overrides["engine_extras"] = extras
+    return result
 
 
 # Engine-default (neutral) values for sampling params a v2 stage may list as
@@ -1696,7 +1766,11 @@ def _apply_platform_overrides(
     cli_overrides: dict[str, Any] | None = None,
     allow_auto_lingbot_profile: bool = True,
 ) -> DeployConfig:
-    """Merge platform-specific overrides into deploy config."""
+    """Apply selected platform overrides to deploy and return the mutated config.
+
+    Policy choices replace lower values atomically. Same-source preset/custom
+    pairs raise ConfigError; invalid platform settings raise ValueError.
+    """
     if platform is None:
         from vllm_omni.platforms import current_omni_platform
 
@@ -1773,7 +1847,13 @@ def _apply_platform_overrides(
         for key in ("attention_backend", "moe_backend", "linear_backend"):
             if key in po.overrides:
                 base.engine_extras.pop(key, None)
+        policy_values = {key: getattr(base, key) for key in _OFFLOAD_KEYS}
+        reconcile_diffusion_offload_overrides(policy_values, po.overrides)
+        for key in _OFFLOAD_KEYS:
+            setattr(base, key, policy_values.get(key))
         for key, val in po.overrides.items():
+            if key in _OFFLOAD_KEYS:
+                continue
             if hasattr(base, key):
                 # Deep-merge dict-valued fields listed in _DEEP_MERGE_KEYS so
                 # platform overlays don't silently clobber sibling keys (e.g.
@@ -2210,7 +2290,11 @@ def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployCon
 
 
 def merge_stage_engine_override(key: str, existing: Any, value: Any) -> Any:
-    if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
+    if (
+        key not in {"omni_kv_config", "diffusion_offload_policy"}
+        and isinstance(existing, dict)
+        and isinstance(value, Mapping)
+    ):
         if key != "speculative_config" or "method" not in value or value.get("method") == existing.get("method"):
             return _get_recursively_merged_dict(existing, dict(value))
     return value
@@ -2333,7 +2417,11 @@ class StageConfig:
     engine_args_validator: Callable[[str, Mapping[str, Any]], None] | None = None
 
     def to_omegaconf(self) -> Any:
-        """TODO(@lishunyang12): remove once engine consumes ResolvedStageConfig directly."""
+        """Return the legacy runtime view with runtime overrides above YAML.
+
+        Diffusion policy choices replace lower sources as a whole. Same-source
+        preset/custom pairs raise ConfigError before the view is constructed.
+        """
         # Start with YAML engine_args defaults
         engine_args: dict[str, Any] = dict(self.yaml_engine_args)
         runtime_overrides = dict(self.runtime_overrides)
@@ -2356,6 +2444,7 @@ class StageConfig:
         if StageType(self.stage_type) == StageType.DIFFUSION:
             _apply_diffusion_parallel_runtime_overrides(engine_args, runtime_overrides)
             reconcile_diffusion_attention_overrides(engine_args, runtime_overrides)
+            reconcile_diffusion_offload_overrides(engine_args, runtime_overrides)
 
         # CLI overrides take precedence over YAML defaults. Most dict-valued
         # overrides are deep-merged so a partial CLI dict (e.g. --no-guardrails

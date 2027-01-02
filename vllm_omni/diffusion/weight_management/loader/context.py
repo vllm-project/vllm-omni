@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """StructureContext owns process-wide meta construction patches and their lifetime.
 
-Payload traps remain active after construction patches are removed by seal().
+Construction declarations live here until Loader closes the context. Payload
+traps remain active after construction patches are removed by seal().
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from collections.abc import Callable
 from functools import wraps
 from threading import Lock
 from types import TracebackType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 from torch import nn
@@ -22,6 +23,11 @@ from vllm.model_executor.parameter import SharedWeightParameter
 from ..errors import ConstructionError, LifecycleError
 from ..parameter import copy_parameter_metadata
 from .trap import ReadTrap, Violation, reset_after_fork
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.model_loader.construct import WeightDeclaration
+
+    from .checkpoint import CheckpointMetadata
 
 _LOCK = Lock()
 _CURRENT: StructureContext | None = None
@@ -63,6 +69,8 @@ class StructureContext:
         self._entered = False
         self._originals: dict[str, object] = {}
         self.trap = ReadTrap(lambda: self.operation, lambda: self.phase == "CONSTRUCT")
+        self.declarations: dict[int, WeightDeclaration] = {}
+        self.checkpoint_metadata: list[CheckpointMetadata] = []
 
     def __enter__(self) -> StructureContext:
         """Claim the singleton and patch construction; reject repeated/live entry."""
@@ -174,6 +182,8 @@ class StructureContext:
             self._restore()
             self.trap.close()
         finally:
+            self.declarations.clear()
+            self.checkpoint_metadata.clear()
             self.phase = "CLOSED"
             with _LOCK:
                 if _CURRENT is self:

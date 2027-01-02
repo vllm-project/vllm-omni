@@ -1,94 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Frozen coexistence registry and allowlists for unified weight management (RFC 01-7).
+"""Registered weight backend selectors and frozen legacy allowlists."""
 
-Legacy inventories reflect main at 49b453de9 and the 01-3 through 01-6 dispatch sites.
-"""
-
-from __future__ import annotations
-
-from dataclasses import dataclass
-
-
-@dataclass(frozen=True)
-class CoexistenceRow:
-    row_id: str
-    title: str
-    carrier: str
-    legacy_removal: str
-
-
-ROWS: tuple[CoexistenceRow, ...] = (
-    CoexistenceRow(
-        "C01", "MAGI-2 offload checks, staged components, memory window", "04", "Remove legacy offload branches"
-    ),
-    CoexistenceRow(
-        "C02", "MAGI-2 MoE rebinding W_gate/W_up and merged W13 structure", "02", "Remove legacy MoE rebinding"
-    ),
-    CoexistenceRow(
-        "C03", "MiniMax H3 SM120 AdaLN defaults and upscaler transfers", "04", "Remove legacy upscaler transfers"
-    ),
-    CoexistenceRow("C04", "MiniMax H3 AdaLN sidecar nonpersistent buffers", "02", "Remove legacy sidecar loader"),
-    CoexistenceRow(
-        "C05", "MiniMax H3 video VAE device lookup and float32 cast", "02", "Remove legacy VAE constructor cast"
-    ),
-    CoexistenceRow(
-        "C06", "MiniMax H3 multiple-output CPU staging", "04", "Remove legacy _offload_model_cpu_stage_output"
-    ),
-    CoexistenceRow("C07", "Exact-projection and AdaLN cache signatures", "04", "Remove legacy signature branches"),
-    CoexistenceRow("C08", "LingBot-Video offload_vae_during_denoise", "04", "Remove legacy VAE offload branch"),
-    CoexistenceRow("C09", "SANA-WM request-time _ensure_*", "02", "Remove legacy _ensure_* calls"),
-    CoexistenceRow(
-        "C10", "HunyuanImage3 scattered-module .to(device) in load_weights", "02", "Remove legacy .to(device) calls"
-    ),
-    CoexistenceRow("C11", "Kandinsky6 self.device", "02", "Remove legacy device lookup"),
-    CoexistenceRow("C12", "Model CUDA graph gating via fully_resident", "04", "Remove legacy offload graph guards"),
-    CoexistenceRow("C13", "Wan VAE tensor.data= restoration", "02", "Remove legacy tensor.data= restoration"),
-    CoexistenceRow("C14", "Cosmos3 mixed-precision NVFP4 lookup tables", "04", "Remove legacy NVFP4 offload handling"),
-    CoexistenceRow(
-        "C15", "LTX2 vocoder .float() round trips on mps/xpu/cpu", "02", "Remove legacy vocoder round trips"
-    ),
-    CoexistenceRow(
-        "C16", "Post-commit PEFT wrapping and distilled-LoRA fusion", "02", "Remove legacy LoRA fusion/wrapping"
-    ),
-    CoexistenceRow("C17", "Runner gradient mode and execution scope", "04", "Remove legacy runner no_grad branch"),
-    CoexistenceRow(
-        "C18", "DiffusersAdapterPipeline _raise_unsupported_features", "02", "Remove legacy offload_config refusal"
-    ),
-    CoexistenceRow(
-        "C19", "DreamZero extension VAE decode RPC execution scope", "04", "Remove legacy extension wrapper branch"
-    ),
-    CoexistenceRow(
-        "D01",
-        "OmniDiffusionConfig.__post_init__ checks and skipped legacy materialization",
-        "01",
-        "Remove legacy materialize_legacy_offload_flags branch in OmniDiffusionConfig.__post_init__",
-    ),
-    CoexistenceRow(
-        "D02",
-        "resolve_offload and materialize_legacy_offload_flags unified branches",
-        "01",
-        "Delete legacy offloader/config.py with legacy backends",
-    ),
-    CoexistenceRow(
-        "D03",
-        "DiffusionModelRunner.load_model unified dispatch",
-        "01",
-        "Remove legacy DiffusersPipelineLoader/enable_offload_backend branch in DiffusionModelRunner.load_model",
-    ),
-    CoexistenceRow(
-        "D04",
-        "DiffusionWorker lifecycle unified dispatch (load/shutdown/sleep/wake)",
-        "01",
-        "Remove legacy memory pool and offload_backend shutdown branches in DiffusionWorker",
-    ),
-    CoexistenceRow(
-        "D05",
-        "CustomPipelineWorkerExtension.re_init_pipeline unified cleanup",
-        "01",
-        "Remove legacy del model_runner.pipeline branch in CustomPipelineWorkerExtension.re_init_pipeline",
-    ),
-)
+SELECTOR_CALL_LIMITS: dict[str, int] = {
+    "vllm_omni/config/omni_config.py::_DiffusionConfigProjection.__post_init__": 1,
+    "vllm_omni/config/omni_config.py::_DiffusionConfigProjection.from_kwargs": 1,
+    "vllm_omni/diffusion/cache/exact_projection_cache.py::ExactProjectionCache._cache_signature": 1,
+    "vllm_omni/diffusion/compile.py::compile_callable": 1,
+    "vllm_omni/diffusion/compile.py::compile_module_forward": 1,
+    "vllm_omni/diffusion/compile.py::regionally_compile": 1,
+    "vllm_omni/diffusion/compile.py::resolve_compile_mode": 1,
+    "vllm_omni/diffusion/data.py::OmniDiffusionConfig.__post_init__": 3,
+    "vllm_omni/diffusion/data.py::OmniDiffusionConfig.enrich_config": 1,
+    "vllm_omni/diffusion/executor/abstract.py::DiffusionExecutor.needs_weight_cleanup": 1,
+    "vllm_omni/diffusion/executor/ray_executor.py::RayDiffusionWorkerWrapper.execute_rpc": 1,
+    "vllm_omni/diffusion/executor/uniproc_executor.py::UniProcDiffusionExecutor._device_is_usable": 1,
+    "vllm_omni/diffusion/inline_stage_diffusion_client.py"
+    "::InlineStageDiffusionClient._schedule_weight_memory_collection": 1,
+    "vllm_omni/diffusion/models/diffusers_adapter/pipeline_diffusers_adapter.py"
+    "::DiffusersAdapterPipeline._raise_unsupported_features": 1,
+    "vllm_omni/diffusion/models/utils.py::create_transformers_model": 1,
+    "vllm_omni/diffusion/models/utils.py::create_transformers_model_with_vllm_linears": 1,
+    "vllm_omni/diffusion/offloader/config.py::materialize_legacy_offload_flags": 1,
+    "vllm_omni/diffusion/offloader/config.py::resolve_offload": 1,
+    "vllm_omni/diffusion/registry.py::_apply_sequence_parallel_if_enabled": 1,
+    "vllm_omni/diffusion/registry.py::initialize_model": 1,
+    "vllm_omni/diffusion/stage_diffusion_proc.py::StageDiffusionProc._run_loop": 1,
+    "vllm_omni/diffusion/weight_management/components.py::catalog": 1,
+    "vllm_omni/diffusion/weight_management/components.py::component_paths": 1,
+    "vllm_omni/diffusion/weight_management/components.py::fully_resident": 1,
+    "vllm_omni/diffusion/weight_management/components.py::lora_target_paths": 1,
+    "vllm_omni/diffusion/weight_management/components.py::repeated_block_paths": 1,
+    "vllm_omni/diffusion/weight_management/components.py::using_unified_weights": 1,
+    "vllm_omni/diffusion/weight_management/startup.py::require_healthy_weight_process": 1,
+    "vllm_omni/diffusion/worker/diffusion_model_runner.py::DiffusionModelRunner._weight_execution": 1,
+    "vllm_omni/diffusion/worker/diffusion_model_runner.py::DiffusionModelRunner.load_model": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::CustomPipelineWorkerExtension.re_init_pipeline": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._require_dynamic_lora": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._sleep": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker._wake_up": 2,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.init_lora_manager": 2,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.load_model": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.shutdown": 2,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::DiffusionWorker.weight_memory_report": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::WorkerProc._request_chunk_transport": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::WorkerProc.worker_main": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::WorkerWrapperBase.execute_method": 1,
+    "vllm_omni/diffusion/worker/diffusion_worker.py::_cleanup_after_execution_error": 1,
+}
 
 OFFLOADER_IMPORT_ALLOWLIST: frozenset[str] = frozenset(
     {

@@ -16,6 +16,7 @@ import torch
 from ..errors import AllocationError, FinalizeError, LifecycleError, WriteError
 from ..observability import log_event
 from . import forksafe
+from .checkpoint_storage import CheckpointStorage
 from .election import ElectionRecord, ElectionResources, connect_peer
 from .layout import HostLayout, LocalFileLayout
 from .local_storage import (
@@ -87,12 +88,16 @@ class CompositeHostStorage(Storage):
         self._files: dict[str, _SharedFile] = {}
         self._ranges: dict[str, MemoryRange] = {}
         self._private: PrivateHostStorage | None = None
+        self._checkpoint: CheckpointStorage | None = None
         self._shards: ShardHostStorage | None = None
         self._shard_names = frozenset(t.name for c in layout.sharded for t in c.tensors)
         self._owned = frozenset(
             name for name, owner in owners.items() if owner == ctx.rank and self._role in ("coordinator", "producer")
         )
         try:
+            if layout.checkpoint:
+                self._checkpoint = CheckpointStorage(layout)
+                self._ranges.update(self._checkpoint.ranges)
             if self._role in ("none", "private"):
                 if layout.local_files:
                     self._private = PrivateHostStorage(layout)
@@ -240,12 +245,25 @@ class CompositeHostStorage(Storage):
     def view(self, tensor_key: str) -> torch.Tensor:
         """Return an owned writable tensor or a shape-correct no-op meta target."""
         self._require_writable()
+        if self._checkpoint is not None and tensor_key in self._checkpoint.ranges:
+            return self._checkpoint.target(tensor_key)
         if tensor_key in self._shard_names:
             assert self._shards is not None
             return self._shards.view(tensor_key)
         if self._private is not None:
             return self._private.view(tensor_key)
         return super().view(tensor_key)
+
+    def logical_view(self, tensor_key: str) -> torch.Tensor:
+        """Expose the complete mapped value, including rows executed by peer ranks."""
+        self._require("sealed", "logical views require sealed storage")
+        if self._checkpoint is not None and tensor_key in self._checkpoint.ranges:
+            return self._checkpoint.logical_view(tensor_key)
+        if tensor_key in self._shard_names:
+            raise LifecycleError("thin storage has no complete logical view")
+        if self._private is not None:
+            return self._private.logical_view(tensor_key)
+        return super().logical_view(tensor_key)
 
     def owned_interval(self, tensor_key: str) -> tuple[int, int] | None:
         """Delegate thin ownership without exposing mapping internals to Loader."""
@@ -258,6 +276,9 @@ class CompositeHostStorage(Storage):
     def note_written(self, tensor_key: str) -> None:
         """Record Loader-verified coverage without granting another owner's target."""
         self.view(tensor_key)
+        if self._checkpoint is not None and tensor_key in self._checkpoint.ranges:
+            self._checkpoint.note_written(tensor_key)
+            return
         if tensor_key in self._shard_names:
             assert self._shards is not None
             self._shards.note_written(tensor_key)
@@ -315,10 +336,14 @@ class CompositeHostStorage(Storage):
         assert self._resources is not None
         try:
             validate_host_names(self._layout, final_manifest)
+            if self._checkpoint is not None:
+                self._checkpoint.seal(final_manifest)
             if self._shards is not None:
                 self._shards.seal(final_manifest)
             if self._private is not None:
                 self._private.seal(final_manifest)
+                if self._checkpoint is not None:
+                    self._ranges.update(self._private.sealed_ranges())
             if self._role in ("none", "private"):
                 self._phase = "sealed"
                 return
@@ -367,11 +392,14 @@ class CompositeHostStorage(Storage):
                 raise LifecycleError("Unit mixes local and shard tensors")
             assert self._shards is not None
             return self._shards.ranges(unit)
-        if self._private is not None:
+        if self._private is not None and self._checkpoint is None:
             return self._private.ranges(unit)
         return merged_ranges(self._ranges, unit.tensors)
 
     def _release(self) -> None:
+        if self._checkpoint is not None:
+            self._checkpoint.close()
+            self._checkpoint = None
         if self._shards is not None:
             self._shards.close()
             self._shards = None

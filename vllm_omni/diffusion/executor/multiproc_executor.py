@@ -78,8 +78,7 @@ def _worker_platform_env(od_config: Any) -> Iterator[None]:
 _DEQUEUE_TIMEOUT_S = 5.0
 _DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
 _WORKER_SHUTDOWN_GRACE_S = 15.0
-# TorchNPU runtime finalization can outlast application-level worker cleanup.
-_NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
+_EXTENDED_WORKER_SHUTDOWN_GRACE_S = 60.0
 _WORKER_TERMINATE_GRACE_S = 5.0
 _WORKER_KILL_GRACE_S = 5.0
 _RESULT_PUMP_JOIN_TIMEOUT_S = 2.0
@@ -94,7 +93,12 @@ class _ExecutorShutdownCleaner:
     broadcast_mq: MessageQueue | None = None
     num_workers: int = 0
     processes: list[BaseProcess] | None = None
+    weight_cleanup: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    @property
+    def shutdown_grace_s(self) -> float:
+        return _EXTENDED_WORKER_SHUTDOWN_GRACE_S if self.weight_cleanup or current_omni_platform.is_npu() else 0.0
 
     def __call__(self) -> None:
         """Clean up background resources."""
@@ -120,9 +124,7 @@ class _ExecutorShutdownCleaner:
 
         if self.processes:
             alive = [proc for proc in self.processes if proc.is_alive()]
-            shutdown_grace = (
-                _NPU_WORKER_SHUTDOWN_GRACE_S if current_omni_platform.is_npu() else _WORKER_SHUTDOWN_GRACE_S
-            )
+            shutdown_grace = self.shutdown_grace_s or _WORKER_SHUTDOWN_GRACE_S
             for action, grace in (
                 (None, shutdown_grace),
                 ("terminate", _WORKER_TERMINATE_GRACE_S),
@@ -197,8 +199,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             broadcast_mq=self._broadcast_mq,
             num_workers=num_workers,
             processes=self._processes,
+            weight_cleanup=self.needs_weight_cleanup(self.od_config),
         )
         self._shutdown_cleaner: _ExecutorShutdownCleaner | None = shutdown_cleaner
+        self.shutdown_grace_s = shutdown_cleaner.shutdown_grace_s
         self._finalizer = weakref.finalize(self, shutdown_cleaner)
 
         try:

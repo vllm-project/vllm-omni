@@ -275,6 +275,7 @@ from vllm_omni.entrypoints.openai.video.segmentation.helpers import (
 from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.positronic import router as positronic_router
 from vllm_omni.entrypoints.serve import weight_transfer_api
+from vllm_omni.entrypoints.serve.metrics import mount_omni_metrics
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
 from vllm_omni.entrypoints.serve.profile.utils import (
@@ -479,6 +480,7 @@ async def omni_run_server_worker(
 
         # OMNI: Pass supported_tasks to build_app (required by upstream vLLM)
         app = build_openai_app(args, supported_tasks)
+        mount_omni_metrics(app)
         provider = getattr(getattr(engine_client, "engine", None), "tracer_provider", None)
         if provider is not None:
             from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor

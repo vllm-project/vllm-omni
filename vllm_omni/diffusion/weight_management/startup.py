@@ -107,6 +107,12 @@ def is_unified(config: object) -> bool:
 def execution_offload_facts(config: object) -> ExecutionOffloadFacts:
     """Return offload facts for legacy or unified configuration."""
     if is_unified(config):
+        from vllm_omni.diffusion.weight_management.policy import cached_policy
+
+        policy = cached_policy(config)
+        if policy is not None:
+            return policy.execution_facts()
+
         return ExecutionOffloadFacts(
             enabled=False,
             weight_collectives=False,
@@ -575,7 +581,10 @@ class _Startup:
     def build_structure(self) -> None:
         """Build a complete model catalog before planning any storage."""
         assert self.loader is not None
+        from vllm_omni.diffusion.attention.strategy import validate_pipeline_attention_strategy
+
         self.model, self.catalog = self.loader.build_structure()
+        validate_pipeline_attention_strategy(self.model, self.ctx.od_config)
         self.enter(LoadState.STRUCTURE_READY)
 
     def confirm_topology(self) -> None:
@@ -730,7 +739,24 @@ class _Startup:
         self.round("point3_commit")
 
     def compile_setup(self) -> None:
-        """Attempt postcommit compilation without failing eager service on setup errors."""
+        """Allow eager fallback only when no strategy requires compiled forwards."""
+        config = self.ctx.od_config
+        if getattr(getattr(config, "diffusion_attention_config", None), "strategy", None) is not None:
+            from vllm_omni.diffusion.attention.strategy import (
+                iter_attention_strategy_runners,
+                validate_compiled_attention_strategy,
+            )
+
+            if config.enforce_eager:
+                return
+            if not self.ctx.compile_enabled or hasattr(self.model, "setup_compile"):
+                raise ValueError("Attention strategies require the shared transformer compiler")
+            for _, runner in iter_attention_strategy_runners(self.model):
+                runner.compile(
+                    dynamic=config.diffusion_compile_dynamic, granularity=config.diffusion_compile_granularity
+                )
+            validate_compiled_attention_strategy(self.model)
+            return
         if not self.ctx.compile_enabled:
             return
         assert self.offloader is not None and self.model is not None and self.runtime is not None

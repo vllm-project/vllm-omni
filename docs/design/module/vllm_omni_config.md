@@ -106,11 +106,60 @@ parallel input is effective for a diffusion stage.
 
 ## Safe-change guide while deferred
 
+`OmniDiffusionConfig.deployment_id` is orchestration-owned runtime state.
+Constructor, `from_kwargs`, and YAML configuration cannot supply it. It is
+excluded from representation and equality, and retained by deepcopy and worker
+serialization. `_DIFFUSION_INTERNAL_FIELDS` classifies it alongside
+`ray_worker_env`; existing field enumeration and normalization remain unchanged.
+
+`OmniDiffusionConfig.weight_sharing` similarly holds the existing AR/DiT
+deployment's resolved `SharedWeightGroupConfig` after worker startup resolves it. Its default
+is `None`; constructor, normalized diffusion kwargs, and YAML cannot supply a
+sharing policy. It is excluded from representation, equality, and the diffusion
+projection, while deepcopy and worker serialization preserve attached state.
+This field does not configure the unified Host Weight Manager.
+
 Changes should trace every affected producer to its runtime consumer and test
 the structured pipeline, CLI, and deployment paths that are actually supported.
 For inherited vLLM fields, tests should separately cover constructor behavior
 and effective `EngineArgs` projection. Do not infer a stable contract from
 this placeholder page.
+
+## Diffusion policy transport
+
+Diffusion configuration carries raw `diffusion_offload_policy` mappings or JSON
+strings, optional `max_lora_rank`, `host_registration_limit_gib` (zero means
+unlimited), and the existing `pin_cpu_memory` control. CLI and deployment
+controls default to `None` so an unspecified flag preserves stage settings.
+The terminal registration limit defaults to zero. It rejects negative or
+nonfinite values and positive limits smaller than one byte.
+
+The preset and custom policy are one source choice. Specifying both in one
+source raises `ConfigError`. A higher source specifying either choice clears
+both lower choices; custom policy mappings replace whole values. This applies
+to platform overlays, nested YAML `engine_args`, global and stage-specific
+Python/CLI inputs, and both stage projection paths. Unrelated nested mappings
+retain their existing recursive merge behavior.
+
+`--diffusion-max-lora-rank` uses a separate CLI ingress name and normalizes to
+`max_lora_rank` only for diffusion stages. It does not change the inherited
+vLLM AR rank default or global AR LoRA routing. Mixed pipelines can set rank
+through explicit `stage_<id>_max_lora_rank` Python kwargs or stage overrides.
+Raw fields remain the serialization contract and are excluded from content
+identity. Terminal unified construction folds prompt-cache environment overrides
+after DP resolution, validates policy combinations, and caches an immutable,
+pickleable `OffloadPolicy | None`. Worker startup and execution facts consume
+that cache or reconstruct it from the raw fields without reading environment.
+Reconstructing a config after an override builds a fresh cache.
+
+Unified accepts all four presets, custom policies, and registration limits.
+Full compilation excludes nonempty offload policies. Migration diagnostics precede
+legacy host validators. Late checks reject pre-sharded HSDP with LoRA or explicit
+or detected quantization. Unified validates an explicit LoRA rank against the
+values supported by vLLM. The pipeline and loading path determine whether
+adapters can be changed at runtime.
+Legacy keeps its existing `none` compatibility, prompt-cache environment helper,
+and pinning precedence. Both pinning CLI flags write the existing field.
 
 ## Promotion gate
 

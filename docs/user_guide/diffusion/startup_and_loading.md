@@ -1,5 +1,29 @@
 # Diffusion Startup and Loading
 
+## Unified startup
+
+Supported pipelines can opt into
+[unified weight management](cpu_offload.md#unified-weight-management).
+Startup plans placement before loading weights. Workers within a deployment
+automatically share eligible local host storage when their layouts and host
+identities match. Different MoE shards can prevent sharing. Pinning controls
+transfers independently of sharing.
+
+| Startup event | What to check |
+| --- | --- |
+| `policy` | Effective offload selection, source and registration budget |
+| `component_plan` | Mode, transfer method and device residency for each component |
+| `host_share` | Whether the worker writes, maps or privately stores host weights |
+| `unit_transfer` | Registered or staged transfer and the reason for staging |
+| `startup_summary` | Host storage, registered ranges, staging, device slots and startup time |
+
+Registered ranges overlap host storage. Adding these counters would count
+some bytes twice. See [weight memory metrics](../../design/metrics.md#path-6-diffusion-weight-memory).
+
+## Legacy startup
+
+The following settings and measurements describe the default `legacy` backend.
+
 Large diffusion models can take several minutes to load at startup. vLLM-Omni
 loads safetensors shards in parallel to reduce this initialization time.
 

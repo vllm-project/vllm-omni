@@ -40,7 +40,7 @@ def test_memory_counts_physical_mapping_once_and_forgets(tmp_path):
     obs.record_device_resources(registered=8192, staging=512, slots={"overlay": 16})
     report = obs.memory_report(proc_root=tmp_path)
     assert report.pss_bytes == 12288
-    assert report.host_bytes == {"private": 0, "shared": 4096, "shard": 0}
+    assert report.host_bytes == {"private": 0, "shared": 4096, "shard": 0, "checkpoint": 0}
     assert report.registered_bytes == 8192 and report.staging_bytes == 512
     assert report.device_slot_bytes["overlay"] == 16
     obs.forget_host_mapping(mapping)

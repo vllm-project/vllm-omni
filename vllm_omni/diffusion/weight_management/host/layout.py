@@ -20,6 +20,7 @@ from ..interfaces import HostUnitRequest as HostUnitRequest
 from ..interfaces import ShardedComponentRequest as ShardedComponentRequest
 
 if TYPE_CHECKING:
+    from ..backing import FileSource, LogicalSlice
     from ..interfaces import AllGatherGroups
     from ..loader import ExpectedManifest
 
@@ -131,6 +132,7 @@ class HostDemand:
     cold_extra_bytes: int
     staging_bytes: int
     transient_bytes: int
+    file_pages: tuple[tuple[tuple[int, int], int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,7 @@ class TensorLayout:
     aliases: tuple[str, ...]
     offset: int
     replaced_at_finalize: bool
+    logical: LogicalSlice | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +205,7 @@ class HostLayout:
     shareable: bool = False
     not_shareable_reason: str | None = "no local content"
     sharded: tuple[ShardComponentLayout, ...] = ()
+    checkpoint: tuple[tuple[TensorLayout, FileSource], ...] = ()
     _bound: bool = field(default=False, init=False, repr=False, compare=False)
 
     @property
@@ -245,6 +249,10 @@ class HostLayout:
             cold_extra + self.private_relayout_bytes,
             self.staging_bytes,
             self.transient_bytes,
+            tuple(
+                (s.stamp.identity, s.start // _PAGE_SIZE * _PAGE_SIZE, _round_page(s.start + s.extent(t.dtype)))
+                for t, s in self.checkpoint
+            ),
         )
 
     def bind_groups(self, groups: AllGatherGroups) -> None:
@@ -356,6 +364,10 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
                 raise PreflightError("duplicate manifest alias", where=alias)
             aliases.add(alias)
     grouped: dict[str, list[TensorLayout]] = {}
+    sources = dict(getattr(expected, "file_sources", {}))
+    checkpoint = []
+    if sources and any(sources.keys() & set(group.tensors) for group in expected.write_groups):
+        raise PreflightError("checkpoint views require independent writes")
     shard_units: dict[str, list[tuple[str, tuple[TensorLayout, ...]]]] = {}
     unit_ids: set[str] = set()
     selected: set[str] = set()
@@ -391,12 +403,24 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
                 0,
                 entry.replaced_at_finalize,
             )
-            if unit.backend == "local":
+            if name in sources:
+                source = sources.pop(name)
+                if tensor.replaced_at_finalize:
+                    raise PreflightError("incompatible checkpoint view", where=name)
+                source.validate(name, tensor.dtype, tensor.nbytes)
+                checkpoint.append((replace(tensor, offset=source.offset, logical=source.logical), source))
+            elif unit.backend == "local":
                 grouped.setdefault(key, []).append(tensor)
             else:
                 unit_tensors.append(tensor)
         if unit.backend == "sharded":
-            shard_units.setdefault(unit.component, []).append((unit.unit_id, tuple(unit_tensors)))
+            units = shard_units.setdefault(unit.component, [])
+            if len(unit_tensors) == len(unit.tensors):
+                units.append((unit.unit_id, tuple(unit_tensors)))
+            elif unit_tensors or request.sharded[unit.component].cold_start != "thin":
+                raise PreflightError("inconsistent checkpoint-backed shard unit", where=unit.unit_id)
+    if sources:
+        raise PreflightError("unknown checkpoint-backed host tensors", where=", ".join(sorted(sources)))
     files = []
     fingerprint = []
     for key, tensors in sorted(grouped.items()):
@@ -426,6 +450,8 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
             entry.replaced_at_finalize for entry in expected.entries if entry.component == component
         ):
             raise PreflightError("thin shards cannot contain finalization replacements", component=component)
+        if not shard_units[component]:
+            continue
         cursor = 0
         placed_units = []
         placed_tensors: list[TensorLayout] = []
@@ -462,4 +488,6 @@ def build_layout(request: HostRequest, expected: ExpectedManifest) -> HostLayout
     staging = max(request.staging_bytes, fallback_staging_bytes) if request.units else 0
     replacements = sum(_round_page(entries[name].nbytes) for name in selected if entries[name].replaced_at_finalize)
     transient = max(request.transient_bytes, replacements, max((entries[name].nbytes for name in selected), default=0))
-    return HostLayout(digest, tuple(files), staging, transient, reason is None, reason, tuple(shards))
+    return HostLayout(
+        digest, tuple(files), staging, transient, reason is None, reason, tuple(shards), tuple(checkpoint)
+    )

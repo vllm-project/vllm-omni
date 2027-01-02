@@ -1058,15 +1058,22 @@ class OmniEngineBase:
             except Exception:
                 logger.exception("[OmniEngine] Failed to close correlated RPC client")
 
+        # The orchestrator closes stage clients sequentially, each with its own worker deadline.
+        join_timeout = SHUTDOWN_JOIN_TIMEOUT_S + sum(
+            getattr(client, "shutdown_grace_s", 0.0)
+            for pool in getattr(self, "stage_pools", ())
+            for client in pool.clients
+            if client is not None
+        )
         orchestrator_stopped = False
         try:
             if self.is_alive():
-                self.orchestrator_thread.join(timeout=SHUTDOWN_JOIN_TIMEOUT_S)
+                self.orchestrator_thread.join(timeout=join_timeout)
             orchestrator_stopped = not self.is_alive()
             if not orchestrator_stopped:
                 logger.error(
                     "[OmniEngine] Orchestrator did not stop within %.1f seconds; continuing cleanup",
-                    SHUTDOWN_JOIN_TIMEOUT_S,
+                    join_timeout,
                 )
         except Exception:
             logger.exception("[OmniEngine] Failed to join Orchestrator thread")

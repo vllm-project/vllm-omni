@@ -101,6 +101,21 @@ remote/headless stages, intra-stage data parallelism, and Ray backends.
 It does not own cross-stage request policy, model scheduler policy, connector
 transfer semantics, configuration precedence, or public error rendering.
 
+Each `StageRuntime` creates one 128-bit deployment identity at construction and
+retains it for its lifetime. `DistStageRuntime` supplies the same identity to
+`OmniMasterServer`, including connector queries and registration replies. Local
+diffusion startup assigns it to `OmniDiffusionConfig` before creating a client or
+process manager. Headless and runtime-registered diffusion replicas adopt the
+registration reply's identity before launch. Reusing a headless configuration
+with a different nonempty identity fails before launching another process.
+Older registration replies leave the configuration identity unset.
+
+`tests/engine/test_diffusion_deployment_id.py` covers generation, startup,
+registration, configuration ownership, and serialization on CPU. Deployment
+transport coverage in `tests/engine/test_diffusion_deployment_transport.py`
+exercises inline, process, Ray worker, and custom executor boundaries on CPU.
+Deployment identity propagation does not itself share host weight storage.
+
 ## Request-to-replica handoff
 
 In the [two-stage request trace](engine_orchestration.md#two-stage-request-lifecycle),
@@ -226,3 +241,9 @@ before the upstream engine constructor creates its scheduler and cache
 managers. The default hook is a no-op. The NPU implementation installs its
 Mamba allocator signature compatibility here, so Ascend imports and patches
 remain in the NPU platform and are not applied to other platforms.
+
+Unified diffusion stages collect weight memory snapshots through the
+existing thread pool after initialization and at most once per 30 seconds.
+Stage and inline clients publish changed snapshots as metrics-only outputs.
+Collection failures warn once and leave request service running. Legacy stages
+keep their existing output paths. See [memory metrics](../metrics.md#path-6-diffusion-weight-memory).

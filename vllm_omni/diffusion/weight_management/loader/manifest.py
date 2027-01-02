@@ -12,6 +12,7 @@ from typing import Literal, NoReturn
 
 import torch
 
+from ..backing import FileSource
 from ..components import ComponentCatalog
 from ..errors import FinalizeError, PreflightError
 from ..interfaces import storage_span, valid_layout
@@ -77,6 +78,7 @@ class ExpectedManifest:
     version: int
     entries: tuple[ManifestEntry, ...]
     write_groups: tuple[WriteGroup, ...] = ()
+    file_sources: Mapping[str, FileSource] = field(default_factory=dict, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Reject ambiguous groups before any host allocation or producer assignment."""

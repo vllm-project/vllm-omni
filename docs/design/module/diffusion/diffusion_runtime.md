@@ -27,6 +27,10 @@ depends_on:
   - ../input_output_modality_contracts.md
   - diffusion_model_integration.md
 validation_paths:
+  - tests/diffusion/hooks/test_hook_registry.py
+  - tests/diffusion/hooks/test_hook_exceptions.py
+  - tests/diffusion/weight_management/offload/test_module_runtime.py
+  - tests/diffusion/weight_management/offload/test_runner_scope.py
   - tests/diffusion/test_diffusion_engine.py
   - tests/diffusion/test_diffusion_engine_cleanup.py
   - tests/diffusion/test_diffusion_engine_dummy_run.py
@@ -85,6 +89,24 @@ define a model's denoising algorithm:
   [Diffusion model integration](diffusion_model_integration.md).
 
 ## Runtime at a glance
+
+`HookRegistry` composes model/cache hooks in sorted pre-forward order and
+reverse post-forward order. If a pre hook or forward fails, or a later post
+hook raises, it calls `on_forward_error` for successful pre hooks whose post
+has not started. Post hooks own cleanup once they start. Ordinary exceptional
+cleanup failures are logged while the original model error is preserved;
+cancellation takes precedence after pending exits are attempted.
+
+The unified module Offloader uses this exit path to balance nested Unit depth
+without taking over an existing cache `new_forward`. Its runtime owns the
+execution thread and serializes use, sleep and teardown. The detailed weight
+ownership contract is in [Weight management](weight_management.md).
+
+Request and stepwise runner execution enter the committed unified runtime's
+execution and gradient contexts before request preparation, cache refresh and
+pipeline calls. Profiling uses these same request/stepwise methods. Legacy
+execution retains its HSDP/distributed-offload gradient-mode selection. C17
+registers both coexistence sites without expanding frozen allowlists.
 
 The stage owns `DiffusionEngine` and a `DiffusionExecutor` backend. The inline
 stage client keeps that stack in the caller process; a process-backed stage
@@ -218,6 +240,17 @@ The engine catches request execution errors and turns them into per-request
 error outputs. A dead worker group is different: the executor marks itself
 failed, health checks raise `EngineDeadError`, and the owning stage client
 handles the stage-level failure.
+
+An escaping unified AllGather execution error is terminal once that execution
+has submitted a collective. The runtime preserves the original exception.
+The multiprocessing dispatcher exits before output waits, status collectives,
+or cache release. Its existing worker monitor terminates the replica. The Ray
+actor closes local host resources and terminates itself. The inline executor
+marks itself failed without probing the device and rethrows the original error.
+A process with terminal collective failure rejects another engine. Unsafe device
+owners remain alive until process exit, while runtime close still releases host
+storage. [Weight management](weight_management.md#allgather-unit-runtime) defines
+the assembly and quarantine rules.
 
 ## Execution modes
 
@@ -518,7 +551,13 @@ the consumer session; it does not authorize the provider to release its weights.
 streams with an error, closes scheduler state, and shuts down the executor.
 
 - **`mp`**: the executor asks workers to stop, waits for them, then terminates
-  workers that miss the grace period. Shutdown marks unfinished RPC and
+  workers that miss the grace period. NPU, Unified, and legacy distributed
+  layerwise offload workers share a 60-second
+  deadline across ranks for runtime finalization and release of host mappings.
+  Other workers have 15 seconds. The orchestrator adds each extended stage's
+  grace to its 30-second join timeout because clients close sequentially.
+  Inline stages add 60 seconds. Subprocess stages add 80 seconds to cover
+  worker escalation and process finalization. Shutdown marks unfinished RPC and
   async-output futures as failed, then clears them. Completed async outputs
   cached for later `wait_output_ready()` calls are dropped with the executor
   object.

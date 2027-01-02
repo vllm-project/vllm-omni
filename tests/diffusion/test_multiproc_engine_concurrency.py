@@ -1386,7 +1386,7 @@ class TestStageDiffusionClientErrorPropagation:
             is_alive=MagicMock(return_value=proc_alive),
             exitcode=1,
         )
-        client._proc_manager = SimpleNamespace(proc=proc)
+        client._proc_manager = SimpleNamespace(proc=proc, uses_multiproc=True, weight_cleanup=False)
         client._request_socket = MagicMock()
         client._response_socket = MagicMock()
         client._encoder = MagicMock()

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Shared LoRA cache, activation and legacy or committed-slot binding."""
 
 import math
 import time
@@ -7,6 +8,7 @@ from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import Enum
+from operator import attrgetter
 from typing import Any, Protocol, get_args
 
 import torch
@@ -25,6 +27,7 @@ from vllm.lora.utils import (
 )
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear
 
+from vllm_omni.diffusion.weight_management.components import ComponentCatalog, bump_weight_generation, lora_target_paths
 from vllm_omni.lora.binding import (
     MOE_LORA_UNAVAILABLE_ERROR,
     _expand_expected_modules_for_packed_layers,
@@ -138,6 +141,7 @@ class LoRAManager:
     _merged_bank: MergedLinearWeights | None = None
     _merged_spec: MergedLoRASpec | None = None
     _defer_moe_wrap: bool = False
+    _catalog: ComponentCatalog | None = None
 
     def __init__(
         self,
@@ -149,6 +153,7 @@ class LoRAManager:
         lora_scale: float = 1.0,
         max_num_batched_tokens: int | None = None,
         lora_application: str = "runtime",
+        catalog: ComponentCatalog | None = None,
     ):
         """
         Initialize the LoRAManager.
@@ -163,6 +168,11 @@ class LoRAManager:
         """
         self.pipeline = pipeline
         self.device = device
+        self._catalog = catalog
+        if catalog is not None and (catalog.dynamic_lora is None or lora_application != "runtime"):
+            raise ValueError(
+                "Enable dynamic LoRA with --diffusion-max-lora-rank at startup and lora_application='runtime'"
+            )
         if lora_application not in ("runtime", "merged"):
             raise ValueError("lora_application must be 'runtime' or 'merged'")
         self.lora_application = lora_application
@@ -180,14 +190,17 @@ class LoRAManager:
         # re-created while the base weights sit on CPU (the standard RL
         # weight-sync moment) would otherwise stay there after wake, and
         # apply() would matmul device activations against host buffers.
-        self._resident_lora_device = device
+        if catalog is None:
+            self._resident_lora_device = device
 
         # Cache supported/expected module suffixes once, before any layer
         # replacement happens. After LoRA layers are injected, the original
         # LinearBase layers become submodules named "*.base_layer", and calling
         # vLLM's get_supported_lora_modules() again would incorrectly yield
         # "base_layer" instead of the real target module suffixes.
-        self._supported_lora_modules = self._compute_supported_lora_modules()
+        self._supported_lora_modules = self._compute_supported_lora_modules(pipeline)
+        if catalog is not None:
+            self._supported_lora_modules.update(slot.layer.rsplit(".", 1)[-1] for slot in catalog.overlay_slots)
         self._packed_modules_mapping = self._compute_packed_modules_mapping()
         self._expected_lora_modules = _expand_expected_modules_for_packed_layers(
             self._supported_lora_modules,
@@ -216,6 +229,19 @@ class LoRAManager:
         self._lora_modules: dict[str, BaseLayerWithLoRA] = {}
         # Track the maximum LoRA rank we've allocated buffers for.
         self._max_lora_rank: int = 0
+        if catalog is not None:
+            assert catalog.dynamic_lora is not None
+            self._max_lora_rank = catalog.dynamic_lora.slot_rank
+            self._lora_modules = {
+                name: getattr(attrgetter(name)(pipeline), "dynamic_lora_layer", attrgetter(name)(pipeline))
+                for name in dict.fromkeys(slot.layer for slot in catalog.overlay_slots)
+            }
+            for slot in catalog.overlay_slots:
+                kind, index = slot.name[len(slot.layer) + 1 :].split(".")
+                if getattr(self._lora_modules[slot.layer], kind + "_stacked")[
+                    int(index)
+                ] is not catalog.bound_overlay_slots.get(slot.name):
+                    raise ValueError("Dynamic LoRA manager requires committed overlay slots")
         # Lazily created token-to-slot mapping shared by all MoE wrappers.
         self._moe_punica_wrapper = None
         self._merged_adapters: dict[int, MergedLoRAWeights] = {}
@@ -273,7 +299,8 @@ class LoRAManager:
             # adapter is loaded. Wrap runners and publish a no-adapter mapping
             # so TRTLLM LoRA experts have a context on that first forward,
             # unless the pipeline sets diffusion_lora_defer_moe_wrap.
-            self._ensure_moe_lora_context()
+            if catalog is None:
+                self._ensure_moe_lora_context()
             bind = getattr(pipeline, "_bind_diffusion_lora_manager", None)
             if callable(bind):
                 bind(self)
@@ -369,7 +396,10 @@ class LoRAManager:
                 bank.close()
             except Exception:
                 logger.exception("Failed to release merged LoRA weights")
-        if self.lora_application == "runtime":
+        if self._catalog is not None:
+            if self._active_adapter_id is not None or self._suspended_adapter_id is not None:
+                self._reset_lora_layers()
+        elif self.lora_application == "runtime":
             for name, layer in self._lora_modules.items():
                 replace_submodule(self.pipeline, name, layer.base_layer)
         self._merged_adapters.clear()
@@ -381,7 +411,8 @@ class LoRAManager:
         self._active_adapter_id = self._suspended_adapter_id = None
         invalidate_denoise_graphs("LoRA manager closed")
 
-    def _compute_supported_lora_modules(self) -> set[str]:
+    @staticmethod
+    def _compute_supported_lora_modules(pipeline: nn.Module) -> set[str]:
         """Compute supported LoRA module suffixes for this pipeline.
 
         vLLM's get_supported_lora_modules() returns suffixes for LinearBase
@@ -392,10 +423,10 @@ class LoRAManager:
         suffixes from existing BaseLayerWithLoRA wrappers and drop "base_layer"
         when appropriate.
         """
-        supported = set(get_supported_lora_modules(self.pipeline))
+        supported = set(get_supported_lora_modules(pipeline))
 
         has_lora_wrappers = False
-        for name, module in self.pipeline.named_modules():
+        for name, module in pipeline.named_modules():
             if isinstance(module, BaseLayerWithLoRA):
                 has_lora_wrappers = True
                 supported.add(name.split(".")[-1])
@@ -649,6 +680,9 @@ class LoRAManager:
         composed_key_repr = repr(key)
         composed_id = stable_lora_int_id(composed_key_repr)
         composed_model, peft_helper = self._compose_lora_models(composed_id, specs)
+        if self._catalog is not None:
+            self._validate_adapter_targets(peft_helper)
+            self._validate_unified_adapter(composed_model)
 
         self._evict_for_new_adapter()
         self._registered_adapters[composed_id] = composed_model
@@ -979,7 +1013,8 @@ class LoRAManager:
 
         return lora_model, peft_helper
 
-    def _get_packed_modules_list(self, module: nn.Module) -> list[str]:
+    @staticmethod
+    def _get_packed_modules_list(module: nn.Module) -> list[str]:
         """Return a packed_modules_list suitable for vLLM LoRA can_replace_layer().
 
         Transformers frequently use packed projection layers like
@@ -1005,28 +1040,29 @@ class LoRAManager:
         denoiser is not scanned, adapters can load while applying to zero
         layers and produce base-identical output.
         """
-        if self._merged_spec is not None:
-            for component_name in self._merged_spec.components:
-                if component_name == "":
-                    yield "", self.pipeline
-                elif hasattr(self.pipeline, component_name):
-                    component = getattr(self.pipeline, component_name)
-                    if isinstance(component, nn.Module):
-                        yield component_name, component
-            return
-        default_components = (
-            "transformer",
-            "transformer_2",
-            "unet",
-        )
-        declared_components = tuple(getattr(self.pipeline, "_dit_modules", ()) or ())
-        extra_components = tuple(getattr(self.pipeline, "_lora_components", ()) or ())
-        for component_name in dict.fromkeys((*default_components, *declared_components, *extra_components)):
-            if not hasattr(self.pipeline, component_name):
-                continue
-            component = getattr(self.pipeline, component_name)
-            if isinstance(component, nn.Module):
-                yield component_name, component
+
+        def legacy_paths() -> tuple[str, ...]:
+            """Keep AR merged targets and diffusion's original defaults and filters."""
+            if self._merged_spec is not None:
+                names = self._merged_spec.components
+            else:
+                names = tuple(
+                    dict.fromkeys(
+                        (
+                            "transformer",
+                            "transformer_2",
+                            "unet",
+                            *(getattr(self.pipeline, "_dit_modules", ()) or ()),
+                            *(getattr(self.pipeline, "_lora_components", ()) or ()),
+                        )
+                    )
+                )
+            return tuple(
+                name for name in names if name == "" or isinstance(getattr(self.pipeline, name, None), nn.Module)
+            )
+
+        for name in lora_target_paths(self.pipeline, legacy=legacy_paths):
+            yield name, attrgetter(name)(self.pipeline) if name else self.pipeline
 
     def _get_lora_name_aliases(self, full_module_name: str) -> list[str]:
         name_aliases = (
@@ -1040,6 +1076,24 @@ class LoRAManager:
 
     def _validate_adapter_targets(self, peft_helper: PEFTHelper) -> None:
         """Reject MoE adapters before cache or layer state is mutated."""
+        if self._catalog is not None:
+            self._ensure_max_lora_rank(peft_helper.r)
+            targets = normalize_target_modules(getattr(peft_helper, "target_modules", None), allow_none=True)
+            if targets is not None:
+                candidates = set(self._lora_modules)
+                for name, layer in self._lora_modules.items():
+                    candidates.update(self._get_lora_name_aliases(name))
+                    prefix, _, suffix = name.rpartition(".")
+                    for child in self._get_packed_sublayer_suffixes(suffix, getattr(layer, "n_slices", 1)) or ():
+                        candidates.add(f"{prefix}.{child}" if prefix else child)
+                for target in [targets] if isinstance(targets, str) else targets:
+                    match, _ = build_target_module_matcher(target if isinstance(targets, str) else [target])
+                    if not any(match(name) for name in candidates):
+                        raise ValueError(
+                            f"LoRA target {target!r} was not wrapped at startup. "
+                            "Enable dynamic LoRA with --diffusion-max-lora-rank."
+                        )
+            return
         if self._max_num_batched_tokens is not None:
             return
 
@@ -1070,6 +1124,8 @@ class LoRAManager:
         rank, would allocate the remaining layers at the rank that just failed.
         """
         self._validate_adapter_targets(peft_helper)
+        if self._catalog is not None:
+            return
         previous_rank = self._max_lora_rank
         installed: list[tuple[str, nn.Module, str]] = []
         try:
@@ -1279,6 +1335,12 @@ class LoRAManager:
         """
         if min_rank <= self._max_lora_rank:
             return
+        if self._catalog is not None:
+            raise ValueError(
+                f"LoRA rank {min_rank} exceeds the startup slot rank {self._max_lora_rank}. "
+                "Set --diffusion-max-lora-rank to a supported sufficient value, or provide a PEFT startup adapter "
+                "with sufficient rank."
+            )
 
         valid_max_rank = self._get_smallest_valid_max_rank(min_rank)
 
@@ -1390,7 +1452,7 @@ class LoRAManager:
         slice_index: int | None = None,
     ) -> None:
         """Reject malformed global factors before slot copying can pad them."""
-        if self.lora_application != "merged":
+        if self.lora_application != "merged" and self._catalog is None:
             return
         base = layer.base_layer
         if isinstance(base, QKVParallelLinear):
@@ -1421,8 +1483,34 @@ class LoRAManager:
                 or a.shape[1] != base.input_size
                 or b.shape[0] != rows
                 or a.shape[0] != b.shape[1]
+                or self._catalog is not None
+                and a.shape[0] > self._max_lora_rank
             ):
                 raise ValueError(f"LoRA factor shapes require A[rank, {base.input_size}] and B[{rows}, rank]")
+
+    def _validate_unified_adapter(self, model: LoRAModel) -> None:
+        """Reject unwrapped keys and malformed factors before any cache or slot mutation."""
+        matched: set[int] = set()
+        for name, layer in self._lora_modules.items():
+            weights = self._get_lora_weights(model, name)
+            if weights is not None:
+                self._validate_merged_factor_shapes(layer, weights)
+                matched.add(id(weights))
+                continue
+            prefix, _, suffix = name.rpartition(".")
+            for index, child in enumerate(
+                self._get_packed_sublayer_suffixes(suffix, getattr(layer, "n_slices", 1)) or ()
+            ):
+                weights = self._get_lora_weights(model, f"{prefix}.{child}" if prefix else child)
+                if weights is not None:
+                    self._validate_merged_factor_shapes(layer, weights, index)
+                    matched.add(id(weights))
+        missing = [name for name, weights in model.loras.items() if id(weights) not in matched]
+        if missing:
+            raise ValueError(
+                f"LoRA targets were not wrapped at startup: {missing}. "
+                "Enable dynamic LoRA with --diffusion-max-lora-rank."
+            )
 
     def _bind_adapter_weights(self, lora_model: LoRAModel, scale: float) -> None:
         binding_validator = (
@@ -1580,7 +1668,13 @@ class LoRAManager:
                     b_splits = list(torch.split(deinterleaved, list(output_sizes), dim=0))
                 else:
                     base = getattr(lora_layer, "base_layer", None)
-                    if isinstance(base, MergedColumnParallelLinear):
+                    if self._catalog is not None and isinstance(base, QKVParallelLinear):
+                        output_slices = (
+                            base.total_num_heads * base.head_size,
+                            base.total_num_kv_heads * base.head_size,
+                            base.total_num_kv_heads * base.v_head_size,
+                        )
+                    elif isinstance(base, MergedColumnParallelLinear):
                         # Adapter B contains global rows. The LoRA layer
                         # slices each packed segment for its TP rank below.
                         output_slices = base.output_sizes
@@ -1766,8 +1860,11 @@ class LoRAManager:
         return True
 
     def _reset_lora_layers(self) -> None:
+        """Clear uploads in place and invalidate readers once for this write."""
         for lora_layer in self._lora_modules.values():
             lora_layer.reset_lora(0)
+        if self._catalog is not None:
+            bump_weight_generation(self.pipeline)
         self._suspended_adapter_id = None
         invalidate_denoise_graphs("LoRA layers reset")
 
@@ -1868,6 +1965,8 @@ class LoRAManager:
             raise ValueError("A merged LoRA adapter cannot change scale after preparation")
         logger.info("Activating adapter: id=%d", adapter_id)
         lora_model = self._registered_adapters[adapter_id]
+        if self._catalog is not None:
+            self._validate_unified_adapter(lora_model)
         if self._active_adapter_id in merged_adapters:
             self._deactivate_all_adapters()
         # Binding overwrites slot 0 incrementally. Invalidate the fast-path
@@ -1899,6 +1998,8 @@ class LoRAManager:
             raise
 
         self._active_adapter_id = adapter_id
+        if self._catalog is not None:
+            bump_weight_generation(self.pipeline)
         self._active_scale = scale
         self._update_adapter_scale(adapter_id, scale)
         # Republish now that the adapter state is committed. The mapping is
@@ -1931,6 +2032,11 @@ class LoRAManager:
             # Pick LRU among non-pinned adapters
             evict_candidates = [aid for aid in self._adapter_access_order.keys() if aid not in self._pinned_adapters]
             if not evict_candidates:
+                if self._catalog is not None:
+                    raise RuntimeError(
+                        "CPU LoRA cache is full and all adapters are pinned. "
+                        "Remove an adapter or increase --max-cpu-loras."
+                    )
                 logger.warning(
                     "Cache full (%d) but all adapters are pinned; cannot evict. "
                     "Increase max_cached_adapters or unpin adapters.",
@@ -1963,6 +2069,8 @@ class LoRAManager:
 
         lora_model, peft_helper = self._load_adapter(lora_request)
         self._validate_adapter_targets(peft_helper)
+        if self._catalog is not None:
+            self._validate_unified_adapter(lora_model)
 
         # Evict only after validation so a rejected adapter cannot displace a
         # working cached adapter.
