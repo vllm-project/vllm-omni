@@ -257,6 +257,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _hold_continue_into_source,
     _latent_source_sweep,
     _lidar_storage_key,
+    _parse_form_json,
     _parse_video_form,
     _persist_uploaded_reference,
     _release_continue_into_source,
@@ -2909,6 +2910,7 @@ async def edit_images(
     generator_device: str | None = Form(None),
     # vllm-omni extension for per-request LoRA.
     lora: str | None = Form(None),  # Json string
+    extra_params: str | None = Form(None),
     # vllm-omni extension for layered models (e.g., Qwen-Image-Layered)
     layers: int | None = Form(None),
     resolution: int | None = Form(None),  # See SUPPORTED_LAYERED_RESOLUTIONS
@@ -2981,6 +2983,7 @@ async def edit_images(
                 status_code=HTTPStatus.BAD_REQUEST.value,
                 detail=detail,
             )
+        parsed_extra_params: dict[str, Any] | None = _parse_form_json(extra_params, expected_type=dict)
         # Match the offline path: RGB normalize when the caller opts into
         # Hunyuan-aware behavior. RGBA/P uploads otherwise diverge from offline.
         normalize_edit_images_rgb = bot_task is not None or sys_type is not None
@@ -3082,6 +3085,8 @@ async def edit_images(
         _update_if_not_none(gen_params, "resolution", resolution)
 
         extra_args = dict(getattr(gen_params, "extra_args", {}) or {})
+        if parsed_extra_params:
+            extra_args.update(parsed_extra_params)
         edit_extra_args = _build_hunyuan_edit_extra_args(
             bot_task=bot_task,
             sys_type=sys_type,
@@ -3090,6 +3095,10 @@ async def edit_images(
         extra_args.update(edit_extra_args)
         if extra_args:
             gen_params.extra_args = extra_args
+        try:
+            absorb_attention_schedule_extra_args(gen_params, override=True)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(exc)) from exc
 
         # 4. Generate images
         request_id = f"img_edit-{random_uuid()}"
@@ -3147,6 +3156,10 @@ async def edit_images(
                 extra_body["system_prompt"] = system_prompt
             if return_stage_metrics is not None:
                 extra_body["return_stage_metrics"] = return_stage_metrics
+            if parsed_extra_params:
+                extra_body["extra_params"] = parsed_extra_params
+                for extra_key, extra_value in parsed_extra_params.items():
+                    extra_body.setdefault(extra_key, extra_value)
 
             prompt_text = omni_prompt.get("prompt", "")
             generation_result = await chat_handler.generate_diffusion_images(

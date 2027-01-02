@@ -29,6 +29,7 @@ from vllm.sampling_params import RequestOutputKind
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.resolver import resolve_omni_config
+from vllm_omni.diffusion.attention.schedule import AttentionScheduleRange
 from vllm_omni.engine.omni_engine_base import _derive_supported_tasks
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import media_input
@@ -3205,3 +3206,89 @@ def test_image_routes_inherit_engine_defaults(test_client: TestClient, route: st
         assert params.extra_args["flow_shift"] == 5.0
         params.extra_args["flow_shift"] = 9.0
     assert defaults.extra_args == {"flow_shift": 5.0}
+
+
+def test_image_edits_forwards_extra_params_to_extra_args(test_client):
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={"prompt": "edit me", "extra_params": json.dumps({"cfg_scale": 1, "flow_shift": 2.0})},
+    )
+    assert response.status_code == 200, response.text
+    captured = test_client.app.state.engine_client.captured_sampling_params_list[0]
+    assert captured.extra_args["cfg_scale"] == 1
+    assert captured.extra_args["flow_shift"] == 2.0
+
+
+def test_image_edits_omitted_extra_params_leaves_extra_args_unset(test_client):
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={"prompt": "edit me"},
+    )
+    assert response.status_code == 200, response.text
+    captured = test_client.app.state.engine_client.captured_sampling_params_list[0]
+    assert "cfg_scale" not in (captured.extra_args or {})
+
+
+@pytest.mark.parametrize(
+    "extra_params, err_fragment",
+    [
+        pytest.param("not-json", "invalid json", id="extra_params_invalid_json"),
+        pytest.param("[1, 2]", "expected dict", id="extra_params_not_an_object"),
+    ],
+)
+def test_image_edits_rejects_invalid_extra_params(test_client, extra_params: str, err_fragment: str):
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={"prompt": "edit me", "extra_params": extra_params},
+    )
+    assert response.status_code == 400, response.text
+    assert err_fragment in response.text.lower()
+
+
+def test_image_edits_forwards_extra_params_on_multistage(async_omni_test_client):
+    response = async_omni_test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={
+            "prompt": "edit me",
+            "system_prompt": "from-form",
+            "extra_params": json.dumps({"true_cfg_scale": 3.0, "system_prompt": "from-extra-params"}),
+        },
+    )
+    assert response.status_code == 200, response.text
+    engine_client = async_omni_test_client.app.state.engine_client
+    assert engine_client.captured_sampling_params_list[-1].true_cfg_scale == 3.0
+    assert engine_client.captured_prompt.get("system_prompt") == "from-form"
+
+
+def test_image_edits_form_fields_take_precedence_over_extra_params(test_client):
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={
+            "prompt": "edit me",
+            "system_prompt": "from-form",
+            "extra_params": json.dumps({"system_prompt": "from-extra-params", "cfg_scale": 1}),
+        },
+    )
+    assert response.status_code == 200, response.text
+    captured = test_client.app.state.engine_client.captured_sampling_params_list[0]
+    assert captured.extra_args["system_prompt"] == "from-form"
+    assert captured.extra_args["cfg_scale"] == 1
+
+
+def test_image_edits_absorbs_attention_schedule_from_extra_params(test_client):
+    schedule = [{"start": 0, "end": 2, "profile": "sparse"}]
+    response = test_client.post(
+        "/v1/images/edits",
+        files=[("image", make_test_image_bytes((16, 16)))],
+        data={"prompt": "edit me", "extra_params": json.dumps({"attention_schedule": schedule, "cfg_scale": 1})},
+    )
+    assert response.status_code == 200, response.text
+    captured = test_client.app.state.engine_client.captured_sampling_params_list[0]
+    assert captured.attention_schedule == (AttentionScheduleRange(start=0, end=2, profile="sparse"),)
+    assert "attention_schedule" not in captured.extra_args
+    assert captured.extra_args["cfg_scale"] == 1
