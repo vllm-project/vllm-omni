@@ -2012,16 +2012,8 @@ class OpenAIFullDuplexConnection:
         item_idx = s.find_item_index(item_id)
         if item_idx is not None:
             chain_after = s.items[item_idx - 1].id if item_idx > 0 else None
-            # Captured before remove_item below, whose own cleanup pops
-            # pending_truncations_ms as part of deleting the item -- reading
-            # it only after (as the item_in_progress.pop block used to)
-            # would silently lose a truncate that arrived while this
-            # response was still in progress and later turned out to be
-            # tool-call-only (drop_message_item), with no ack or error ever
-            # sent back to the client.
-            pending_event = s.pending_truncations_ms.get(item_id)
             if drop_message_item:
-                await self._retire_unfinished_item(s, item_id)
+                pending_event = await self._retire_unfinished_item(s, item_id)
                 if pending_event is not None:
                     await self._send_error(
                         f"Item '{item_id}' produced no message content to truncate",
@@ -2040,11 +2032,19 @@ class OpenAIFullDuplexConnection:
                     if not pending_tool_calls:
                         s.item_token_ids[item_obj.id] = full_token_ids
                 async with self._announcement_lock:
-                    if item_id in self._unannounced_item_ids:
-                        if await self._send_conversation_item_added(history_item, chain_after):
-                            self._unannounced_item_ids.discard(item_id)
-                    await self._send_conversation_item_done(history_item, chain_after)
-                chain_after = history_item.id
+                    # A concurrent item.delete flushes announcements and removes
+                    # the item while holding this lock; re-check membership so
+                    # the deleted item receives no late added/done events.
+                    current_idx = s.find_item_index(item_id)
+                    if current_idx is None:
+                        self._unannounced_item_ids.discard(item_id)
+                    else:
+                        chain_after = s.items[current_idx - 1].id if current_idx > 0 else None
+                        if item_id in self._unannounced_item_ids:
+                            if await self._send_conversation_item_added(history_item, chain_after):
+                                self._unannounced_item_ids.discard(item_id)
+                        await self._send_conversation_item_done(history_item, chain_after)
+                        chain_after = history_item.id
 
             # Only now -- after item_duration_ms/item_token_ids are finally
             # populated (or the item is gone, for drop_message_item) -- is
@@ -2052,10 +2052,15 @@ class OpenAIFullDuplexConnection:
             # while this response was still item_in_progress (see
             # _handle_item_truncate). Clearing item_in_progress first means
             # a truncate arriving from here on goes straight through
-            # _handle_item_truncate's normal, non-deferred path.
+            # _handle_item_truncate's normal, non-deferred path; reading
+            # pending_truncations_ms after that also picks up a truncate that
+            # observed item_in_progress while this response was waiting to
+            # finalize.
             s.item_in_progress.pop(item_id, None)
-            if not drop_message_item and pending_event is not None:
-                await self._do_item_truncate(pending_event)
+            if not drop_message_item:
+                pending_event = s.pending_truncations_ms.pop(item_id, None)
+                if pending_event is not None:
+                    await self._do_item_truncate(pending_event)
         else:
             self._unannounced_item_ids.discard(item_id)
             chain_after = previous_item_id
@@ -2718,14 +2723,17 @@ class OpenAIFullDuplexConnection:
     #  Server event emission                                              #
     # ------------------------------------------------------------------ #
 
-    async def _retire_unfinished_item(self, s: AudioFullDuplexSessionState, item_id: str) -> None:
+    async def _retire_unfinished_item(
+        self, s: AudioFullDuplexSessionState, item_id: str
+    ) -> types.ConversationItemTruncateEvent | None:
         async with self._announcement_lock:
             announced = item_id not in self._unannounced_item_ids
             self._unannounced_item_ids.discard(item_id)
-            s.pending_truncations_ms.pop(item_id, None)
+            pending_event = s.pending_truncations_ms.get(item_id)
             removed = s.remove_item(item_id) is not None
             if announced and removed:
                 await self._send_conversation_item_deleted(item_id)
+            return pending_event
 
     async def _send_unannounced_item_added(self, item_id: str, item: Any, previous_item_id: str | None) -> bool:
         """Send one added event and keep its outcome across response cancellation."""
