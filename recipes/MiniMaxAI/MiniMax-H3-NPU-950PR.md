@@ -301,6 +301,96 @@ Append to enable DiT block caching with TaylorSeer extrapolation — see the
   --cache-config '{"Fn_compute_blocks":2,"Bn_compute_blocks":1,"max_warmup_steps":4,"residual_diff_threshold":0.4,"max_continuous_cached_steps":4,"enable_taylorseer":true,"taylorseer_order":2}'
 ```
 
+> [!WARNING]
+> The profile above (`residual_diff_threshold=0.4`, `max_continuous_cached_steps=4`,
+> TaylorSeer order 2) is aggressive. On a four-card 86 GB 950PR host running the
+> recommended lossless BF16 + DLO + `FLASH_ATTN` stack (without RainFusion or
+> MXFP8), a single FL2VA probe with this profile cached 37 of 50 steps and
+> deviated strongly from `quality="lossless"` (SSIM 0.583, PSNR 21.19 dB; diffuse
+> 62.26 s). Do not assume it is quality-preserving on BF16 DLO; validate SSIM/PSNR
+> on your own prompts before using it there.
+
+For the **BF16 DLO lossless configuration** on a four-card 950PR host, use the
+following first-order TaylorSeer profile **instead of the block above**; in our
+qualification below it gave higher measured fidelity than the built-in
+`quality="high"` preset (SSIM 0.9561 vs 0.9352). Its diffuse latency was also
+lower in that single run, but latency on 950PR varies strongly with temperature
+(see the notes below):
+
+```bash
+  --cache-backend cache_dit \
+  --enable-cache-dit-summary \
+  --cache-config '{"Fn_compute_blocks":1,"Bn_compute_blocks":0,"max_warmup_steps":4,"residual_diff_threshold":0.05,"max_continuous_cached_steps":2,"enable_taylorseer":true,"taylorseer_order":1}'
+```
+
+On a ~86 GB HBM SKU, USP4 BF16 fits here because DLO keeps the DiT weights in
+host memory and streams the blocks through a bounded two-slot device buffer
+(double-buffered prefetch; see the
+[DLO guide](../../docs/user_guide/diffusion/offloader/distributed_layerwise_offload.md))
+instead of keeping them resident on device. The `USP4 bf16 does not fit` note
+in *Known limitations* applies to non-DLO (resident-weight) configurations
+such as the Ref2VA setup above.
+
+Omit the `quality` field on requests to apply this server-level `--cache-config`;
+sending `quality=high` or `quality=lossless` overrides it per request. Order-1
+TaylorSeer extrapolates the skipped steps' residuals rather than skipping more
+steps by itself: without TaylorSeer the same `R=0.05, MC=2` profile dropped to
+SSIM 0.8816 / PSNR 30.85 dB, while raising the threshold to `R=0.08, MC=3` even
+with order-1 TaylorSeer dropped to SSIM 0.745 / PSNR 25.51 dB.
+
+##### Four-card BF16 DLO Cache-DiT qualification evidence
+
+These are single bounded qualification runs per profile, not a benchmark sweep.
+Workload: FL2VA partition (`--task-type fl2va`), text-only prompt with no
+first/last frame (T2VA-style conditioning, no input image), 1344x768,
+`num_frames=121` requested (124 frames aligned by the pipeline) at 24 FPS, 50 inference steps,
+seed 2202, fixed prompt (`A cinematic shot of a red paper boat floating down a
+quiet stream.`), one request in flight. Parallelism and offload flags match the
+recommended lossless configuration above (`--usp 4`, text encoder TP 4, VAE
+tile/patch parallel 4, DLO, `FLASH_ATTN`). Each row ran on a fresh server as its
+first request after all four NPUs cooled to a maximum temperature of 64–66 °C
+(`torch.compile` was skipped by the NPU platform). Quality metrics are whole-video
+ffmpeg SSIM/PSNR against this batch's `lossless` video.
+
+| Profile | Request `quality` | Cached steps | Diffuse (s) | Speedup vs `lossless` | SSIM (All) | PSNR (dB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `lossless` reference | `lossless` | 0 | 388.77 | 1.00× | 1.0000 | exact |
+| Built-in `high` (`R=0.04, MC=1`) | `high` | 15 | 225.04 | 1.73× | 0.9352 | 34.52 |
+| Order-1 TaylorSeer (`R=0.05, MC=2`) above | omitted | 19 | 182.13 | 2.13× | 0.9561 | 36.95 |
+
+Evidence scope and reproducibility notes:
+
+- The order-1 profile's output MP4 SHA-256 (`0c56a9742aff…`) was byte-identical
+  across three separate fresh-server runs and under both `cache-dit==1.5.11` and
+  `cache-dit==1.5.13`. The `lossless` SHA-256 (`4f256e19bcc1…`) and built-in `high`
+  SHA-256 (`31b52219fae3…`) also matched earlier runs on the same host.
+- Software environment: vLLM-Omni `22978fca` (`0.34.0+npu`), vLLM `0.35.0`,
+  PyTorch `2.13.0+cpu`, torch-npu `2.13.0.post1`, `cache-dit` `1.5.13`
+  (upstream-pinned `1.5.11` verified to give identical output SHA-256), CANN
+  `9.3.0.P253` (custom `vllm_ascend` environment rather than the official
+  container image), driver `25.7.rc1`. Startup logged an AclrtGetDeviceInfo
+  driver/CANN version-mismatch warning. Re-verify latency and quality on the
+  official image before treating these numbers as canonical.
+- Speedup column caveat: ratios above are single-pair diffuse-latency ratios,
+  not guaranteed speedups. Cooled runs (start max NPU temperature <=66 °C) of the
+  same order-1 profile measured 182.13 s, 196.74 s, and 216.70 s diffuse (all
+  with byte-identical output), and `high` measured 205.65 s in a separate run as
+  well as 225.04 s here, so cross-profile latencies overlap. Within a single
+  run, tqdm step-time estimates also rose from ~3.7 s/it in the first steps to
+  ~10 s/it (`lossless`), ~9 s/it (`high`), and ~8 s/it (order-1 profile) late in
+  the run; the longer-running `lossless` reference spent more time in a
+  thermally throttled state. The robust finding is the fidelity improvement at
+  identical settings, not a fixed speedup factor.
+- Thermal sensitivity on 950PR is large: in each row above, max NPU temperature
+  was 64–66 °C at start and reached 98–99 °C at completion (end-of-request mean
+  91.8–93.5 °C; peaks up to 106–108 °C in separate thermal traces). Under
+  sustained back-to-back load, windowed mean AI Core frequency (`Aicore curFreq`)
+  dropped from its 1650 MHz rated clock toward ~974–1100 MHz; in one consecutive
+  sequence `high` stretched from 205.65 s (first request) to 382.53 s (third
+  request) with byte-identical output (SHA-256 `31b52219fae3…`). Compare
+  configurations only at matched starting temperatures or with cooldown
+  intervals between requests.
+
 #### MXFP4 online quantization
 
 Append to switch the DiT to MXFP4 online quantization:
@@ -336,9 +426,9 @@ figures are per device.
 | ref2va | 1344x768 | 362 | 15 | lossy | 3037.84 | 3001.31 | 61.24 | 49 | 2.28 | 20.64 | 0.15 | 12.1 | 0.81 | 0.001 | 0.70 | 56.6 | 74.76 |
 
 The resident-weight figures reflect the DLO strategy difference: with DLO
-(lossless rows) DiT weights live in host memory and only the active layer
-stays on the device, while without DLO (lossy rows) the quantized weights are
-resident in HBM. Peak memory stays well inside the 128 GB per-device capacity
+(lossless rows) DiT weights live in host memory and stream through a bounded
+two-slot device buffer rather than staying resident on device, while without
+DLO (lossy rows) the quantized weights are resident in HBM. Peak memory stays well inside the 128 GB per-device capacity
 in both cases. These numbers describe the validated shapes rather than a
 general throughput guarantee.
 
