@@ -1657,72 +1657,76 @@ def build_vllm_config(
     Returns:
         (vllm_config, executor_class)
     """
-    if engine_args_dict is None:
-        engine_args_dict = (
-            build_engine_args_dict_from_omni_stage_config(
-                stage_config, model, stage_connector_spec=stage_connector_spec
+    stage_id = getattr(stage_config, "stage_id", 0)
+    runtime_cfg = getattr(stage_config, "runtime_config", getattr(stage_config, "runtime", None))
+
+    with stage_runtime_env(stage_id, runtime_cfg):
+        if engine_args_dict is None:
+            engine_args_dict = (
+                build_engine_args_dict_from_omni_stage_config(
+                    stage_config, model, stage_connector_spec=stage_connector_spec
+                )
+                if isinstance(stage_config, BaseVllmOmniStageConfig)
+                else build_engine_args_dict(stage_config, model, stage_connector_spec=stage_connector_spec)
             )
-            if isinstance(stage_config, BaseVllmOmniStageConfig)
-            else build_engine_args_dict(stage_config, model, stage_connector_spec=stage_connector_spec)
+
+        filtered_engine_args_dict = filter_dataclass_kwargs(OmniEngineArgs, engine_args_dict)
+        if api_process_count != 1 or api_process_rank != 0:
+            filtered_engine_args_dict["_api_process_count"] = api_process_count
+            filtered_engine_args_dict["_api_process_rank"] = api_process_rank
+
+        # _to_dict serializes dataclass fields (e.g. StructuredOutputsConfig) into
+        # plain dicts.  When OmniEngineArgs is instantiated with the dict, these
+        # fields remain dicts instead of being reconstructed as dataclass objects.
+        # Later, EngineArgs.create_engine_config() does
+        #   self.structured_outputs_config.reasoning_parser = ...
+        # which fails on a plain dict.  Reconstruct the dataclass here.
+        soc = filtered_engine_args_dict.get("structured_outputs_config")
+        if isinstance(soc, dict):
+            from vllm.config import StructuredOutputsConfig
+
+            filtered_engine_args_dict["structured_outputs_config"] = StructuredOutputsConfig(**soc)
+
+        omni_engine_args = OmniEngineArgs(**filtered_engine_args_dict)
+
+        # extract the vLLM config arg from Omni's watermark config if we have text watermarking
+        # explicitly configured and it's supported, otherwise delegate to vLLM's default.
+        # NOTE: text watermarking in vLLM is only implemented for model runner v2.
+        vllm_wm_config = to_vllm_watermark_config(
+            watermark_config,
+            stage_config.final_output_type,
         )
+        if vllm_wm_config is not None:
+            omni_engine_args.watermark_config = vllm_wm_config
 
-    filtered_engine_args_dict = filter_dataclass_kwargs(OmniEngineArgs, engine_args_dict)
-    if api_process_count != 1 or api_process_rank != 0:
-        filtered_engine_args_dict["_api_process_count"] = api_process_count
-        filtered_engine_args_dict["_api_process_rank"] = api_process_rank
+        # Guard against a per-stage world size that its assigned ``devices`` cannot
+        # satisfy (issue #5003). A top-level ``--tensor-parallel-size`` is broadcast
+        # to every stage, but ``devices`` is not, so a stage can end up with e.g.
+        # tensor_parallel_size=4 while still holding a single-GPU deploy default.
+        # Without --strategy-config the strategy-path device check never runs, so
+        # the mismatch used to surface only as an opaque worker-side assertion
+        # ("DP adjusted local rank N is out of bounds for M devices."). Re-run the
+        # same check here, before workers spawn, to fail early with a clear message.
+        _check_stage_device_layout(stage_config, filtered_engine_args_dict, local_replica_count=local_replica_count)
 
-    # _to_dict serializes dataclass fields (e.g. StructuredOutputsConfig) into
-    # plain dicts.  When OmniEngineArgs is instantiated with the dict, these
-    # fields remain dicts instead of being reconstructed as dataclass objects.
-    # Later, EngineArgs.create_engine_config() does
-    #   self.structured_outputs_config.reasoning_parser = ...
-    # which fails on a plain dict.  Reconstruct the dataclass here.
-    soc = filtered_engine_args_dict.get("structured_outputs_config")
-    if isinstance(soc, dict):
-        from vllm.config import StructuredOutputsConfig
+        # Multi-stage pipelines (qwen3_tts code2wav, etc.) set max_model_len
+        # larger than HF max_position_embeddings by design. vLLM's validator
+        # rejects that without the env flag.
+        if filtered_engine_args_dict.get("max_model_len") is not None and not os.environ.get(
+            "VLLM_ALLOW_LONG_MAX_MODEL_LEN"
+        ):
+            os.environ["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
+            logger.debug(
+                "Auto-set VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 for stage %s (max_model_len=%s).",
+                stage_id,
+                filtered_engine_args_dict["max_model_len"],
+            )
 
-        filtered_engine_args_dict["structured_outputs_config"] = StructuredOutputsConfig(**soc)
-
-    omni_engine_args = OmniEngineArgs(**filtered_engine_args_dict)
-
-    # extract the vLLM config arg from Omni's watermark config if we have text watermarking
-    # explicitly configured and it's supported, otherwise delegate to vLLM's default.
-    # NOTE: text watermarking in vLLM is only implemented for model runner v2.
-    vllm_wm_config = to_vllm_watermark_config(
-        watermark_config,
-        stage_config.final_output_type,
-    )
-    if vllm_wm_config is not None:
-        omni_engine_args.watermark_config = vllm_wm_config
-
-    # Guard against a per-stage world size that its assigned ``devices`` cannot
-    # satisfy (issue #5003). A top-level ``--tensor-parallel-size`` is broadcast
-    # to every stage, but ``devices`` is not, so a stage can end up with e.g.
-    # tensor_parallel_size=4 while still holding a single-GPU deploy default.
-    # Without --strategy-config the strategy-path device check never runs, so
-    # the mismatch used to surface only as an opaque worker-side assertion
-    # ("DP adjusted local rank N is out of bounds for M devices."). Re-run the
-    # same check here, before workers spawn, to fail early with a clear message.
-    _check_stage_device_layout(stage_config, filtered_engine_args_dict, local_replica_count=local_replica_count)
-
-    # Multi-stage pipelines (qwen3_tts code2wav, etc.) set max_model_len
-    # larger than HF max_position_embeddings by design. vLLM's validator
-    # rejects that without the env flag.
-    if filtered_engine_args_dict.get("max_model_len") is not None and not os.environ.get(
-        "VLLM_ALLOW_LONG_MAX_MODEL_LEN"
-    ):
-        os.environ["VLLM_ALLOW_LONG_MAX_MODEL_LEN"] = "1"
-        logger.debug(
-            "Auto-set VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 for stage %s (max_model_len=%s).",
-            stage_config.stage_id,
-            filtered_engine_args_dict["max_model_len"],
+        vllm_config = omni_engine_args.create_engine_config(
+            usage_context=UsageContext.LLM_CLASS,
+            headless=headless,
         )
-
-    vllm_config = omni_engine_args.create_engine_config(
-        usage_context=UsageContext.LLM_CLASS,
-        headless=headless,
-    )
-    executor_class = Executor.get_class(vllm_config)
+        executor_class = Executor.get_class(vllm_config)
 
     # Upgrade vanilla INCConfig to OmniINCConfig for multi-stage models.
     upgraded = OmniINCConfig.maybe_upgrade(vllm_config.quant_config)

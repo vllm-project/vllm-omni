@@ -456,6 +456,121 @@ def test_build_vllm_config_upgrades_inc_quant_config_in_place(monkeypatch):
     assert executor_class is sentinel_executor
 
 
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("fail_create", [False, True])
+@pytest.mark.parametrize("prior_value", [None, "0"])
+def test_build_vllm_config_applies_and_restores_stage_runtime_env(
+    monkeypatch, tmp_path, typed: bool, fail_create: bool, prior_value: str | None
+):
+    env_key = "VLLM_USE_BREAKABLE_CUDAGRAPH"
+    long_len_key = "VLLM_ALLOW_LONG_MAX_MODEL_LEN"
+    if prior_value is None:
+        monkeypatch.delenv(env_key, raising=False)
+    else:
+        monkeypatch.setenv(env_key, prior_value)
+    monkeypatch.delenv(long_len_key, raising=False)
+    observed: list[tuple[str, str | None, str | None]] = []
+    fake_config = _FakeEngineConfig(quant_config=None)
+    sentinel_executor = object()
+
+    def create_engine_config(_self, **_kwargs):
+        observed.append(("create_engine_config", os.environ.get(env_key), os.environ.get(long_len_key)))
+        if fail_create:
+            raise RuntimeError("boom")
+        return fake_config
+
+    def get_executor(_config):
+        observed.append(("get_class", os.environ.get(env_key), os.environ.get(long_len_key)))
+        return sentinel_executor
+
+    monkeypatch.setattr(stage_init_utils.OmniEngineArgs, "create_engine_config", create_engine_config)
+    monkeypatch.setattr(stage_init_utils.Executor, "get_class", get_executor)
+    monkeypatch.setattr(stage_init_utils.OmniINCConfig, "maybe_upgrade", lambda quant_config: quant_config)
+
+    stage_env = {env_key: "1", long_len_key: "0"}
+    if typed:
+        stage: object = VllmOmniARStageConfig(
+            stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="thinker"),
+            runtime_config=OmniStageRuntimeConfig(devices="0", env=stage_env),
+        )
+    else:
+        stage = types.SimpleNamespace(
+            stage_id=0,
+            stage_type="llm",
+            engine_args={},
+            runtime={"devices": "0", "env": stage_env},
+            final_output_type=None,
+        )
+
+    engine_args_dict = {"model": str(tmp_path), "max_model_len": 4096, "use_v2_model_runner": True}
+    if fail_create:
+        with pytest.raises(RuntimeError, match="boom"):
+            build_vllm_config(stage, str(tmp_path), engine_args_dict=engine_args_dict)
+        assert observed == [("create_engine_config", "1", "0")]
+    else:
+        vllm_config, executor_class = build_vllm_config(stage, str(tmp_path), engine_args_dict=engine_args_dict)
+        assert vllm_config is fake_config
+        assert executor_class is sentinel_executor
+        assert observed == [("create_engine_config", "1", "0"), ("get_class", "1", "0")]
+
+    assert os.environ.get(env_key) == prior_value
+    assert long_len_key not in os.environ
+
+
+def test_build_logical_stage_init_plans_isolates_stage_runtime_env(monkeypatch, tmp_path):
+    env_key = "VLLM_USE_BREAKABLE_CUDAGRAPH"
+    monkeypatch.delenv(env_key, raising=False)
+    seen_by_stage: list[tuple[int, str | None]] = []
+
+    def create_engine_config(self, **_kwargs):
+        seen_by_stage.append((self.stage_id, os.environ.get(env_key)))
+        return _FakeEngineConfig(quant_config=None)
+
+    monkeypatch.setattr(stage_init_utils.OmniEngineArgs, "create_engine_config", create_engine_config)
+    monkeypatch.setattr(stage_init_utils.Executor, "get_class", lambda _config: object)
+    monkeypatch.setattr(stage_init_utils.OmniINCConfig, "maybe_upgrade", lambda quant_config: quant_config)
+    monkeypatch.setattr(stage_runtime, "get_stage_connector_spec", lambda **_kwargs: {})
+    monkeypatch.setattr(stage_runtime, "resolve_omni_kv_config_for_stage", lambda *_args: (None, None, None))
+    monkeypatch.setattr(
+        stage_runtime,
+        "build_engine_args_dict_from_omni_stage_config",
+        lambda stage_cfg, *_args, **_kwargs: {
+            "model": str(tmp_path),
+            "stage_id": stage_cfg.stage_pipeline_config.stage_id,
+            "use_v2_model_runner": True,
+        },
+    )
+
+    stage0 = VllmOmniARStageConfig(
+        stage_pipeline_config=StagePipelineConfig(stage_id=0, model_stage="thinker"),
+        runtime_config=OmniStageRuntimeConfig(devices="0", env={env_key: "1"}),
+    )
+    stage1 = VllmOmniARStageConfig(
+        stage_pipeline_config=StagePipelineConfig(stage_id=1, model_stage="talker"),
+        runtime_config=OmniStageRuntimeConfig(devices="1"),
+    )
+    runtime = object.__new__(StageRuntime)
+    runtime._stage_configs = [stage0, stage1]
+    runtime._model = str(tmp_path)
+    runtime._tokenizer = None
+    runtime._async_chunk = False
+    runtime._client_count = 1
+    runtime._api_process_rank = 0
+    runtime._watermark_config = None
+    runtime._get_local_replica_counts = lambda: None
+    runtime._get_replica_launch_mode = lambda _stage_id, _replica_id: "local"
+
+    plans = runtime._build_logical_stage_init_plans(
+        omni_transfer_config=None,
+        replicas_per_stage=[1, 1],
+        replica_devices_map={},
+    )
+
+    assert len(plans) == 2
+    assert seen_by_stage == [(0, "1"), (1, None)]
+    assert env_key not in os.environ
+
+
 def test_orchestrator_startup_timeout_warns_how_to_raise_limits(monkeypatch):
     engine = object.__new__(AsyncOmniEngine)
     engine.orchestrator_thread = types.SimpleNamespace(is_alive=lambda: True)
