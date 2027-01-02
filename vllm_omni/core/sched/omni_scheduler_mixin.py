@@ -247,8 +247,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             )
         return cache
 
-    def _enforce_kstep_span_uniformity(self, scheduler_output: SchedulerOutput) -> None:
-        """Book uniform spans on the *scheduled* output before dispatch.
+    def _enforce_kstep_span_uniformity(self, scheduler_output: SchedulerOutput) -> str | None:
+        """Book uniform spans before dispatch and report any single-frame rewrite.
 
         The pre-schedule guard above reasons about request state, but the
         actual per-request frame count is only fixed inside upstream
@@ -280,11 +280,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         only coexist with single-frame decode rows, so any drafts go.
         """
         if not self._talker_kstep_armed():
-            return
+            return None
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
         spec_tokens = scheduler_output.scheduled_spec_decode_tokens
         if not num_scheduled_tokens:
-            return
+            return None
         requests = getattr(self, "requests", {})
         if any(
             (request := requests.get(rid)) is not None
@@ -299,7 +299,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                 num_scheduled_tokens[rid] -= len(drafts)
             spec_tokens.clear()
             scheduler_output.total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
-            return
+            return "post_prompt"
         dynamic_lookup = getattr(self, "dynamic_sd_lookup", None)
         vllm_config = getattr(self, "vllm_config", None)
         device_config = getattr(vllm_config, "device_config", None)
@@ -319,6 +319,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             max_drafts = int(getattr(self, "num_spec_tokens", 0) or 0)
             if not 0 <= target <= max_drafts:
                 raise ValueError(f"Dynamic Talker draft count {target} is outside [0, {max_drafts}]")
+            if target == 0 and not spec_tokens:
+                return "dynamic_single"
             uniform_decode = len(spec_tokens) == len(num_scheduled_tokens) and all(
                 len(drafts) >= target and num_scheduled_tokens[rid] == len(drafts) + 1
                 for rid, drafts in spec_tokens.items()
@@ -332,9 +334,8 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                         del spec_tokens[rid]
                 scheduler_output.total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
                 scheduler_output.num_spec_tokens_to_schedule = target
-                return
+                return "dynamic_single" if target == 0 else None
         changed = False
-        min_frames = None
         if any(n > 1 and rid not in spec_tokens for rid, n in num_scheduled_tokens.items()):
             # Mixed step: a prefill/extend row next to a drafted decode row
             # is exactly the non-uniform shape the runner dies on.
@@ -343,7 +344,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                     num_scheduled_tokens[rid] = 1
                 spec_tokens.clear()
                 changed = True
-                min_frames = 0
         elif spec_tokens:
             num_spec_tokens = int(getattr(self, "num_spec_tokens", 0) or 0)
             uniform_full = len(spec_tokens) == len(num_scheduled_tokens) and {len(v) for v in spec_tokens.values()} == {
@@ -360,18 +360,18 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
                         num_scheduled_tokens[rid] -= len(v)
                 spec_tokens.clear()
                 changed = True
-                min_frames = 0
         if changed:
             scheduler_output.total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
             logger.warning(
                 "[kstep] booked spans were non-uniform; rewrote the step to a "
-                "uniform %d-frame batch (%d rows, total=%d, per_req=%s) instead of "
+                "single-frame decode (%d rows, total=%d, per_req=%s) instead of "
                 "feeding the multi-frame loop spans it declines",
-                min_frames,
                 len(num_scheduled_tokens),
                 scheduler_output.total_num_scheduled_tokens,
                 dict(num_scheduled_tokens),
             )
+            return "post_rewrite"
+        return None
 
     def _init_omni_io_scheduling_state(self) -> None:
         """Initialize scheduler state shared by AR and generation stages."""

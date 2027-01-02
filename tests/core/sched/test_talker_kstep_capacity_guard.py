@@ -18,15 +18,20 @@ from typing import TypedDict
 
 import pytest
 import torch
-from vllm.config import CacheConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
+from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, SpeculativeConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+from tests.core.sched.test_generation_scheduler_init import _config
+from tests.core.sched.test_minicpmo_terminal_row import _Request
+from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler, VLLMScheduler
+from vllm_omni.core.sched.talker_kstep_stats import TalkerKStepStats
 from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
 from vllm_omni.request import OmniStreamingUpdate
 
@@ -122,7 +127,6 @@ def test_unknown_capacity_keeps_the_pre_drop_behaviour():
 def _dynamic_sched(*, device="cuda", eager=True):
     sched = _sched(running=[], waiting=[], max_num_running_reqs=16)
     sched.num_spec_tokens = 7
-    from vllm.config import SpeculativeConfig
     from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 
     config = SpeculativeConfig(
@@ -295,6 +299,7 @@ def test_resumed_single_token_condition_is_not_booked_as_kstep_decode(with_decod
             num_output_placeholders=0,
             use_structured_output=False,
         )
+    stats = sched._talker_kstep_stats = TalkerKStepStats(interval=10)
     output = _booked_output([15] * len(sched.requests))
     output.has_structured_output_requests = False
     sched._update_after_schedule(output)
@@ -305,6 +310,9 @@ def test_resumed_single_token_condition_is_not_booked_as_kstep_decode(with_decod
     # The schedule() backstop sees already-advanced counts and stays idempotent.
     sched._enforce_kstep_span_uniformity(output)
     assert output.total_num_scheduled_tokens == len(sched.requests)
+    assert stats.steps == stats.frames == int(with_decode_peer)
+    assert stats.fallbacks == ({"mixed_prefill": 1} if with_decode_peer else {})
+    assert stats.paths == ({"post_prompt": 1} if with_decode_peer else {})
     # The next codec decode can still use the configured K-step width.
     for request in sched.requests.values():
         request.num_tokens = request.num_computed_tokens + 1
@@ -314,6 +322,8 @@ def test_resumed_single_token_condition_is_not_booked_as_kstep_decode(with_decod
     sched._update_after_schedule(decode)
     assert decode.num_scheduled_tokens == dict.fromkeys(sched.requests, 16)
     assert sched.requests[0].num_computed_tokens == 163
+    assert stats.steps == 1 + int(with_decode_peer)
+    assert stats.frames == 16 + int(with_decode_peer)
 
 
 def test_generation_scheduler_folds_drafts_before_booking(monkeypatch):
@@ -810,10 +820,13 @@ def _model_runner_output(req_ids: list[str], tokens_per_req: list[list[int]]) ->
     )
 
 
-def test_real_upstream_schedule_kv_holding_admission_prevents_nonuniform_booking(mocker):
+@pytest.mark.parametrize("record_stats", [False, True])
+def test_real_upstream_schedule_kv_holding_admission_prevents_nonuniform_booking(mocker, record_stats):
     sched = _real_kstep_scheduler(mocker, max_num_seqs=4, num_spec_tokens=7)
     assert sched._talker_kstep_armed() is True
     assert sched.num_spec_tokens == 7
+    stats = TalkerKStepStats(interval=1) if record_stats else None
+    sched._talker_kstep_stats = stats
 
     active = Request("req-active", list(range(16)), SamplingParams(max_tokens=64), None)
     resumed = Request("req-resumed", list(range(16)), SamplingParams(max_tokens=64), None)
@@ -837,6 +850,9 @@ def test_real_upstream_schedule_kv_holding_admission_prevents_nonuniform_booking
     assert parked_step.num_scheduled_tokens == {"req-active": 8}
     assert parked_step.scheduled_spec_decode_tokens == {"req-active": [0] * 7}
     assert resumed in sched.kv_holding_waiting
+    if stats is not None:
+        assert (stats.steps, stats.frames) == (1, 8)
+        assert not stats.fallbacks and not stats.paths
     sched.update_from_output(parked_step, _model_runner_output(["req-active"], [[0] * 8]))
 
     construct_next_stage_streaming_input_prompt({"meta": {"next_stage_prompt_len": 20}}, resumed)
@@ -867,6 +883,10 @@ def test_real_upstream_schedule_kv_holding_admission_prevents_nonuniform_booking
     assert mixed_step.num_scheduled_tokens == before_booking
     assert mixed_step.scheduled_spec_decode_tokens == {}
     assert resumed in sched.running
+    if stats is not None:
+        assert (stats.steps, stats.frames) == (2, 9)
+        assert stats.fallbacks == {"mixed_prefill": 1}
+        assert stats.paths == {"pre_clear": 1}
 
 
 def test_real_upstream_schedule_full_active_cap_keeps_drafts(mocker):
@@ -890,3 +910,335 @@ def test_real_upstream_schedule_full_active_cap_keeps_drafts(mocker):
     assert step1.num_scheduled_tokens == {"req-1": 8, "req-2": 8}
     assert step1.scheduled_spec_decode_tokens == {"req-1": [0] * 7, "req-2": [0] * 7}
     assert r3 in sched.kv_holding_waiting
+
+
+@pytest.fixture
+def talker_config(monkeypatch, mocker):
+    def upstream_init(self, config):
+        self.vllm_config = config
+        self.max_num_running_reqs = config.scheduler_config.max_num_seqs
+        self.kv_cache_manager = mocker.Mock(spec=KVCacheManager)
+
+    monkeypatch.setattr(VLLMScheduler, "__init__", upstream_init)
+    mocker.patch("vllm_omni.core.sched.omni_ar_scheduler.install_decode_allocate_fast_path")
+    config = _config()
+    config.model_config.model_stage = "tts"
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=12, prompt_lookup_min=1, prompt_lookup_max=1
+    )
+    return config
+
+
+@pytest.mark.parametrize(
+    ("interval", "override", "expected"),
+    [(None, None, None), (0, None, None), (2, None, 2), (2, 0, None), (2, 10, 10)],
+)
+def test_kstep_stats_interval(talker_config, interval, override, expected):
+    if interval is not None:
+        talker_config.additional_config = {"talker_kstep_stats_interval": interval}
+    if override is not None:
+        talker_config.model_config.stage_connector_config["extra"]["talker_kstep_stats_interval"] = override
+
+    stats = OmniARScheduler(talker_config)._talker_kstep_stats
+    if expected is None:
+        assert stats is None
+    else:
+        assert stats.interval == expected
+        assert stats.steps == stats.frames == 0
+
+
+def test_kstep_stats_interval_ignored_by_thinker(talker_config):
+    talker_config.model_config.model_stage = "llm"
+    talker_config.model_config.architecture = "MiniCPMO55OmniForConditionalGeneration"
+    talker_config.additional_config = {"talker_kstep_stats_interval": 1}
+    assert OmniARScheduler(talker_config)._talker_kstep_stats is None
+
+
+@pytest.mark.parametrize("stage", ["llm", "tts"])
+@pytest.mark.parametrize("preempted", [False, True])
+def test_kstep_stats_exclude_terminal_draft_trimming(talker_config, monkeypatch, stage, preempted):
+    model = talker_config.model_config
+    model.model_arch = model.architecture = "MiniCPMO45OmniForConditionalGeneration"
+    model.model_stage = stage
+    model.stage_id = 0 if stage == "llm" else 1
+    model.session_mode = "turn"
+    model.async_chunk = False
+    talker_config.device_config = DeviceConfig(device="cpu")
+    talker_config.additional_config = {"talker_kstep_stats_interval": 1}
+    monkeypatch.setattr(VLLMScheduler, "_update_after_schedule", lambda self, step: None)
+    sched = OmniARScheduler(talker_config)
+    sched.max_model_len = 4096
+    sched.num_sampled_tokens_per_step = 1
+    sched.num_spec_tokens = talker_config.speculative_config.num_speculative_tokens
+
+    stopped = _Request(request_id="stop", status=RequestStatus.FINISHED_LENGTH_CAPPED)
+    if preempted:
+        stopped.num_computed_tokens = 0
+    finished = sched._defer_minicpmo45_terminal_row(stopped, preempted=preempted)
+    assert finished is (stage == "tts")
+    if finished:
+        assert not sched._minicpmo45_terminal_rows
+        first = _Request(request_id="live")
+    else:
+        first = stopped
+        first.status = RequestStatus.RUNNING
+        first.num_computed_tokens = first.num_tokens - 1
+
+    sched.requests = {first.request_id: first, "peer": _Request(request_id="peer")}
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens = dict.fromkeys(sched.requests, 13)
+    output.scheduled_spec_decode_tokens = {rid: [1] * 12 for rid in sched.requests}
+    output.total_num_scheduled_tokens = 26
+    sched._update_after_schedule(output)
+
+    stats = sched._talker_kstep_stats
+    if stage == "llm":
+        assert output.num_scheduled_tokens == {"stop": 1, "peer": 13}
+        assert stats is None
+    else:
+        assert output.num_scheduled_tokens == {"live": 13, "peer": 13}
+        assert (stats.steps, stats.frames) == (1, 13)
+        assert not stats.fallbacks
+
+
+def test_kstep_stats_interval_requires_multiframe_decode(talker_config):
+    talker_config.speculative_config = None
+    talker_config.additional_config = {"talker_kstep_stats_interval": 1}
+    assert OmniARScheduler(talker_config)._talker_kstep_stats is None
+
+
+@pytest.mark.parametrize("interval", [True, False, -1, 0.0, 1.5, "1", "", None, []])
+def test_kstep_stats_interval_rejects_invalid_values(talker_config, interval):
+    talker_config.additional_config = {"talker_kstep_stats_interval": interval}
+    with pytest.raises(ValueError, match="talker_kstep_stats_interval"):
+        OmniARScheduler(talker_config)
+
+
+def test_kstep_stats_interval_rejects_empty_connector_override(talker_config):
+    talker_config.additional_config = {"talker_kstep_stats_interval": 2}
+    talker_config.model_config.stage_connector_config["extra"]["talker_kstep_stats_interval"] = ""
+    with pytest.raises(ValueError, match="talker_kstep_stats_interval"):
+        OmniARScheduler(talker_config)
+
+
+@pytest.fixture
+def measured_talker(talker_config, monkeypatch):
+    monkeypatch.setattr(VLLMScheduler, "_update_after_schedule", lambda self, step: None)
+    talker_config.additional_config = {"talker_kstep_stats_interval": 2}
+    sched = OmniARScheduler(talker_config)
+    sched.num_spec_tokens = talker_config.speculative_config.num_speculative_tokens
+    sched.max_model_len = 4096
+    sched.waiting = []
+    sched.requests = {i: _req([1] * 12) for i in range(3)}
+    for rid, req in sched.requests.items():
+        req.request_id = rid
+    sched.running = list(sched.requests.values())
+    return sched
+
+
+def test_kstep_stats_count_steps_not_rows_or_backstop_calls(measured_talker, mocker):
+    sched = measured_talker
+    log = mocker.patch("vllm_omni.core.sched.talker_kstep_stats.logger.info")
+    full = _booked_output([12, 12])
+    sched._update_after_schedule(full)
+    sched._enforce_kstep_span_uniformity(full)
+    log.assert_not_called()
+
+    mixed = _booked_output([12, 12, 19])
+    del mixed.scheduled_spec_decode_tokens[2]
+    sched.requests[2].num_computed_tokens = 0
+    sched._update_after_schedule(mixed)
+    sched._enforce_kstep_span_uniformity(mixed)
+    assert mixed.num_scheduled_tokens == {0: 1, 1: 1, 2: 20}
+    assert mixed.total_num_scheduled_tokens == 22
+    log.assert_called_once()
+    assert log.call_args.args[1:] == (2, 14, 7.0, 0, {"mixed_prefill": 1}, {"post_rewrite": 1})
+
+
+@pytest.mark.parametrize("reason", ["context_limit", "prefill_pending", "span_mismatch"])
+def test_kstep_stats_preserve_pre_schedule_reason(measured_talker, reason):
+    sched = measured_talker
+    if reason == "context_limit":
+        sched.running = sched.running[:1]
+        sched.max_model_len = 113
+    elif reason == "prefill_pending":
+        sched.waiting = [object()]
+    else:
+        sched.running[1].num_tokens = 102
+    sched._drop_talker_drafts_if_prefill_pending()
+    if reason == "context_limit":
+        output = _booked_output([11])
+    else:
+        assert not sched.running[0].spec_token_ids
+        output = _booked_output([0])
+        output.scheduled_spec_decode_tokens.clear()
+    sched._update_after_schedule(output)
+    assert output.num_scheduled_tokens == {0: 1}
+    sched._update_after_schedule(output)
+    assert sched._talker_kstep_stats.fallbacks == {reason: 1, "no_drafts": 1}
+    path = "post_rewrite" if reason == "context_limit" else "pre_clear"
+    assert sched._talker_kstep_stats.paths == {path: 1, "no_change": 1}
+
+
+def test_kstep_stats_kv_reentry_near_limit_is_not_mixed_prefill(measured_talker):
+    sched = measured_talker
+    sched.running = [sched.requests[0]]
+    resumed = sched.requests[1]
+    resumed.status = RequestStatus.WAITING
+    resumed.num_computed_tokens = sched.max_model_len - sched.num_spec_tokens
+    resumed.num_tokens = resumed.num_computed_tokens + 1
+    resumed.spec_token_ids = []
+    sched.kv_holding_waiting = [resumed]
+    sched._drop_talker_drafts_if_prefill_pending()
+    assert not sched.running[0].spec_token_ids
+
+    output = _booked_output([0, 0])
+    output.scheduled_spec_decode_tokens.clear()
+    sched._update_after_schedule(output)
+    stats = sched._talker_kstep_stats
+    assert (stats.steps, stats.frames) == (1, 1)
+    assert stats.fallbacks == {"prefill_pending": 1}
+    assert stats.paths == {"pre_clear": 1}
+
+
+def test_kstep_stats_skip_empty_and_attribute_final_span_rewrite(measured_talker):
+    sched = measured_talker
+    sched.waiting = [object()]
+    sched._drop_talker_drafts_if_prefill_pending()
+    sched._update_after_schedule(_booked_output([]))
+    sched._update_after_schedule(_booked_output([12, 5]))
+    stats = sched._talker_kstep_stats
+    assert stats.steps == stats.frames == 1
+    assert stats.fallbacks == {"span_mismatch": 1}
+    assert stats.paths == {"post_rewrite": 1}
+
+
+def test_kstep_stats_dynamic_policy_is_not_a_fallback(measured_talker):
+    sched = measured_talker
+    dynamic = _dynamic_sched()
+    sched.vllm_config.device_config = dynamic.vllm_config.device_config
+    sched.vllm_config.model_config.enforce_eager = True
+    sched.dynamic_sd_lookup = dynamic.dynamic_sd_lookup
+    sched._update_after_schedule(_booked_output([12, 12]))
+    single = _booked_output([12, 12, 12])
+    sched._update_after_schedule(single)
+    assert not single.scheduled_spec_decode_tokens
+    sched._update_after_schedule(single)
+    stats = sched._talker_kstep_stats
+    assert (stats.steps, stats.frames, stats.dynamic_single) == (3, 4 + 1 + 1, 2)
+    assert not stats.fallbacks and not stats.paths
+
+
+@pytest.mark.parametrize("computed", [48, 50, 100])
+@pytest.mark.parametrize("path", ["pre_clear", "post_rewrite"])
+def test_kstep_stats_classify_one_and_two_by_prompt_progress(measured_talker, computed, path):
+    sched = measured_talker
+    peer = sched.requests[1]
+    peer.num_computed_tokens = computed
+    peer.num_tokens = computed + 2
+    peer.spec_token_ids = []
+    sched.running = sched.running[:2]
+    if path == "pre_clear":
+        sched._drop_talker_drafts_if_prefill_pending()
+        output = _booked_output([0, 1])
+        output.scheduled_spec_decode_tokens.clear()
+    else:
+        output = _booked_output([12, 1])
+        del output.scheduled_spec_decode_tokens[1]
+    sched._update_after_schedule(output)
+    stats = sched._talker_kstep_stats
+    assert output.num_scheduled_tokens == {0: 1, 1: 2}
+    assert stats.steps == stats.frames == 1
+    reason = "mixed_prefill" if computed < 50 else "span_mismatch"
+    assert stats.fallbacks == {reason: 1}
+    assert stats.paths == {path: 1}
+
+
+def test_kstep_stats_clear_on_wide_decode_peer(measured_talker):
+    sched = measured_talker
+    sched.running = sched.running[:2]
+    sched.requests[0].spec_token_ids = []
+    sched.requests[1].num_tokens = 102
+    sched._drop_talker_drafts_if_prefill_pending()
+    assert not sched.requests[1].spec_token_ids
+    output = _booked_output([0, 1])
+    output.scheduled_spec_decode_tokens.clear()
+    sched._update_after_schedule(output)
+    assert sched._talker_kstep_stats.paths == {"pre_clear": 1}
+    assert sched._talker_kstep_stats.fallbacks == {"span_mismatch": 1}
+
+
+@pytest.mark.parametrize("cleared_elsewhere", [False, True])
+def test_kstep_stats_guard_without_booked_clear(measured_talker, cleared_elsewhere):
+    sched = measured_talker
+    sched.waiting = [object()]
+    sched.running = sched.running[:2] if cleared_elsewhere else sched.running[:1]
+    sched.requests[0].spec_token_ids = []
+    sched._drop_talker_drafts_if_prefill_pending()
+    output = _booked_output([0])
+    output.scheduled_spec_decode_tokens.clear()
+    sched._update_after_schedule(output)
+    assert sched._talker_kstep_stats.paths == {"no_change": 1}
+    assert sched._talker_kstep_stats.fallbacks == {"no_drafts": 1}
+
+
+def test_kstep_stats_both_guards_count_one_step(measured_talker):
+    sched = measured_talker
+    sched.running = sched.running[:1]
+    sched.waiting = [object()]
+    sched._drop_talker_drafts_if_prefill_pending()
+    sched.requests[1].num_computed_tokens = 49
+    output = _booked_output([0, 12])
+    del output.scheduled_spec_decode_tokens[0]
+    sched._update_after_schedule(output)
+    assert output.num_scheduled_tokens == {0: 1, 1: 1}
+    stats = sched._talker_kstep_stats
+    assert stats.steps == stats.frames == 1
+    assert stats.paths == {"pre_clear+post_prompt": 1}
+    assert stats.fallbacks == {"mixed_prefill": 1}
+
+
+def test_kstep_stats_pre_clear_and_post_rewrite_count_one_step(measured_talker, mocker):
+    sched = measured_talker
+    warning = mocker.patch("vllm_omni.core.sched.omni_scheduler_mixin.logger.warning")
+    sched.running = sched.running[:1]
+    sched.waiting = [sched.requests[1], sched.requests[2]]
+    sched.requests[2].num_computed_tokens = 46
+    sched.requests[2].num_tokens = 50
+    sched.requests[2].spec_token_ids = []
+    sched._drop_talker_drafts_if_prefill_pending()
+    assert not sched.requests[0].spec_token_ids
+    assert len(sched.requests[1].spec_token_ids) == 12
+
+    output = _booked_output([0, 12, 3])
+    output.scheduled_spec_decode_tokens = {1: sched.requests[1].spec_token_ids}
+    sched._update_after_schedule(output)
+    sched._enforce_kstep_span_uniformity(output)
+    assert output.num_scheduled_tokens == {0: 1, 1: 1, 2: 4}
+    assert output.total_num_scheduled_tokens == 6
+    assert not output.scheduled_spec_decode_tokens
+    warning.assert_called_once()
+    stats = sched._talker_kstep_stats
+    assert stats.steps == stats.frames == 1
+    assert stats.paths == {"pre_clear+post_rewrite": 1}
+    assert stats.fallbacks == {"mixed_prefill": 1}
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+def test_kstep_stats_same_mixed_batch_different_clear_points(measured_talker, mocker, waiting):
+    sched = measured_talker
+    warning = mocker.patch("vllm_omni.core.sched.omni_scheduler_mixin.logger.warning")
+    sched.running = sched.running[:1]
+    sched.waiting = [object(), object()] if waiting else []
+    sched._drop_talker_drafts_if_prefill_pending()
+    for rid, remaining in ((1, 5), (2, 4)):
+        sched.requests[rid].num_computed_tokens = 50 - remaining
+        sched.requests[rid].num_tokens = 50
+    drafts = sched.requests[0].spec_token_ids
+    output = _booked_output([len(drafts), 4, 3])
+    output.scheduled_spec_decode_tokens = {0: drafts} if drafts else {}
+    sched._update_after_schedule(output)
+    assert output.num_scheduled_tokens == {0: 1, 1: 5, 2: 4}
+    assert sched._talker_kstep_stats.fallbacks == {"mixed_prefill": 1}
+    assert sched._talker_kstep_stats.paths == {"pre_clear" if waiting else "post_rewrite": 1}
+    assert warning.call_count == int(not waiting)
