@@ -394,3 +394,43 @@ steps:
           - |
             [ -d "$${VLLM_TEST_MINIMAX_H3_MODEL:-}/FL2VA" ] && export VLLM_TEST_MINIMAX_H3_MODEL="$$VLLM_TEST_MINIMAX_H3_MODEL/FL2VA" || true
             pytest -s -v tests/e2e/online_serving/test_minimax_h3_dlo_dp2_t2va.py -m "core_model and npu and A3 and diffusion and cards_2" --run-level core_model
+
+  - group: "LingBot World · #13157 release accuracy check"
+    steps:
+      - label: "Build CUDA test image for LingBot NPU accuracy"
+        key: lingbot-npu-accuracy-ci-image
+        source_file_dependencies: [lingbot_world_accuracy, ci_npu]
+        if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"
+        timeout_in_minutes: 90
+        agents:
+          queue: medium_cpu_queue_premerge
+        commands:
+          - bash .buildkite/cuda/scripts/build-ci-image.sh
+      - label: ":full_moon: Diffusion X2V · LingBot World Accuracy Test · NPU Data"
+        key: lingbot-npu-nightly-accuracy-data
+        source_file_dependencies: [lingbot_world_accuracy, ci_npu]
+        if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"
+        timeout_in_minutes: 90
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_4
+        artifact_paths:
+          - "tests/e2e/accuracy/results/lingbot_world/npu-capture/**/*"
+        commands:
+          - python -m tests.e2e.accuracy.lingbot_world.prepare capture --profile tests/e2e/accuracy/lingbot_world/configs/npu.json --output tests/e2e/accuracy/results/lingbot_world/npu-capture
+      - label: ":full_moon: Diffusion X2V · LingBot World Accuracy Test · NPU Outputs"
+        key: lingbot-npu-nightly-accuracy
+        source_file_dependencies: [lingbot_world_accuracy, ci_npu]
+        if: build.pull_request.id == null || build.pull_request.labels includes "npu-test"
+        depends_on:
+          - step: lingbot-npu-nightly-accuracy-data
+            allow_failure: true
+          - lingbot-npu-accuracy-ci-image
+        timeout_in_minutes: 45
+        mirror_hardwares: h100_2
+        artifact_paths:
+          - "tests/e2e/accuracy/results/result_acc_*.json"
+          - "tests/e2e/accuracy/results/lingbot_world/npu/**/*"
+        commands:
+          - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/results
+          - buildkite-agent artifact download "tests/e2e/accuracy/results/lingbot_world/npu-capture/**" . --step lingbot-npu-nightly-accuracy-data || echo "Accuracy data download failed; each test will validate its required inputs"
+          - pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/npu.json --lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture --lingbot-output=tests/e2e/accuracy/results/lingbot_world/npu --run-level full_model
