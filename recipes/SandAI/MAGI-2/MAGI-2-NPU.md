@@ -313,6 +313,19 @@ overrides `transformer.shared_experts` for both shared expert types and
 the two projections (`linear_qkv` and `linear_proj`). Router weights stay
 FP32, and Split/Merge stay BF16.
 
+### Optional Qwen3.5 triangular solve on A3
+
+To accelerate MAGI-2 Base prompt encoding, add
+`"magi2_npu_gdn_solve":true` to `--custom-pipeline-args`. This requires a
+vLLM-Ascend build with the Triton FLA `solve_tril` operator. The option is
+off by default and incompatible with deterministic mode.
+
+The optimization applies to the Transformers Qwen3.5 fallback that calls
+`torch.linalg.solve_triangular` on 64-token chunks. It computes the inverse
+and applies it in FP32. Rounding differences can change the generated video
+even at a fixed seed. Other GDN implementations that bypass these solves
+do not benefit.
+
 ### Optional MoE chunking
 
 Native MoE and NPU MHMoE process up to `250000` token rows per chunk by

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 import subprocess
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import Any
 
 import torch
@@ -146,6 +146,7 @@ class Magi2TextEncoder(nn.Module):
         *,
         dtype: torch.dtype = torch.bfloat16,
         local_files_only: bool = True,
+        npu_gdn_solve: bool = False,
     ) -> None:
         super().__init__()
         from transformers import AutoProcessor, Qwen3_5Model
@@ -156,6 +157,7 @@ class Magi2TextEncoder(nn.Module):
             self.processor.chat_template = self.processor.tokenizer.chat_template
         if not self.processor.chat_template:
             raise ValueError("MAGI-2 requires a Qwen3.5 chat template on the processor or tokenizer")
+        self.npu_gdn_solve = npu_gdn_solve
         self.model = Qwen3_5Model.from_pretrained(
             model_path,
             dtype=dtype,
@@ -314,7 +316,14 @@ class Magi2TextEncoder(nn.Module):
 
         handle = self.model.language_model.layers[FEATURE_LAYER].register_forward_hook(capture)
         try:
-            with _reference_sdpa_backend(self.device):
+            solve_context: AbstractContextManager[object]
+            if self.npu_gdn_solve:
+                from .layers.npu.gdn import GdnSolveMode
+
+                solve_context = GdnSolveMode()
+            else:
+                solve_context = nullcontext()
+            with _reference_sdpa_backend(self.device), solve_context:
                 self.model(
                     inputs_embeds=features["inputs_embeds"],
                     position_ids=features["position_ids"],
