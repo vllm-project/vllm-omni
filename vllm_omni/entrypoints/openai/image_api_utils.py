@@ -126,11 +126,18 @@ def encode_image_with_compression(
         return buffer.getvalue()
 
 
+def encode_image_base64_bytes_with_compression(
+    image: PIL.Image.Image, format: str = "png", output_compression: int = 100
+) -> bytes:
+    """Encode a PIL image as ASCII base64 bytes with the requested format and compression."""
+    return base64.b64encode(encode_image_with_compression(image, format, output_compression))
+
+
 def encode_image_base64_with_compression(
     image: PIL.Image.Image, format: str = "png", output_compression: int = 100
 ) -> str:
     """Encode a PIL image as base64 with the requested format and compression."""
-    return base64.b64encode(encode_image_with_compression(image, format, output_compression)).decode("utf-8")
+    return encode_image_base64_bytes_with_compression(image, format, output_compression).decode("ascii")
 
 
 # PIL mode -> (PNG color type, channels) for 8-bit images.
