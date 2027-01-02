@@ -393,6 +393,7 @@ class OmniServeCommand(CLISubcommand):
         validate_parsed_serve_args(args)
 
     def subparser_init(self, subparsers: argparse._SubParsersAction) -> FlexibleArgumentParser:
+        """Register the serve CLI and return its explicit-value tracking parser."""
         serve_parser = subparsers.add_parser(
             self.name,
             description=DESCRIPTION,
@@ -1233,9 +1234,50 @@ class OmniServeCommand(CLISubcommand):
         omni_config_group.add_argument(
             "--weight-backend",
             "--weight_backend",
-            choices=["legacy"],
+            choices=["legacy", "unified"],
             default=None,
             help="Diffusion weight implementation (default: legacy).",
+        )
+        omni_config_group.add_argument(
+            "--diffusion-offload",
+            choices=["none", "module", "layerwise", "distributed-layerwise"],
+            default=None,
+            help="Unified CPU offload preset. Module stages DiT and encoders from private CPU storage.",
+        )
+
+        omni_config_group.add_argument(
+            "--diffusion-offload-policy",
+            default=None,
+            help="Unified offload policy as a JSON object; replaces lower-source policies as a whole.",
+        )
+        omni_config_group.add_argument(
+            "--diffusion-host-registration-limit-gib",
+            dest="host_registration_limit_gib",
+            type=float,
+            default=None,
+            help="Unified per-worker host registration ceiling in GiB (0 means unlimited).",
+        )
+        omni_config_group.add_argument(
+            "--diffusion-max-lora-rank",
+            type=int,
+            default=None,
+            help="Maximum dynamic LoRA rank for diffusion stages; requires the unified weight backend.",
+        )
+        omni_config_group.add_argument(
+            "--pin-cpu-memory",
+            dest="pin_cpu_memory",
+            action="store_const",
+            const=True,
+            default=None,
+            help="Pin offloaded CPU weights (default: enabled).",
+        )
+        omni_config_group.add_argument(
+            "--no-pin-cpu-memory",
+            dest="pin_cpu_memory",
+            action="store_const",
+            const=False,
+            default=None,
+            help="Disable pinning of offloaded CPU weights.",
         )
 
         # diffusion model offload parameters

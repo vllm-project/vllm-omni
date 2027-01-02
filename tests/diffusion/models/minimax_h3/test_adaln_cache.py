@@ -1085,3 +1085,12 @@ def test_prepare_keeps_the_digest_keyword_as_an_alias():
 
         cache.prepare(embedding, key="key-wins", digest="digest-loses")
         assert cache._key == "key-wins"
+
+
+def test_unified_adaln_default_leaves_projection_placement_to_policy(offload_model_config, monkeypatch):
+    monkeypatch.setattr(h3, "using_unified_weights", lambda: True)
+    offload_model_config.cache_config = {}
+    with torch.device("meta"):
+        model = h3.MiniMaxH3DiTModel(offload_model_config)
+    assert not model.adaln_cache.offload_weights
+    assert all(parameter.device.type == "meta" for parameter in model.parameters())

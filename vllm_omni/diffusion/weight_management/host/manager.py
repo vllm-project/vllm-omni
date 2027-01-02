@@ -186,7 +186,7 @@ class HostWeightManagerImpl:
                     (owner,) = set(shared.members).intersection(selected[group.key])
                     owners.update((name, owner) for name in group.tensors)
             owners = assign_groups(self._groups, shared.members, sizes, owners)
-        if role in ("none", "private") and not layout.sharded:
+        if role in ("none", "private") and not layout.sharded and not layout.checkpoint:
             private = PrivateHostStorage(layout)
             elections.local.take_resources().close()
             self._admission = "allocated"

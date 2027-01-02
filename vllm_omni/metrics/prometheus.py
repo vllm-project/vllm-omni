@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Omni metric families alongside upstream vLLM metrics.
 
+The API-local weight snapshot collector replaces live worker samples while
+existing families retain their ordinary or multiprocess collection paths.
+"""
+
+from collections.abc import Iterator
 from threading import Lock
 
-from prometheus_client import Counter, Gauge, Histogram
+from prometheus_client import REGISTRY, Counter, Gauge, Histogram
+from prometheus_client.core import GaugeMetricFamily
 
 from vllm_omni.metrics import definitions as defs
 
@@ -153,6 +160,89 @@ def _duplex_metric_families() -> tuple[Gauge, Counter]:
         return _duplex_families
 
 
+_weight_memory_descriptions = {
+    "pss_bytes": (
+        defs.DIFFUSION_WORKER_PSS_BYTES,
+        "Worker proportional set size in bytes.",
+        defs.DIFFUSION_MEMORY_LABELS,
+    ),
+    "host_bytes": (
+        defs.DIFFUSION_HOST_STORAGE_BYTES,
+        "Mapped host bytes; shared mappings are not apportioned.",
+        (*defs.DIFFUSION_MEMORY_LABELS, "kind"),
+    ),
+    "registered_bytes": (
+        defs.DIFFUSION_HOST_REGISTERED_BYTES,
+        "Aligned merged host registration bytes.",
+        defs.DIFFUSION_MEMORY_LABELS,
+    ),
+    "staging_bytes": (defs.DIFFUSION_STAGING_BYTES, "Fixed host staging bytes.", defs.DIFFUSION_MEMORY_LABELS),
+    "device_slot_bytes": (
+        defs.DIFFUSION_DEVICE_SLOT_BYTES,
+        "Fixed device slot bytes.",
+        (*defs.DIFFUSION_MEMORY_LABELS, "slot"),
+    ),
+    "machine_pss": (
+        defs.DIFFUSION_MACHINE_PSS_BYTES,
+        "Deployment diffusion-worker PSS summed per machine.",
+        ("model_name", "machine"),
+    ),
+}
+
+
+class _WeightMemoryCollector:
+    """Publish current worker membership without multiprocess Gauge tombstones."""
+
+    def __init__(self) -> None:
+        """Initialize the current model snapshots and their publication lock."""
+        self._lock = Lock()
+        self._snapshots: dict[str, tuple[tuple[str, tuple[str, ...], int], ...]] = {}
+
+    def replace(self, model: str, reports: dict[tuple[int, int], list[dict]], machines: dict[str, int]) -> None:
+        """Freeze bounded numeric samples before replacing one model atomically."""
+        samples: list[tuple[str, tuple[str, ...], int]] = []
+        for (stage, replica), rank_reports in reports.items():
+            for report in rank_reports:
+                labels = (model, str(stage), str(replica), str(report["rank"]))
+                for field in ("pss_bytes", "registered_bytes", "staging_bytes"):
+                    if report[field] is not None:
+                        samples.append((field, labels, report[field]))
+                for field, allowed in (
+                    ("host_bytes", defs.DIFFUSION_HOST_KINDS),
+                    ("device_slot_bytes", defs.DIFFUSION_DEVICE_SLOTS),
+                ):
+                    for kind in allowed:
+                        samples.append((field, (*labels, kind), report[field].get(kind, 0)))
+        samples.extend(("machine_pss", (model, machine), value) for machine, value in machines.items())
+        with self._lock:
+            if samples:
+                self._snapshots[model] = tuple(samples)
+            else:
+                self._snapshots.pop(model, None)
+
+    def describe(self) -> Iterator[GaugeMetricFamily]:
+        """Reserve the six public Gauge families at import-time registration."""
+        for name, description, labels in _weight_memory_descriptions.values():
+            yield GaugeMetricFamily(name, description, labels=labels)
+
+    def collect(self) -> Iterator[GaugeMetricFamily]:
+        """Collect worker samples and machine totals from the same publication."""
+        with self._lock:
+            snapshots = tuple(self._snapshots.values())
+        families = {
+            field: GaugeMetricFamily(name, description, labels=labels)
+            for field, (name, description, labels) in _weight_memory_descriptions.items()
+        }
+        for samples in snapshots:
+            for field, labels, value in samples:
+                families[field].add_metric(labels, value)
+        yield from families.values()
+
+
+_weight_memory_collector = _WeightMemoryCollector()
+REGISTRY.register(_weight_memory_collector)
+
+
 class OmniPrometheusMetrics:
     """Label-bound wrapper around the raw Prometheus metrics.
 
@@ -172,6 +262,12 @@ class OmniPrometheusMetrics:
         self._num_inference_steps = _num_inference_steps_family.labels(model_name=model_name)
         self._image_count = _image_count_family.labels(model_name=model_name)
         self._image_pixels = _image_pixels_family.labels(model_name=model_name)
+
+    def replace_weight_memory(self, reports: dict[tuple[int, int], list[dict]], machines: dict[str, int]) -> None:
+        """Publish a complete deployment snapshot after machine aggregation."""
+        if not self._log_stats:
+            return
+        _weight_memory_collector.replace(self._model_name, reports, machines)
 
     def set_running(self, n: int) -> None:
         if not self._log_stats:

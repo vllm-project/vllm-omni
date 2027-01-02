@@ -97,6 +97,10 @@ class OmniPlatformEnum(Enum):
     UNSPECIFIED = "unspecified"
 
 
+class HostRegistrationFailure(RuntimeError):  # noqa: N818 - the RFC fixes this public name
+    """A platform host-registration operation failed."""
+
+
 class OmniPlatform(Platform):
     """
     Abstract base class for vllm-omni Platform.
@@ -134,6 +138,26 @@ class OmniPlatform(Platform):
     def get_platform_name(cls) -> str:
         """Return the stable lowercase identifier for this Omni platform."""
         return cls._omni_enum.value
+
+    @classmethod
+    def host_registration_support(cls) -> tuple[bool, bool]:
+        """Return writable and read-only host-registration support."""
+        return False, False
+
+    @classmethod
+    def register_host_range(cls, address: int, length: int, *, read_only: bool) -> None:
+        """Register a caller-owned host range when the platform supports it."""
+        raise NotImplementedError("Host registration is unsupported on this platform")
+
+    @classmethod
+    def unregister_host_range(cls, address: int) -> None:
+        """Release a registration without releasing its host mapping."""
+        raise NotImplementedError("Host registration is unsupported on this platform")
+
+    @classmethod
+    def host_range_is_pinned(cls, address: int) -> bool:
+        """Return whether the address belongs to registered host memory."""
+        return False
 
     @classmethod
     def prepare_model_quant_config(cls, quant_config, *, model_config=None):

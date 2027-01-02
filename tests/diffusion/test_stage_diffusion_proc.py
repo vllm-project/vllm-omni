@@ -336,6 +336,7 @@ async def test_run_loop_exits_when_executor_fails_between_requests(failed_before
     executor = _FailingExecutor(is_dead=failed_before_loop)
     stage_proc = StageDiffusionProc.__new__(StageDiffusionProc)
     stage_proc._engine = type("_Engine", (), {"executor": executor})()
+    stage_proc._od_config = SimpleNamespace(weight_backend="legacy")
     stage_proc._active_tasks = None
     stage_proc._fatal_event = None
     try:

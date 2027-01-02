@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from operator import attrgetter
-from typing import Literal, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn
 
 import torch
 from torch import nn
@@ -41,6 +41,9 @@ from ..components import (
     invalidate_catalog,
 )
 from ..errors import ConstructionError
+
+if TYPE_CHECKING:
+    from .overlay import OverlayPlan
 
 _IMAGE_ENCODERS = frozenset(
     ("image_encoder", "vision_encoder", "vision_model", "gen_image_condition_refiner", "conditioning")
@@ -142,6 +145,7 @@ def build_catalog(
     component_facts: Mapping[str, ComponentFacts] | None = None,
     write_transient: TransientNeed = TransientNeed(0, 0),
     tensor_replacements: Mapping[str, tuple[TensorDecl, ...]] | None = None,
+    overlay: OverlayPlan | None = None,
 ) -> ComponentCatalog:
     """Register canonical ownership under declared or inferred component roots.
 
@@ -152,6 +156,18 @@ def build_catalog(
     sources = sources or {}
     component_facts = component_facts or {}
     tensor_replacements = tensor_replacements or {}
+    wrapped_layers = () if overlay is None else overlay.wrapped_layers
+    wrapper_paths = () if overlay is None else overlay.wrapper_paths
+    wrapper_depths = {} if overlay is None else overlay.wrapper_depths
+
+    def normalize(path: str) -> str:
+        """Canonicalize only recorded overlay wrapper boundaries."""
+        if not wrapped_layers:
+            return path
+        from .overlay import canonical_name
+
+        return canonical_name(path, wrapper_paths, wrapper_depths)
+
     declarations = _declarations(pipeline)
     ownership_violations: list[str] = []
     source_by_id: dict[int, tuple[str, str]] = {}
@@ -234,6 +250,8 @@ def build_catalog(
         paths = tuple(dict.fromkeys(record.paths))
         source_info = source_by_id.get(id(record.tensor))
         source = source_info[1] if source_info is not None else None
+        if source is not None and source.startswith("declared:"):
+            source = "declared:" + normalize(source.removeprefix("declared:"))
         if not record.persistent and source is None:
             continue
         module_paths = {path.rpartition(".")[0] for path in paths}
@@ -242,20 +260,24 @@ def build_catalog(
             reason = "missing ownership" if not owners else f"multiple ownership {sorted(owners)}"
             ownership_violations.append(f"{reason}: {', '.join(paths)}")
             continue
-        replaced = {canonical[id(modules[path])] in tensor_replacements for path in module_paths}
+        replaced = {normalize(canonical[id(modules[path])]) in tensor_replacements for path in module_paths}
         if True in replaced:
             if False in replaced:
                 ownership_violations.append(f"partial tensor replacement: {', '.join(paths)}")
             continue
         owner = next(iter(owners))
         tensor = record.tensor
-        primary, *aliases = paths
+        primary, *aliases = dict.fromkeys(map(normalize, paths))
         component_tensors[owner].append(
             TensorDecl(
                 primary,
                 tuple(aliases),
-                record.module,
-                record.kind if record.persistent else "data",
+                normalize(record.module),
+                "fixed_overlay"
+                if overlay is not None and id(tensor) in overlay.fixed_tensors
+                else record.kind
+                if record.persistent
+                else "data",
                 tuple(tensor.shape),
                 tensor.dtype,
                 tuple(tensor.stride()),
@@ -311,7 +333,9 @@ def build_catalog(
     result = ComponentCatalog(
         entries,
         tuple(entries),
-        overlay_slots=overlay_slots,
+        overlay_slots=overlay_slots or (() if overlay is None else overlay.overlay_slots),
+        wrapped_layers=wrapped_layers,
+        dynamic_lora=None if overlay is None else overlay.dynamic_lora,
         ownership_violations=tuple(ownership_violations),
         dtype_violations=dtype_violations,
         write_transient=write_transient,
@@ -414,7 +438,9 @@ def _validate_fields(
     for name, patterns in decl.unit_groups.items():
         if not isinstance(name, str) or not name.isidentifier():
             fail("unit_groups names must be identifiers")
-        if not isinstance(patterns, tuple) or not all(_valid_path(pattern, wildcard=True) for pattern in patterns):
+        if not isinstance(patterns, tuple) or not all(
+            _valid_path(pattern, wildcard=True, empty=True) for pattern in patterns
+        ):
             fail("unit_groups pattern must be a relative path with * matching one segment")
     group = decl.shard_group
     if group is not None:

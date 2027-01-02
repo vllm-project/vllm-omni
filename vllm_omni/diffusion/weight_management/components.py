@@ -21,7 +21,6 @@ from weakref import WeakKeyDictionary
 import torch
 from torch import nn
 
-from vllm_omni.diffusion.weight_management import execution_device as execution_device
 from vllm_omni.diffusion.weight_management.errors import ConstructionError, LifecycleError, PlanningError
 from vllm_omni.diffusion.weight_management.interfaces import storage_span
 
@@ -63,8 +62,9 @@ class FixedAdapter:
 class ComponentDecl:
     """Named component role, one or more pipeline roots, and closed planning fields.
 
-    Repeated-block and adapter targets are relative to roots. Assembly validates
-    fields; declaration registration alone does not consume them."""
+    Repeated blocks, unit groups and adapter targets are relative to roots.
+    An empty unit-group path targets each root itself. A wildcard consumes
+    exactly one child path segment."""
 
     name: str
     role: Role
@@ -333,6 +333,24 @@ def using_unified_weights() -> bool:
     return process_weight_backend() is WeightBackend.UNIFIED
 
 
+def layer_unit_groups(config: object, *, allgather: bool) -> dict[str, tuple[str, ...]]:
+    """Expose layer selectors and requested unit groups before component declaration.
+
+    Keys are the configured names or roles. A selector without groups requests
+    the default repeated blocks and is included with an empty tuple.
+    """
+    from .policy import Mode, cached_policy
+
+    policy = cached_policy(config)
+    if policy is None:
+        return {}
+    return {
+        selector.key: selector.setting.units
+        for selector in policy.selectors
+        if selector.setting is not None and selector.setting.mode is Mode.LAYER and selector.uses_allgather == allgather
+    }
+
+
 def repeated_block_paths(
     pipeline: nn.Module, component: str, *, legacy: Callable[[], Sequence[str]]
 ) -> tuple[str, ...]:
@@ -397,6 +415,13 @@ def fully_resident(pipeline: nn.Module, component: str, *, legacy: Callable[[], 
     if value is None:
         raise LifecycleError("component residency has not been committed", component=component)
     return value
+
+
+def execution_device() -> torch.device:
+    """Return the distributed rank's execution device through the existing resolver."""
+    from vllm_omni.diffusion.distributed.utils import get_local_device
+
+    return get_local_device()
 
 
 def weight_generation(pipeline: nn.Module) -> int:

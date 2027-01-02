@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Native video/audio decoder stage with explicit unified weight ownership."""
+
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
@@ -16,6 +18,7 @@ from vllm_omni.diffusion.models.interface import SupportAudioOutput, SupportsCom
 from vllm_omni.diffusion.offloader.config import offload_streams_blocks
 from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
@@ -29,6 +32,7 @@ from .pipeline_minimax_h3 import (
     _prepare_minimax_h3_video_output,
     get_minimax_h3_post_process_func,
 )
+from .unified_build import declare_native_components, validate_native_profile
 from .vae import MiniMaxH3AudioVAE, MiniMaxH3VideoVAE, resolve_minimax_h3_vae_build_fp32
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 
@@ -61,6 +65,8 @@ def resolve_minimax_h3_decoder_model_path(
 class MiniMaxH3DecoderPipeline(
     nn.Module, DiffusionPipelineProfilerMixin, SupportAudioOutput, SupportsComponentDiscovery
 ):
+    """Decode stage handoff latents with the released native codecs."""
+
     supports_step_execution: ClassVar[bool] = False
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
     dummy_run_num_frames: ClassVar[int] = 0
@@ -88,6 +94,7 @@ class MiniMaxH3DecoderPipeline(
     _is_output_owner_rank = staticmethod(MiniMaxH3Pipeline._is_output_owner_rank)
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
+        """Construct only decoder halves and register their selected sources."""
         del prefix
         super().__init__()
         additional_config = od_config.additional_config or {}
@@ -96,6 +103,8 @@ class MiniMaxH3DecoderPipeline(
         if isinstance(components, Mapping) and ({"video_vae", "audio_vae"} & components.keys()):
             raise ValueError("offline H3 VAE overrides require the complete MiniMaxH3Pipeline")
         self.od_config = od_config
+        self._unified_weights = using_unified_weights()
+        validate_native_profile(od_config, decoder=True)
         self.parallel_config = od_config.parallel_config
         self.device = get_local_device()
         model_path = Path(
@@ -139,20 +148,26 @@ class MiniMaxH3DecoderPipeline(
         )
         self.vae = self.video_vae
         self.weights_sources = []
+        declare_native_components(self)
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Leave unified writes to declarations; retain legacy constructor credit."""
         # Both VAEs are loaded from native checkpoints in the constructor.
         del weights
+        if getattr(self, "_unified_weights", False):
+            return set()
         return {name for name, _ in self.named_parameters()}
 
     @torch.no_grad()
     def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Decode paired stage latents and release storage between outputs."""
         if len(request.prompts) != 1:
             raise OmniClientError("MiniMax H3 decoder supports one request at a time")
         payload = request.prompts[0]["additional_information"]["minimax_h3_decode"]
+        self._release_stage_outputs = len(payload["video_latents"]) > 1
         videos, audios = [], []
         frame_counts = []
         for video_latent, audio_latent in zip(payload["video_latents"], payload["audio_latents"], strict=True):

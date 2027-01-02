@@ -35,6 +35,34 @@ class CudaOmniPlatform(OmniPlatform, CudaPlatformBase):
         return CudaVaeTileBackend
 
     @classmethod
+    def host_registration_support(cls) -> tuple[bool, bool]:
+        """Return CUDA support for writable and read-only host registration."""
+        from .host_registration import host_registration_support
+
+        return host_registration_support()
+
+    @classmethod
+    def register_host_range(cls, address: int, length: int, *, read_only: bool) -> None:
+        """Register a caller-owned host range with CUDA."""
+        from .host_registration import register_host_range
+
+        register_host_range(address, length, read_only=read_only)
+
+    @classmethod
+    def unregister_host_range(cls, address: int) -> None:
+        """Release a CUDA registration without releasing its host mapping."""
+        from .host_registration import unregister_host_range
+
+        unregister_host_range(address)
+
+    @classmethod
+    def host_range_is_pinned(cls, address: int) -> bool:
+        """Return whether CUDA identifies the address as host memory."""
+        from .host_registration import host_range_is_pinned
+
+        return host_range_is_pinned(address)
+
+    @classmethod
     def get_omni_ar_worker_cls(cls) -> str:
         return "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
 

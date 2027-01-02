@@ -9,6 +9,9 @@ owners:
 primary_code_paths:
   - vllm_omni/diffusion/weight_management/**
 related_code_paths:
+  - vllm_omni/diffusion/model_loader/construct.py
+  - vllm_omni/diffusion/model_loader/hub_prefetch.py
+  - vllm_omni/diffusion/registry.py
   - vllm_omni/diffusion/worker/diffusion_worker.py
   - vllm_omni/diffusion/worker/diffusion_model_runner.py
   - vllm_omni/diffusion/offloader/config.py
@@ -75,6 +78,89 @@ The guard cannot prevent arbitrary file I/O.
 
 See `tests/diffusion/weight_management/loader/test_context.py`,
 `test_context_gpu.py` and `test_trap.py` for lifecycle and read enforcement.
+
+### Source declarations and native preflight
+
+Model constructors use `build_component()` to dispatch one factory. During
+unified construction, `declare_weights()` records ordered `WeightSource` and
+`BufferSource` selections in the active context. Each module can register
+once. A nested weight declaration owns its subtree even when another path
+aliases it. A buffer source names one registered nonpersistent meta buffer.
+Custom writers are recorded for the write stage. Closing the context releases
+declarations and inspected checkpoint metadata.
+
+Pipeline sources keep the first matching file pattern selected by the
+pipeline resolver. Explicit `WeightSource.files` combines the files matched
+by all its patterns. Both apply tensor-name filters before conversion. The
+reader preserves source precedence within each pipeline namespace and uses
+the longest matching prefix for converted names.
+
+`hf_component()` creates a supported model from its configuration. It checks
+the resolved class and installed library versions against the registered
+rule table before construction. The initial table covers
+`transformers.UMT5EncoderModel`. Generated tables are drafts. Validate
+the dtype, key mapping, ties and conversions against a local checkpoint
+before registering one. Legacy calls retain the original factory and arguments.
+With `local_files_only=True`, repository IDs resolve to an existing cached
+snapshot for the requested revision, without network prefetch. A missing
+snapshot fails preflight. A cache directory is local to the worker and does
+not contribute to the shared checkpoint identity.
+
+Use `inspect_checkpoint()` to select a structure from local layout metadata.
+Safetensors inspection reads the length and JSON header. Torch inspection
+uses a ZIP checkpoint, memory mapping, `weights_only=True` and fake tensors.
+Select a nested Torch state mapping explicitly with `nested_key`. The
+reader checks file identity, modification time and size again at preflight
+and before consuming values. The inspected path retains its symlink name
+so changing the target also triggers this check.
+
+`UnifiedLoader.build_structure()` builds a registered or custom pipeline,
+checks parameter and buffer state, records the component catalog and seals
+construction. `preflight()` returns the expected manifest, per-component
+content identities and a lazy reader. A copy into a meta destination skips
+payload reads. Real consumers can request slices before copying into their
+destination. Close the loader after consumption, including on failure.
+Cache reclamation waits for a later read or closure and only advises full
+pages inside selected storage ranges. Torch views already carry their
+storage offset. Transient memory accounting only includes real storage.
+See `test_construct_api.py`, `test_hf_entry.py`, `test_reader.py`,
+`test_reader_scheduling.py`, `test_checkpoint_formats.py` and
+`test_torch_sources.py` under `tests/diffusion/weight_management/loader/`.
+
+### Automatic checkpoint mapping
+
+A module declares standard assignments or supplies a custom writer. With no
+writer, an existing module `load_weights` owns the load. Otherwise the loader
+uses standard assignments. A declaration can explicitly set
+`writer="standard"` to bypass that module method. Standard declarations
+can describe equal leading-dimension slices by post-conversion tensor name
+with `row_shards` and require the checkpoint dtype with `strict_dtype`.
+Custom writers execute normally and cannot promise that a transformed value
+is safe to map.
+
+For host placements, preflight follows standard metadata conversions to the
+winning source. A dense slice of a local safetensors tensor with the final
+dtype, shape and strides can back the tensor directly. A rename preserves
+the bytes. A cast, online quantization or arbitrary writer requires storage
+for the result. The loader keeps native storage whenever it cannot prove
+equivalence. Local units can mix the two. An AllGather unit needs a complete
+set of compatible file views or it keeps its native shard layout.
+
+The expected manifest records the byte ranges that can be mapped directly.
+Unified completes all writes, binding checks and registration attempts
+before reporting readiness. After page alignment, merging and budget
+selection, two CPU workers per rank read ahead on immutable
+checkpoint mappings. Up to four 128 MiB ranges are queued. The startup
+thread waits for each range in order, registers it while reads continue
+on later ranges, and joins the readers before rollback or handoff.
+Before publishing the transfer plan, startup splits direct copy spans at
+registration boundaries. Even adjacent registrations require separate
+host-to-device copies.
+AllGather uses only the local fragments. For staged checkpoint
+transfers, startup touches the source pages needed by this rank. The OS can
+still evict unpinned pages. There is no new deployment option. See
+`test_file_sources.py`, `test_checkpoint_storage.py` and
+`test_checkpoint_transfer.py` under `tests/diffusion/weight_management/`.
 
 ## Backend selection and runtime ownership
 
@@ -146,11 +232,23 @@ For sharded units, `flatten_shard_unit()` divides each dtype group into
 equal whole-element segments, padding the last segment as needed. Host
 groups start on page boundaries. The layout reports pages touched by
 the local segment separately from cold-start, staging and transient
-requirements. A thin load writes only owned ranges and requires fixed
+requirements. A thin load retains the owned pages and requires fixed
 tensor layouts. A full load reserves space for all segments before trimming.
 Group binding checks the planned rank and size against the process group.
 
 ## Host storage
+
+For checkpoint views the host manager verifies the file identity, size and
+modification time, opens a read-only shared mapping and checks the file again
+at seal. Keep the checkpoint immutable for the worker lifetime. The regular
+writer tracks coverage using meta targets and seal binds the final views.
+`logical_view(name)` borrows the complete file tensor including peer rows.
+Registration and transfer use the local slice. For AllGather they use the
+rank's per-dtype fragments and zero any padding in the device slot.
+
+Admission counts the union of mapped file pages by device and inode on each
+machine. The `checkpoint` host metric measures mapped address space per
+worker. It does not measure resident physical memory.
 
 `PrivateHostStorage` maps local files and exposes tensor views into them.
 A declared local replacement can require rebuilding every private file.
@@ -231,10 +329,10 @@ at the next round so all replica ranks fail together within bounded timeout.
 
 ### WM-INV-003: Coexistence isolation
 
-**Rule:** Legacy mode remains unchanged until release gates pass; new unified
-branches must be registered under
-`tests/diffusion/weight_management/coexistence/sites/` without expanding frozen
-allowlists.
+**Rule:** Legacy mode remains unchanged until release gates pass. Register new
+backend selector calls in `SELECTOR_CALL_LIMITS` in
+`tests/diffusion/weight_management/coexistence/registry.py`. Keep the frozen
+legacy allowlists unchanged.
 
 ## Offload policy and legacy translation
 
@@ -259,6 +357,14 @@ unmatched keys are returned to the caller for replica-wide validation.
 Malformed documents raise `ConfigError`. Incompatible component selections,
 including HSDP-managed components, raise `PlanningError`.
 
+Layer AllGather operates within a group of replicas of the same weight
+shard. The planner partitions by TP, EP and declared shard coordinates.
+A component with no other replica transfers locally and needs no collective
+slots. At startup ranks confirm matching content identities and layouts.
+When a model declares `repeated_blocks=()` and a single unit group, that
+group supplies the default layer partition if no units or resident layers
+are specified.
+
 The legacy offloader and policy translator share the structured config parser
 in `diffusion/offload_config.py`. Legacy imports remain available from
 `offloader.config`. Legacy distributed resident counts are resolved once the
@@ -280,3 +386,103 @@ Capacity is a separate observation. The sampler takes the smallest readable
 headroom among visible cgroup ancestors with finite limits, accounting for
 reclaimable file pages. Without a usable limit it tries MemAvailable. Missing
 capacity remains unknown. See `tests/diffusion/weight_management/host/test_record.py`.
+
+## Unified resident Offloader
+
+The planner assigns a single owner to each movable tensor. It resolves
+selectors against registered roots and computes the device budget before
+allocation. Resident entries stay on device. Module transfers use call
+boundaries, and layer transfers reuse ring buffers in declared execution
+order. A layer unit can select its root with an empty relative path or
+match one child segment with a wildcard. Each participating rank must
+agree on the collective signature before the first transfer.
+
+The transaction retains host mappings and registration handles until
+transfers complete. Commit installs hooks, binds cache generation and
+publishes residency for compilation. An abort unwinds staged resources.
+After an unsafe collective failure, the worker rejects further use of the
+runtime. The opt-in backend remains separate from legacy dispatch.
+
+See `tests/diffusion/weight_management/offload/test_planner.py`,
+`test_module_transaction.py` and `test_ring_allgather_multiproc.py` in the
+same directory for budget, rollback and reconstruction checks.
+
+The module layout keeps convolution filters aligned to 16 bytes. A
+preceding small bias can otherwise change the cuDNN kernel choice and
+BF16 rounding. The transfer ring uses independent storage for identity
+checks so it can overlap them with copies while guarding payload reuse.
+
+A module-offloaded VAE can reuse idle layer buffers when every streaming
+component evicts it before returning to layer execution. The runtime drains
+pending work and detaches prefetched weights first. It splits the module at
+a tensor boundary and allocates only the remaining aligned suffix. AllGather
+peers restart after a terminal block even if only one peer ran the VAE.
+Shard slots stay separate and admission still budgets for the full module.
+
+### Module placement planning
+
+A module transfer must cover all tensors in its unit, including tied
+storage. The planner accounts for rounding, alignment, and staging when
+direct host registration is unavailable. Placement is fixed before hooks
+are installed.
+
+### AllGather unit runtime
+
+Ranks verify the group and collective signature before consuming a ring
+slot. The runtime waits for the device transfer and collective before
+exposing a complete unit. If execution fails after collective submission,
+buffers that may still be in use stay alive until process exit. The worker
+must exit instead of scheduling further collectives on that group.
+
+## Writing and finalization
+
+The loader derives read order and ownership from the placement plan.
+Before writing a native checkpoint it checks the expected manifest and
+prepares adapter and quantization metadata. During thin loading, a tensor
+wholly outside the rank's range has a meta destination. When an ordinary
+tensor spans a boundary, the writer fills the full CPU view. After the
+write, host storage queues pages wholly outside the local range for
+reclamation. Quantization producers with partial output support can
+write just the owned interval.
+
+Finalization checks the resulting tensor metadata before the runtime can
+commit. Diffusers and HSDP have dedicated paths for wrapping and
+finalization. Fixed adapters and dynamic slots participate in the
+catalog. A dynamic adapter change invalidates cached projections through
+the weight generation counter. See `tests/diffusion/weight_management/loader/`
+for bounded reads, final manifests, online quantization, HSDP and overlay
+tests.
+
+## Native MiniMax H3 checkpoint ownership
+
+The FL2VA pipeline declares the DiT, text encoder, video VAE encoder and
+decoder, and audio VAE separately. The DiT exposes AdaLN projections as
+the `adaln` unit group. The text encoder declares its own tensor parallel
+group so only ranks with matching shards can share transfers.
+
+The native DiT loader reorders grouped QKV rows and the text encoder
+fuses checkpoint projections. These transformations require materialized
+weights even at TP1. The unified loader controls the source reads and the
+host weight manager shares the resulting storage across replicas. Native
+VAE writers load the parameters and persistent buffers while excluding
+derived rotary caches. For the H3 audio fast path, the writer rounds
+checkpoint values to the construction dtype, then folds convolution weights
+and computes SnakeBeta coefficients in FP32 on the load device. Offloaded
+decoders stage these CPU results with the rest of the audio VAE.
+FastH3 and VDN adapters validate their branch
+assignments against the component catalog before the loader writes weights.
+
+## Startup and execution
+
+The default backend remains legacy. With unified loading, the worker
+uses one resolved policy for construction, host admission, device
+placement and request execution. Ranks confirm readiness before writes
+and confirm commit before compilation. A failure before handoff closes
+the startup transaction. The model runner owns the committed runtime
+and enters its execution scope for each request or step.
+
+Weight reports distinguish host mappings, physical memory samples and
+device resources. Summing per-process resident bytes can count a shared
+mapping more than once. Use the proportional memory fields when comparing
+workers. See `tests/diffusion/weight_management/test_startup_faults.py`
+and `tests/metrics/test_weight_memory_exporter.py`.

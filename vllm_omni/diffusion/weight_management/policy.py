@@ -9,16 +9,22 @@ raises PlanningError. Configuration activation and execution belong to callers.
 from __future__ import annotations
 
 import json
+import logging
+import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, get_args
 
 from vllm_omni.diffusion.offload_config import FrozenMapping, parse_diffusion_offload_config
 from vllm_omni.diffusion.weight_management.errors import ConfigError, PlanningError
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.interfaces import ExecutionOffloadFacts
+
+logger = logging.getLogger(__name__)
+SP_SYNCED_CACHE_BACKENDS = frozenset({"tea_cache", "sea_cache"})
 
 SELECTABLE_ROLES: tuple[str, ...] = ("dit", "text_encoder", "image_encoder", "audio_encoder", "vae")
 ALL_ROLES: tuple[str, ...] = SELECTABLE_ROLES + ("other",)
@@ -130,6 +136,7 @@ class OffloadPolicy:
 
         return ExecutionOffloadFacts(
             enabled=any(s.setting is not None for s in self.selectors),
+            pin_memory=self.host.pin_cpu_memory,
             weight_collectives=self.any_allgather(),
             text_encoder_allgather=any(
                 s.uses_allgather and (s.by == "name" or s.key == "text_encoder") for s in self.selectors
@@ -528,6 +535,328 @@ def translate_legacy_flags(
         legacy_fields=fields,
         pending_resident_layers=dlo_resident_layers if enable_distributed_layerwise_offload else 0,
     )
+
+
+def _value(config: object, name: str, default: object = None):
+    """Read one field from a raw source or a configuration record."""
+    return config.get(name, default) if isinstance(config, Mapping) else getattr(config, name, default)
+
+
+def registration_limit(value: object) -> float:
+    """Validate the public GiB input, including numeric strings, with P24 text."""
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise ValueError
+        limit = float(value)
+        if not math.isfinite(limit) or limit < 0:
+            raise ValueError
+    except (ValueError, OverflowError) as exc:
+        raise ConfigError(f"host_registration_limit_gib must be a finite number >= 0; got {value!r}") from exc
+    return limit
+
+
+def reject_unified_only_fields(config: object) -> None:
+    """Reject active unified controls in legacy while retaining the none spelling."""
+    names = [name for name in ("diffusion_offload_policy", "max_lora_rank") if _value(config, name) is not None]
+    if _value(config, "diffusion_offload") not in (None, "none"):
+        names.insert(0, "diffusion_offload")
+    if registration_limit(_value(config, "host_registration_limit_gib", 0) or 0) > 0:
+        names.append("host_registration_limit_gib")
+    if names:
+        flag = names[0]
+        raise ConfigError(
+            f"{flag} requires --weight-backend unified",
+            fix=f"pass --weight-backend unified, or remove {flag}",
+        )
+
+
+def check_migration(config: object) -> None:
+    """Reject obsolete registration and HWR inputs before their legacy validators."""
+    value = _value(config, "dlo_host_registration_limit_gib", 0)
+    try:
+        positive = float(value or 0) > 0
+    except (ValueError, TypeError):
+        positive = False
+    if positive:
+        error = ConfigError(
+            "--dlo-host-registration-limit-gib is not used by --weight-backend unified",
+            fix=f"use --diffusion-host-registration-limit-gib {value}",
+        )
+        error.stage_id = _value(config, "stage_id")
+        raise error
+    mode = _value(config, "host_weight_runtime_mode", "disabled")
+    root = _value(config, "host_weight_runtime_root")
+    if mode != "disabled" or root is not None:
+        error = ConfigError(
+            f"Host Weight Runtime options (host_weight_runtime_mode={mode!r}, host_weight_runtime_root={root!r}) "
+            "are not used by --weight-backend unified; host weights are built from the checkpoint at "
+            "every start and shared within one deployment automatically",
+            fix="remove --host-weight-runtime-mode and --host-weight-runtime-root",
+        )
+        error.stage_id = _value(config, "stage_id")
+        raise error
+
+
+def _fold_environment(config: object) -> None:
+    """Capture prompt-cache overrides once at terminal config construction."""
+    value = os.environ.get("OMNI_DIFFUSION_PROMPT_EMBED_CACHE")
+    if value is not None:
+        normalized = value.strip().lower()
+        if normalized not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
+            raise ConfigError(
+                f"OMNI_DIFFUSION_PROMPT_EMBED_CACHE={value!r} is not a boolean; "
+                "use one of 1, 0, true, false, yes, no, on, off"
+            )
+        setattr(config, "enable_prompt_embed_cache", normalized in {"1", "true", "yes", "on"})
+    value = os.environ.get("OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE")
+    if value is not None:
+        try:
+            size = int(value)
+            if size <= 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ConfigError(f"OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE={value!r} must be a positive integer") from exc
+        setattr(config, "prompt_embed_cache_size", size)
+
+
+def validate_lora_rank(value: object) -> None:
+    """Validate an explicit public diffusion rank against vLLM's supported Literal."""
+    if value is None:
+        return
+    from vllm.config.lora import MaxLoRARanks
+
+    values = get_args(MaxLoRARanks)
+    if type(value) is not int or value not in values:
+        raise ConfigError(f"--diffusion-max-lora-rank must be one of {values}; got {value!r}")
+
+
+def _parse_config(config: object) -> OffloadPolicy | None:
+    """Parse and validate resolved fields without reading environment or logging."""
+    check_migration(config)
+    validate_lora_rank(_value(config, "max_lora_rank"))
+    if _value(config, "enable_submodule_offload", False):
+        raise ConfigError("unified does not yet support enable_submodule_offload", fix="use an explicit offload policy")
+    cache_config = _value(config, "cache_config")
+    if _value(cache_config, "minimax_h3_adaln_offload") is True:
+        raise ConfigError(
+            "cache_config.minimax_h3_adaln_offload=true is replaced by the offload policy "
+            "under --weight-backend unified",
+            fix='use --diffusion-offload-policy \'{"components": {"dit": {"mode": "layer", "units": "adaln"}}}\'',
+        )
+    limit_value = _value(config, "host_registration_limit_gib", 0)
+    limit = registration_limit(limit_value)
+    numerator, denominator = limit.as_integer_ratio()
+    limit_bytes = numerator * (1 << 30) // denominator
+    if limit > 0 and limit_bytes == 0:
+        raise ConfigError("a positive host_registration_limit_gib must represent at least one byte")
+    host = HostPolicy(_value(config, "pin_cpu_memory", True), limit_bytes)
+    structured = parse_legacy_offload_config(_value(config, "diffusion_offload_config"), host=host)
+    flags = translate_legacy_flags(
+        host=host,
+        enable_cpu_offload=_value(config, "enable_cpu_offload", False),
+        enable_layerwise_offload=_value(config, "enable_layerwise_offload", False),
+        enable_distributed_layerwise_offload=_value(config, "enable_distributed_layerwise_offload", False),
+        dlo_use_allgather=_value(config, "dlo_use_allgather", True),
+        dlo_resident_layers=_value(config, "dlo_resident_layers", 0),
+    )
+    if structured is not None:
+        conflicts = []
+        if _value(config, "dlo_use_allgather", True) is not True:
+            conflicts.append("dlo_use_allgather")
+        if _value(config, "dlo_resident_layers", 0):
+            conflicts.append("dlo_resident_layers")
+        if conflicts:
+            raise ConfigError(
+                "diffusion_offload_config cannot be combined with legacy DLO option(s): " + ", ".join(conflicts)
+            )
+        if flags is not None:
+            old_setting = structured.selectors[0].setting
+            flag_setting = flags.selectors[0].setting
+            assert old_setting is not None and flag_setting is not None
+            old_distributed = structured.any_allgather() or any(
+                s.setting is not None and s.setting.resident_layers for s in structured.selectors
+            )
+            flag_distributed = _value(config, "enable_distributed_layerwise_offload", False)
+            if old_setting.mode != flag_setting.mode or (
+                old_setting.mode is Mode.LAYER and old_distributed != flag_distributed
+            ):
+                raise ConfigError("diffusion_offload_config cannot be combined with legacy enable_*_offload flags")
+        if host.pin_cpu_memory is False and structured.host.pin_cpu_memory is True:
+            raise ConfigError(
+                "diffusion_offload_config.pin_memory=true conflicts with pin_cpu_memory=false",
+                fix="remove pin_memory from --diffusion-offload-config and use --pin-cpu-memory or --no-pin-cpu-memory",
+            )
+        host = structured.host
+    legacy = structured or flags
+    preset = _value(config, "diffusion_offload")
+    document = _value(config, "diffusion_offload_policy")
+    policy = parse_policy_choice(preset, document, host=host)
+    if preset is None and document is None:
+        policy = legacy
+    elif legacy is not None and (
+        policy is None
+        or policy.origin.canonical != legacy.origin.canonical
+        or policy.pending_resident_layers != legacy.pending_resident_layers
+    ):
+        new_flag = "--diffusion-offload-policy" if document is not None else "--diffusion-offload"
+        canonical = policy.origin.canonical if policy is not None else '{"components":{}}'
+        raise ConfigError(
+            f"legacy offload option(s) {', '.join(legacy.origin.legacy_fields)} translate to "
+            f"{legacy.origin.canonical}, which conflicts with {new_flag}={canonical}",
+            fix="remove the legacy option(s)",
+        )
+    if limit > 0 and (policy is None or not host.pin_cpu_memory):
+        raise ConfigError(
+            f"host_registration_limit_gib={limit_value} requires an offload policy and pin_cpu_memory=true"
+        )
+    if policy is None:
+        return None
+    parallel = _value(config, "parallel_config")
+    dp = _value(parallel, "data_parallel_size", 1) or 1
+    cfg = _value(parallel, "cfg_parallel_size", 1)
+    sp = _value(parallel, "sequence_parallel_size", 1) or 1
+    backend = _value(config, "cache_backend", "none")
+    if policy.any_allgather() and backend not in (None, "none"):
+        if dp > 1 or cfg > 1:
+            raise ConfigError(
+                f"cache acceleration (cache_backend={backend!r}) cannot be combined with weight_transfer='allgather' "
+                f"when data_parallel_size={dp} or cfg_parallel_size={cfg} is greater than 1: ranks would skip "
+                "different blocks and the AllGather order would diverge",
+                fix="set --cache-backend none, or use weight_transfer='rank-local'",
+            )
+        if sp > 1 and backend not in SP_SYNCED_CACHE_BACKENDS:
+            raise ConfigError(
+                f"cache_backend={backend!r} does not synchronize block-skip decisions across the sequence-parallel "
+                f"group (sequence_parallel_size={sp}) and cannot be combined with weight_transfer='allgather'",
+                fix="use weight_transfer='rank-local', or a cache backend that synchronizes skips "
+                "across the SP group: sea_cache, tea_cache",
+            )
+    if (
+        dp > 1
+        and _value(config, "enable_prompt_embed_cache", False)
+        and any(s.by == "role" and s.key == "text_encoder" and s.uses_allgather for s in policy.selectors)
+    ):
+        raise ConfigError(
+            "prompt embedding cache cannot be combined with text_encoder weight_transfer='allgather' when "
+            f"data_parallel_size={dp} > 1: rank-local cache hits would skip different encoder collectives",
+            fix="use weight_transfer='rank-local' for the text encoder, or disable enable_prompt_embed_cache",
+        )
+    return policy
+
+
+def parse_unified_config(config: object) -> OffloadPolicy | None:
+    """Fold environment, validate unified combinations and cache a frozen policy."""
+    try:
+        _fold_environment(config)
+        policy = _parse_config(config)
+    except ConfigError as exc:
+        exc.stage_id = _value(config, "stage_id")
+        raise
+    setattr(config, "_offload_policy", policy)
+    return policy
+
+
+def cached_policy(config: object) -> OffloadPolicy | None:
+    """Return or reconstruct cached policy without environment reads or logs."""
+    try:
+        return getattr(config, "_offload_policy")
+    except AttributeError:
+        policy = _parse_config(config)
+        try:
+            setattr(config, "_offload_policy", policy)
+        except (AttributeError, TypeError):
+            pass
+        return policy
+
+
+def check_late(config: object) -> None:
+    """Reject pre-sharded HSDP features after explicit or detected quantization."""
+    if _value(config, "hsdp_weight_load_strategy", "full") != "pre_sharded":
+        return
+    quant = _value(config, "quantization_config")
+    feature = None
+    if _value(config, "lora_path"):
+        feature = "LoRA (lora_path)"
+    elif _value(config, "max_lora_rank") is not None:
+        feature = "dynamic LoRA (max_lora_rank)"
+    elif quant is not None:
+        method = quant.get("method", quant) if isinstance(quant, Mapping) else quant
+        if not isinstance(method, str):
+            method = method.get_name()
+        feature = f"quantization ({method})"
+    if feature is not None:
+        exc = ConfigError(
+            f"hsdp_weight_load_strategy='pre_sharded' does not support {feature}",
+            fix="use --hsdp-weight-load-strategy full",
+        )
+        exc.stage_id = _value(config, "stage_id")
+        raise exc
+
+
+LEGACY_VAE_LIFECYCLE_MODELS = {
+    "MiniMaxH3Pipeline": "recipes/MiniMaxAI/MiniMax-H3.md",
+    "MiniMaxH3ModularPipeline": "recipes/MiniMaxAI/MiniMax-H3.md",
+    "WanS2VPipeline": "recipes/Wan-AI/Wan2.2-S2V.md",
+    "Magi2Pipeline": "recipes/SandAI/MAGI-2-preview/MAGI-2-preview-L20X.md",
+    "JoyImageEditPipeline": "recipes/JD/JoyAI-Image-Edit.md",
+    "LingBotVideoPipeline": "recipes/Robbyant/LingBot-Video.md",
+}
+
+
+def startup_policy(config: object, *, log: bool) -> OffloadPolicy | None:
+    """Resolve model compatibility and emit startup-only policy and migration hints."""
+    policy = cached_policy(config)
+    model = _value(config, "model_class_name")
+    resolved = policy.resolve_for_model(model) if policy is not None else None
+    if not log:
+        return resolved
+    from vllm_omni.diffusion.weight_management.observability import log_event
+
+    if resolved is not None:
+        log_event(
+            logger,
+            "policy",
+            kind=resolved.origin.kind,
+            preset=resolved.origin.preset,
+            legacy_fields=resolved.origin.legacy_fields,
+            canonical=resolved.origin.canonical,
+            pin_cpu_memory=resolved.host.pin_cpu_memory,
+            registration_limit_bytes=resolved.host.registration_limit_bytes,
+        )
+
+    old_flags = (
+        any(
+            _value(config, name, False)
+            for name in ("enable_cpu_offload", "enable_layerwise_offload", "enable_distributed_layerwise_offload")
+        )
+        or _value(config, "diffusion_offload_config") is not None
+    )
+    if resolved is not None and resolved.origin.kind != "legacy" and old_flags:
+        logger.warning("legacy offload options duplicate the offload policy; remove the legacy option(s)")
+    count = _value(config, "dlo_resident_layers", 0)
+    if count and (
+        not _value(config, "enable_distributed_layerwise_offload", False) or model not in LEGACY_RESIDENT_DIT_MODELS
+    ):
+        log_event(logger, "legacy_resident_ignored", level=logging.WARNING, model=model, resident_layers=count)
+
+    if resolved is not None and resolved.origin.kind == "legacy" and model in LEGACY_VAE_LIFECYCLE_MODELS:
+        suggested = _canonical(
+            resolved.selectors + (Selector("vae", "role", ComponentSetting(Mode.MODULE), "error", "error"),)
+        )
+        log_event(
+            logger,
+            "legacy_vae_hint",
+            level=logging.WARNING,
+            model=model,
+            recipe=LEGACY_VAE_LIFECYCLE_MODELS[model],
+            suggested=suggested,
+            reason=(
+                "the legacy pipeline moves DiT or resident layers around VAE use; "
+                "the recipe selects vae with a custom policy"
+            ),
+        )
+
+    return resolved
 
 
 def json_schema() -> dict[str, object]:

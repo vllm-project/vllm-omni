@@ -26,6 +26,9 @@ last_reviewed: 2026-08-25
 The offloader owns component residency, transfer scheduling, memory accounting,
 prefetch, and teardown for diffusion execution.
 
+The unified transaction owns placement and runtime resources separately from legacy strategies.
+See [weight management](weight_management.md#unified-resident-offloader).
+
 ## Candidate invariants
 
 ### OFFLOAD-INV-001: Residency is explicit

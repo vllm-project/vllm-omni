@@ -63,6 +63,11 @@ merged-LoRA capability via `SupportsMergedLoRA` or an explicit registry entry in
 **Rule:** Runtime code MUST select model implementations through the registry or
 loader contract rather than scattered model-name conditionals.
 
+Direct mmap dispatch checks the installed pipeline against classes in modules
+that are already loaded. It accepts subclasses and preserves adapter priority.
+An unrelated pipeline must not import model families just to look up an adapter.
+See `tests/diffusion/model_loader/test_direct_mmap_dispatch.py`.
+
 ### DIFF-MODEL-INV-003: Model code does not schedule requests
 
 **Rule:** Pipeline code MUST NOT own admission, batching, cancellation, or
@@ -102,11 +107,12 @@ peers still have to run. A pipeline that has to publish such a failure has to
 exchange the peers' status before they enter the collective they would
 otherwise block in.
 
-MiniMax-H3's `encode_prompt` runs the text encoder on the first
-`text_encoder_tp_size` DiT ranks and broadcasts the result to the others. The
-preparation step already published its failures this way, but the encoder
-forward did not, so an encoder operator failure on rank 0 left the other
-ranks in the broadcast without the failure.
+With legacy loading, MiniMax-H3's `encode_prompt` runs the text encoder on
+the first `text_encoder_tp_size` DiT ranks and broadcasts the result to the
+others. With Unified loading, all ranks participate when the encoder uses
+tensor parallelism or weight AllGather. Otherwise only rank 0 encodes.
+Participants publish failures from both preparation and encoder execution
+before the output broadcast.
 
 The publishing helper has to match the set of ranks that ran the work. A
 rank-0-only broadcast carries rank 0's failure and ignores every other rank's
@@ -120,12 +126,11 @@ payload. That is the same divergence as the rank-0 case, not a smaller one.
 When the failing rank is not fixed, the helper has to collect the per-rank
 failure status and let every rank raise the same failure.
 
-The encoder's own collectives limit what the publication can reach. With
-`text_encoder_tp_size == 1` the encoder has no peer, so every failure of the
-encoder work is publishable. With more than one encoder rank only a failure
-that happens after the encoder ranks have completed their last internal
-collective reaches the peers; a failure that strands a peer inside one of
-those collectives, or between two of them, is not published.
+With `text_encoder_tp_size == 1`, rank 0 encodes alone unless Unified
+uses weight AllGather for the text encoder. In that case, all DiT ranks
+encode even at TP1. They can publish a failure only if every rank reaches
+the status exchange. A rank blocked in a tensor-parallel collective or
+weight AllGather cannot reach that exchange.
 
 ## Safe-change guide
 

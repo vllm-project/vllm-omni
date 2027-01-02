@@ -58,7 +58,7 @@ Upstream per-engine metrics retain the `vllm:` prefix but are now registered by 
 
 ### Data Flow
 
-There are five independent paths for metric collection.
+There are six independent paths for metric collection.
 
 #### Path 1: Pipeline-level metrics (`vllm_omni:*`)
 
@@ -121,6 +121,62 @@ replies from a removed worker. Detachment and eviction remove memory series
 from the ordinary process-local registry. See
 [post-warmup memory](#generation-stage-post-warmup-memory-2) for measurement
 scope and the separate Prometheus multiprocess storage limitation.
+
+#### Path 6: Diffusion weight memory
+
+Unified workers record host mappings and committed device resources. A worker
+report snapshots those records and reads `/proc/self/smaps_rollup` once. The
+report does not execute the model, synchronize devices, or initiate collectives.
+Legacy workers and workers with incomplete startup return no report.
+
+The stage process collects after initialization and at most once every 30
+seconds through the existing thread-pool collective RPC path. The inline client
+uses the same cadence. Changed snapshots travel as metrics-only outputs under
+`weight_memory`. The orchestrator consumes that key before request routing.
+A collection failure produces one warning and service continues.
+
+All six families are Gauges. Snapshot publication does nothing when log stats are disabled.
+Worker labels are `model_name`, `stage`, `replica`, and `rank`. Ranks are bounded
+by the replica world size. Machine labels are `model_name` and `machine`, where
+`machine` is the hostname.
+
+| Metric suffix after `vllm_omni:` | Labels beyond worker labels | Meaning |
+| --- | --- | --- |
+| `diffusion_worker_pss_bytes` | None | Proportional set size from `smaps_rollup`'s `Pss`. An unavailable reading omits this series. |
+| `diffusion_machine_pss_bytes` | Uses machine labels instead | Latest worker PSS grouped by boot ID and summed for this deployment on each hostname. |
+| `diffusion_host_storage_bytes` | `kind`: `private`, `shared`, `shard` | Full mapping lengths owned by HostStorage. Shared mappings are not apportioned. Shard values include virtual reservation bytes without resident physical pages. |
+| `diffusion_host_registered_bytes` | None | Bytes after registration intervals are aligned and merged. |
+| `diffusion_staging_bytes` | None | Fixed host staging allocation bytes. |
+| `diffusion_device_slot_bytes` | `slot`: `ring_rank_local`, `ring_allgather`, `shard`, `overlay` | Fixed device allocation bytes. |
+
+These memory categories overlap and must not be added together. Summing shared
+host mapping lengths across workers duplicates shared storage. Machine PSS
+apportions shared pages among mapping processes. It measures diffusion workers
+in this deployment, rather than every process on the host.
+
+Mapping records contain metadata, without retaining a tensor, buffer, or storage
+owner. Storage close removes the record even when an exported tensor keeps the
+mapping alive. Removing a record does not imply a physical unmap. PSS continues
+to reflect the remaining resident pages. Sealing replaces writable records with
+readonly records, and shard relayout replaces the old reservation record.
+Runtime close clears fixed device counters. Removing a replica removes its
+worker series and recomputes machine totals from the remaining latest reports.
+
+The orchestrator publishes worker values and machine totals as one immutable
+snapshot per model. A locked collector serves that snapshot in the API process,
+including when `PROMETHEUS_MULTIPROC_DIR` is active. Replica death, detachment,
+and shutdown remove worker samples and recompute machine totals. Removing the
+last worker removes the machine sample. No `pid` label is added.
+
+Omni app assembly replaces both inherited metrics routes with one ASGI mount.
+Both `/metrics` and `/metrics/` collect the weight snapshot alongside the existing
+Prometheus registry. In multiprocess mode, the existing multiprocess collector
+continues to serve all other metric families. The snapshot publisher runs in
+the API process's orchestrator thread. A standalone exporter or multiple API
+processes publishing weight snapshots would require a separate transport;
+weight sharing currently rejects multiple API servers. The
+[generation-stage memory storage limitation](#multiprocess-storage-retains-removed-labels)
+still applies to those existing families.
 
 ### Shared State Between Threads
 

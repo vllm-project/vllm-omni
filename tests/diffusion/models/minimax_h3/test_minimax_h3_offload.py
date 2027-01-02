@@ -91,6 +91,7 @@ def test_file_backed_vaes_are_recognized_as_manual_offload_stages():
     )
 
     pipeline = SimpleNamespace(
+        _unified_weights=False,
         od_config=SimpleNamespace(diffusion_offload_config={}),
         _file_backed_vae_factories=(object(), object()),
         text_encoder=None,
@@ -167,6 +168,109 @@ def test_non_reply_rank_drops_decoded_output_storage(monkeypatch):
     assert placeholder.device.type == "meta"
     assert placeholder.shape == output.shape
     assert placeholder.dtype == output.dtype
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+@pytest.mark.parametrize("owner", [False, True])
+def test_unified_output_release_depends_only_on_request_count(monkeypatch, count, owner):
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = SimpleNamespace(
+        _unified_weights=True,
+        _release_stage_outputs=count > 1,
+        _model_cpu_offload_modules=[object()],
+        _is_output_owner_rank=lambda: owner,
+    )
+    original = torch.ones(2, 3, dtype=torch.uint8)
+    copies = []
+    cpu = torch.Tensor.cpu
+
+    def copy_to_cpu(tensor):
+        copies.append(tensor)
+        return cpu(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", copy_to_cpu)
+    result = MiniMaxH3Pipeline._offload_model_cpu_stage_output(pipeline, original)
+    assert len(copies) == int(count > 1 and owner)
+    assert result.is_meta == (count > 1 and not owner)
+    if count <= 1:
+        assert result is original
+
+
+@pytest.mark.parametrize("entry", ["forward", "decoder", "step"])
+@pytest.mark.parametrize("owner", [False, True])
+def test_unified_output_entry_resets_multi_output_release(monkeypatch, entry, owner):
+    """Drive real output consumers across a multi-output to single-output boundary."""
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as module
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+
+    monkeypatch.setattr(module.current_omni_platform, "create_autocast_context", lambda **kwargs: nullcontext())
+    pipeline = SimpleNamespace(
+        device=torch.device("cpu"),
+        _unified_weights=True,
+        _release_stage_outputs=True,
+        _model_cpu_offload_modules=[],
+        _is_output_owner_rank=lambda: owner,
+        load_vae_decoder=True,
+        od_config=SimpleNamespace(),
+        video_vae=SimpleNamespace(
+            decoder_component=object(),
+            decode_dtype=torch.float32,
+            decode_latent=lambda latent: torch.zeros(1, 3, 2, 4, 4),
+        ),
+        audio_vae=SimpleNamespace(decode_latent=lambda latent: torch.zeros(1, 8)),
+        _component_on_device=lambda component: nullcontext(),
+        _release_stage_cache=lambda: None,
+        _denoise_kwargs=lambda context: {},
+        diffuse=lambda **kwargs: (torch.zeros(1), torch.zeros(1)),
+        _unpack_denoised_rows=lambda *args, **kwargs: (torch.zeros(1), torch.zeros(1)),
+    )
+    pipeline._offload_model_cpu_stage_output = MiniMaxH3Pipeline._offload_model_cpu_stage_output.__get__(pipeline)
+    pipeline._file_backed_vaes = MiniMaxH3Pipeline._file_backed_vaes.__get__(pipeline)
+    pipeline.decode = MiniMaxH3Pipeline.decode.__get__(pipeline)
+    copies = []
+    cpu = torch.Tensor.cpu
+
+    def copy_to_cpu(tensor):
+        copies.append(tensor)
+        return cpu(tensor)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", copy_to_cpu)
+    for count in (3, 1):
+        copies.clear()
+        context = {"num_outputs": count, "seed": 41, "height": 4, "width": 4, "preencode_mp4": False}
+        if entry == "forward" or (entry == "step" and count > 1):
+            pipeline._prepare_request_inputs = lambda *args, **kwargs: context
+            request = SimpleNamespace(prompts=["a prompt"], sampling_params=SimpleNamespace())
+            result = MiniMaxH3Pipeline.forward(pipeline, request)
+        elif entry == "decoder":
+            payload = {
+                **context,
+                "video_latents": [torch.zeros(1)] * count,
+                "audio_latents": [torch.zeros(1)] * count,
+            }
+            request = SimpleNamespace(prompts=[{"additional_information": {"minimax_h3_decode": payload}}])
+            result = MiniMaxH3DecoderPipeline.forward(pipeline, request)
+        else:
+            state = SimpleNamespace(
+                latents=torch.zeros(1),
+                extra={
+                    module._STEP_BRANCH: object(),
+                    module._STEP_AUDIO_ROWS: torch.zeros(1),
+                    module._STEP_SHAPE: {
+                        **context,
+                        "latent_t": 1,
+                        "latent_h": 1,
+                        "latent_w": 1,
+                        "audio_t": 1,
+                    },
+                },
+            )
+            result = MiniMaxH3Pipeline.post_decode(pipeline, state)
+        assert len(copies) == (2 * count if count > 1 and owner else 0)
+        assert all(tensor.is_meta == (count > 1 and not owner) for tensor in result.output)
+        assert result.output[0].dtype == torch.uint8
 
 
 def test_decode_releases_only_audio_before_return(monkeypatch):

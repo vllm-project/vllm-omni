@@ -12,6 +12,6 @@ def unified():
     owner = object()
     set_process_weight_backend(WeightBackend.UNIFIED, owner=owner)
     try:
-        yield
+        yield owner
     finally:
         clear_process_weight_backend(owner=owner)

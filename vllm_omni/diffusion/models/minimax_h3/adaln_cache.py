@@ -213,8 +213,9 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         return plan[name]
 
     def seed(self, sidecar: MiniMaxH3AdalnCache, modules: Mapping[str, nn.Module]) -> None:
+        """Attach validated projections using the same weight identity as runtime hits."""
         # A rejected seed must not retain the sidecar's device payload.
-        signatures = {name: self._signature(module) for name, module in modules.items()}
+        signatures = {name: self._cache_signature(module) for name, module in modules.items()}
         self.sidecar = sidecar
         self._sidecar_signatures = signatures
 

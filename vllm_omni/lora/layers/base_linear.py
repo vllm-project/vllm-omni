@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Shared direct-matmul LoRA linear wrappers and stable slot binding."""
 
 from __future__ import annotations
 
@@ -33,6 +34,12 @@ class OmniBaseLinearLayerWithLoRA(BaseLinearLayerWithLoRA):
 
     # Mask saved while the adapter is suspended; None means "not suspended".
     _diffusion_lora_suspended_slices: tuple[bool, ...] | None = None
+
+    def bind_lora_slot(self, kind: str, index: int, tensor: torch.Tensor) -> None:
+        """Install one admitted permanent tensor without rebuilding other slots."""
+        values = list(getattr(self, kind + "_stacked"))
+        values[index] = tensor
+        setattr(self, kind + "_stacked", tuple(values))
 
     def _move_lora_buffers(self, device: torch.device) -> None:
         self.lora_a_stacked = tuple(tensor.to(device=device) for tensor in self.lora_a_stacked)

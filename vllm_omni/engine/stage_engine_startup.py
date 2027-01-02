@@ -693,7 +693,7 @@ class StageRegistrationResponse:
     output_address: str
     replica_id: int
     coordinator_router_address: str | None
-    deployment_id: str = ""
+    deployment_id: str | None = None
 
 
 def _detect_local_bind_address(master_address: str, master_port: int) -> str:
@@ -788,7 +788,7 @@ def register_stage_with_omni_master(
             output_address: str = response_msg["output_address"]
             assigned_replica_id: int = int(response_msg.get("replica_id", wire_replica_id))
             coord_router_addr: str | None = response_msg.get("coordinator_router_address")
-            deployment_id: str = str(response_msg.get("deployment_id") or "")
+            deployment_id: str | None = response_msg.get("deployment_id")
             logger.info(
                 "Stage %d replica %d registered; handshake_address=%s",
                 omni_stage_id,
@@ -851,7 +851,7 @@ def fetch_deployment_id(
         reg_ctx.term()
 
 
-def ensure_matching_deployment_id(*, expected: str, actual: str) -> None:
+def ensure_matching_deployment_id(*, expected: str, actual: str | None) -> None:
     """Fail before spawning if registration saw a different master generation.
 
     Headless builds connector config from a prefetched id, then registers.
@@ -1497,6 +1497,10 @@ def launch_headless_diffusion_replica(
         ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
     from vllm_omni.diffusion import stage_diffusion_proc
 
+    configured_deployment_id = getattr(od_config, "deployment_id", None)
+    if configured_deployment_id:
+        ensure_matching_deployment_id(expected=configured_deployment_id, actual=response.deployment_id)
+    od_config.deployment_id = response.deployment_id
     manager = stage_diffusion_proc.StageDiffusionProcManager.launch_headless(
         model=model,
         od_config=od_config,
@@ -1729,6 +1733,7 @@ def launch_diffusion_stage_replica(
     omni_coordinator_address: str | None = None,
     stage_visible_devices: str | None = None,
     spawn_device_lock: threading.Lock | None = None,
+    deployment_id: str | None = None,
 ) -> tuple[Any, StageReplicaResources]:
     """Launch a local diffusion stage replica.
 
@@ -1745,6 +1750,7 @@ def launch_diffusion_stage_replica(
                 metadata,
                 stage_init_timeout=stage_init_timeout,
                 use_inline=use_inline,
+                deployment_id=deployment_id,
             )
         return client, StageReplicaResources()
 
@@ -1753,6 +1759,7 @@ def launch_diffusion_stage_replica(
 
     with scoped_spawn_device_env(stage_visible_devices, spawn_device_lock):
         od_config = build_diffusion_config(model, stage_config, metadata)
+        od_config.deployment_id = deployment_id
     parallel_config = getattr(od_config, "parallel_config", None)
     world_size = getattr(parallel_config, "world_size", 1)
     try:

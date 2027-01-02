@@ -142,8 +142,9 @@ def test_add_request_waits_for_a_live_subprocess_to_connect():
         _close(client, thread)
 
 
-@pytest.mark.parametrize("npu,exits", [(True, True), (True, False), (False, False)])
-def test_mp_shutdown_preserves_npu_worker_grace(monkeypatch, npu, exits):
+@pytest.mark.parametrize("npu,unified", [(True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("exits", [True, False])
+def test_mp_shutdown_preserves_worker_grace(monkeypatch, npu, unified, exits):
     from unittest.mock import Mock
 
     from vllm_omni.diffusion import stage_diffusion_client as module
@@ -153,17 +154,18 @@ def test_mp_shutdown_preserves_npu_worker_grace(monkeypatch, npu, exits):
     client._response_socket = Mock()
     client._encoder = OmniMsgpackEncoder()
     client._zmq_ctx = Mock()
-    manager = Mock(distributed_executor_backend="mp", uses_multiproc=True)
+    manager = Mock(distributed_executor_backend="mp", uses_multiproc=True, weight_cleanup=unified)
     manager.proc.is_alive.return_value = True
     manager.wait_for_shutdown.return_value = exits
     client._proc_manager = manager
     monkeypatch.setattr(module, "current_omni_platform", SimpleNamespace(is_npu=lambda: npu))
     client.shutdown()
-    if npu:
+    assert client.shutdown_grace_s == (80.0 if npu or unified else 0.0)
+    if npu or unified:
         manager.wait_for_shutdown.assert_called_once_with(timeout=80.0)
     else:
         manager.wait_for_shutdown.assert_not_called()
-    if npu and exits:
+    if (npu or unified) and exits:
         manager.shutdown.assert_not_called()
     else:
         manager.shutdown.assert_called_once_with(timeout=10.0)

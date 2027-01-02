@@ -527,7 +527,7 @@ def _spatial_failure_worker(rank, path, ready, start, failure_stage, injected, p
 def test_spatial_oom_closes_worker_group(tmp_path, failure_stage, monkeypatch):
     if failure_stage == "halo":
         monkeypatch.setattr(multiproc_executor, "_WORKER_SHUTDOWN_GRACE_S", 0.25)
-        monkeypatch.setattr(multiproc_executor, "_NPU_WORKER_SHUTDOWN_GRACE_S", 0.25)
+        monkeypatch.setattr(multiproc_executor, "_EXTENDED_WORKER_SHUTDOWN_GRACE_S", 0.25)
         monkeypatch.setattr(multiproc_executor, "_WORKER_TERMINATE_GRACE_S", 1.0)
         monkeypatch.setattr(multiproc_executor, "_WORKER_KILL_GRACE_S", 1.0)
     ctx = mp.get_context("spawn")

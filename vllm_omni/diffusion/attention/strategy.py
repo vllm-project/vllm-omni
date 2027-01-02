@@ -267,6 +267,13 @@ def validate_pipeline_attention_strategy(pipeline, config):
     strategy.validate_inventory(operations)
 
 
+def validate_compiled_attention_strategy(pipeline):
+    """Require the configured forward bank on every active strategy component."""
+    runners = [runner for _, runner in iter_attention_strategy_runners(pipeline)]
+    if not runners or any(runner is None or not runner.compiled for runner in runners):
+        raise ValueError("Every strategy transformer must activate its configured compilation mode")
+
+
 def finalize_attention_strategy(model):
     # Import lazily: attention construction also uses the pure resolver above.
     from vllm_omni.diffusion.attention.layer import StrategyAttention

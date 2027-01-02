@@ -202,6 +202,25 @@ def test_polyphase_two_pass_matches_activation1d_reference(logscale: bool, lengt
     torch.testing.assert_close(two_pass, ref, atol=1e-5, rtol=1e-5)
 
 
+def test_unified_snake_coefficients_load_when_another_rank_owns_raw_parameters(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.unified_build import _vae_writer
+
+    monkeypatch.setattr(audio_fast, "_supports_cuda_capability", _sm90_only)
+    activation = Activation1d(6, logscale=True)
+    weights = activation.state_dict()
+    expected = _extract_snake_beta(activation.act)
+    assert expected is not None
+    activation.to("meta")
+    writer = _vae_writer(activation)
+    install_audio_vae_fast_ops(activation, device=torch.device("cuda"), live_weights=True)
+    activation.to_empty(device="cpu")
+    activation.act.to("meta")
+    writer(activation, weights.items())
+    assert activation.act.alpha.is_meta and activation.act.beta.is_meta
+    torch.testing.assert_close(activation._omni_sn_alpha, expected[0], rtol=0, atol=0)
+    torch.testing.assert_close(activation._omni_sn_inv_beta, expected[1], rtol=0, atol=0)
+
+
 def test_install_audio_vae_fast_ops_folds_weight_norm_and_patches_matching_activations(monkeypatch):
     monkeypatch.setattr(audio_fast, "_supports_cuda_capability", _sm90_only)
 

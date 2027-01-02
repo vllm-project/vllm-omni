@@ -25,6 +25,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import regex as re
 import torch
@@ -32,6 +33,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
 from vllm.logger import init_logger
+
+from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 logger = init_logger(__name__)
 
@@ -307,7 +313,9 @@ class MiniMaxH3LatentUpscaler(nn.Module):
         chunk_overlap: int | None = None,
         resident: bool = False,
     ) -> None:
+        """Validate normalization and leave unified placement to the Offloader."""
         super().__init__()
+        self._unified_weights = using_unified_weights()
         if chunk_frames < 0:
             raise MiniMaxH3LatentUpscalerError(f"latent upscale chunk_frames must be >= 0, got {chunk_frames}")
         # Plain tuples rather than buffers: this module manages its own device
@@ -326,7 +334,8 @@ class MiniMaxH3LatentUpscaler(nn.Module):
         self.chunk_frames = chunk_frames
         self.chunk_overlap = resizer.temporal_kernel if chunk_overlap is None else chunk_overlap
         self.resident = resident
-        self.resizer.to(device if resident else torch.device("cpu"))
+        if not self._unified_weights:
+            self.resizer.to(device if resident else torch.device("cpu"))
 
     def load_to_device(self) -> None:
         self.resizer.to(self.device)
@@ -351,11 +360,11 @@ class MiniMaxH3LatentUpscaler(nn.Module):
         work = latent.to(device=self.device, dtype=self.dtype)
         mean, std = self._norm_tensors(work.device, work.dtype)
         try:
-            if not self.resident:
+            if not self._unified_weights and not self.resident:
                 self.resizer.to(self.device)
             upscaled = self._run((work - mean) / std, target.scale, size) * std + mean
         finally:
-            if not self.resident:
+            if not self._unified_weights and not self.resident:
                 self.resizer.to(torch.device("cpu"))
         return upscaled.to(dtype=source_dtype)
 
@@ -528,7 +537,7 @@ def load_minimax_h3_latent_upscaler(
 
 
 def resolve_minimax_h3_latent_upscaler(
-    od_config,
+    od_config: OmniDiffusionConfig,
     *,
     device: torch.device,
     latent_stats: Callable[[], tuple[Sequence[float], Sequence[float]]],
@@ -561,7 +570,12 @@ def resolve_minimax_h3_latent_upscaler(
     else:
         dtype = _UPSCALER_DTYPES[str(raw_dtype)]
     latents_mean, latents_std = latent_stats()
-    return load_minimax_h3_latent_upscaler(
+    factory = load_minimax_h3_latent_upscaler
+    if using_unified_weights():
+        from .unified_build import build_latent_upscaler
+
+        factory = build_latent_upscaler
+    return factory(
         path,
         device=device,
         dtype=dtype,

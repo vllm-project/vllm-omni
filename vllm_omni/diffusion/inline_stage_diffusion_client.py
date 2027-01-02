@@ -69,6 +69,7 @@ class InlineStageDiffusionClient(StageClientBase):
 
         self._enrich_config()
         self._engine = DiffusionEngine.make_engine(self.od_config)
+        self.shutdown_grace_s = self._engine.executor.shutdown_grace_s
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inline-diffusion")
 
         self._output_queue: asyncio.Queue[OmniRequestOutput] = asyncio.Queue()
@@ -79,6 +80,10 @@ class InlineStageDiffusionClient(StageClientBase):
         self._shutdown_complete = False
         self._executor_stopped = False
         self._shutdown_lock = threading.Lock()
+        from vllm_omni.diffusion.weight_management.observability import MemoryReportCollector
+
+        self._weight_memory_collector = MemoryReportCollector()
+        self._weight_memory_task: asyncio.Task | None = None
 
         self._engine.executor.register_failure_callback(self._mark_engine_dead)
 
@@ -88,6 +93,7 @@ class InlineStageDiffusionClient(StageClientBase):
             self.replica_id,
             self.od_config.max_num_seqs,
         )
+        self._schedule_weight_memory_collection()
 
     def _enrich_config(self) -> None:
         """Load model metadata from HuggingFace and populate od_config fields."""
@@ -220,7 +226,38 @@ class InlineStageDiffusionClient(StageClientBase):
         finally:
             self._retire_dispatch(request_id, task)
 
+    async def _collect_weight_memory(self) -> None:
+        reports = await self._weight_memory_collector.collect(
+            partial(self._engine.collective_rpc, "weight_memory_report"), self._executor, logger
+        )
+        if reports is not None:
+            self._output_queue.put_nowait(
+                OmniRequestOutput(
+                    request_id=DIFFUSION_METRICS_ONLY_REQUEST_ID,
+                    finished=True,
+                    metrics={"weight_memory": reports},
+                )
+            )
+
+    def _schedule_weight_memory_collection(self) -> None:
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        if (
+            not is_unified(self.od_config)
+            or self._shutting_down
+            or self._engine_dead
+            or not self._weight_memory_collector.due
+            or (self._weight_memory_task is not None and not self._weight_memory_task.done())
+        ):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._weight_memory_task = loop.create_task(self._collect_weight_memory())
+
     def get_diffusion_output_nowait(self) -> OmniRequestOutput | None:
+        self._schedule_weight_memory_collection()
         try:
             return self._output_queue.get_nowait()
         except asyncio.QueueEmpty:
@@ -395,6 +432,9 @@ class InlineStageDiffusionClient(StageClientBase):
             raise
 
     def shutdown(self) -> None:
+        memory_task = getattr(self, "_weight_memory_task", None)
+        if memory_task is not None:
+            memory_task.cancel()
         with self._shutdown_lock:
             if self._shutdown_complete:
                 return

@@ -48,6 +48,8 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.weight_management.loader.adapters.fasth3 import FastH3Header
+
     from .minimax_h3_transformer import MiniMaxH3DiTModel
 
 logger = init_logger(__name__)
@@ -241,6 +243,19 @@ def _resolve_native_target(module: str) -> tuple[str, str, tuple[str, int] | Non
     return None
 
 
+def _adapter_target(name: str) -> tuple[str, str, str, tuple[str, int] | None] | None:
+    """Map a release key to its native parameter, role, layout and block."""
+    split = _split_adapter_key(name)
+    if split is None:
+        return None
+    module, role = split
+    target = _resolve_native_target(module)
+    if target is None:
+        return None
+    native, layout, block = target
+    return native + (".bias" if role == "diff_b" else ".weight"), role, layout, block
+
+
 def _split_adapter_key(name: str) -> tuple[str, str] | None:
     """Split an adapter tensor name into ``(module path, role)``."""
     for marker, role in (
@@ -399,23 +414,7 @@ class MiniMaxH3WeightFusion:
 
         device = self._compute_device(weight)
 
-        delta: torch.Tensor | None = None
-        if patch.low_rank:
-            if patch.layout in _QKV_SLOTS:
-                per_slot = {
-                    slot: self._widen(b, device) @ self._widen(a, device) for slot, (a, b) in patch.low_rank.items()
-                }
-                delta = _place_in_grouped_qkv(per_slot, head_dim=self._head_dim)
-            else:
-                a, b = patch.low_rank[patch.layout]
-                if patch.layout == _SWAP_HALVES:
-                    # Permuting the rows of B permutes the rows of the product,
-                    # so swap the rank-64 factor instead of the full delta.
-                    b = _swap_halves(b)
-                delta = self._widen(b, device) @ self._widen(a, device)
-        if patch.diff is not None:
-            diff = self._widen(patch.diff, device)
-            delta = diff if delta is None else delta + diff
+        delta = _reconstruct_patch(patch, head_dim=self._head_dim, device=device)
         if delta is None:
             return weight
         if delta.shape != weight.shape:
@@ -486,7 +485,124 @@ class MiniMaxH3WeightFusion:
         self._injections.clear()
 
 
-class FastH3WeightFusion(MiniMaxH3WeightFusion):
+def _reconstruct_patch(patch: _ParamPatch, *, head_dim: int, device: torch.device) -> torch.Tensor | None:
+    """Reconstruct the shared legacy/native fp32 delta without a base weight."""
+    delta: torch.Tensor | None = None
+    if patch.low_rank:
+        if patch.layout in _QKV_SLOTS:
+            per_slot = {
+                slot: MiniMaxH3WeightFusion._widen(b, device) @ MiniMaxH3WeightFusion._widen(a, device)
+                for slot, (a, b) in patch.low_rank.items()
+            }
+            delta = _place_in_grouped_qkv(per_slot, head_dim=head_dim)
+        else:
+            a, b = patch.low_rank[patch.layout]
+            if patch.layout == _SWAP_HALVES:
+                b = _swap_halves(b)
+            delta = MiniMaxH3WeightFusion._widen(b, device) @ MiniMaxH3WeightFusion._widen(a, device)
+    if patch.diff is not None:
+        diff = MiniMaxH3WeightFusion._widen(patch.diff, device)
+        delta = diff if delta is None else delta + diff
+    return delta
+
+
+class FastH3ServingContract:
+    """Release schedule and request checks shared by eager and header-only loads."""
+
+    source: Path
+    requires_vsa: bool
+    adapter_name = "FastH3 adapter"
+
+    @property
+    def base_schedule(self) -> tuple[float, ...]:
+        """The rectified-flow positions this student samples on.
+
+        The fused checkpoint is a four-step student, so the ladder comes from
+        the release rather than from the many-step teacher's metadata or from
+        the uniform one ``num_inference_steps`` would otherwise derive.
+        """
+        return FASTH3_BASE_SCHEDULE.base_schedule
+
+    def check_serving_contract(
+        self,
+        *,
+        partition: str,
+        od_config: Any,
+        video_shift: float,
+        audio_shift: float,
+    ) -> None:
+        """Hold a starting server to the ladder this student was trained on."""
+        if partition == "ref2va":
+            raise ValueError("FastH3 preview v1 distills T2VA only, so it cannot serve a Ref2VA partition")
+        from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+        if not using_unified_weights() and offload_enabled(od_config):
+            raise ValueError(
+                "FastH3 is fused while the checkpoint streams in, so it cannot be combined with "
+                f"{resolve_offload_strategy(od_config).value} offload. Serve it without offload."
+            )
+        if self.requires_vsa:
+            check_fasth3_vsa_strategy(od_config)
+            backend = _resolve_dit_attention_backend(od_config)
+            if backend != "FASTVIDEO_VSA":
+                raise ValueError(
+                    f"{self.source} is a Video Sparse Attention variant of FastH3. Its compression "
+                    "gates only mean anything to the VSA kernel, and any other backend would run it "
+                    f"as dense attention on a student distilled for 90% sparsity (got {backend or 'default'}). "
+                    "Serve it with --diffusion-attention-backend FASTVIDEO_VSA."
+                )
+            parallel_config = getattr(od_config, "parallel_config", None)
+            ring_degree = int(getattr(parallel_config, "ring_degree", 1) or 1)
+            allgather_degree = int(getattr(parallel_config, "allgather_degree", 1) or 1)
+            if ring_degree != 1 or allgather_degree != 1:
+                raise ValueError(
+                    "FastH3 VSA supports local attention or pure Ulysses sequence parallelism; "
+                    "ring/all-gather SP does not give the block-sparse kernel the complete packed sequence."
+                )
+            from .fasth3_checkpoint import check_base_vsa_provider, check_scheduled_vsa_providers
+
+            check_base_vsa_provider(_resolve_dit_attention_spec(od_config), name=self.adapter_name, tile_size=64)
+            check_scheduled_vsa_providers(od_config, name=self.adapter_name, tile_size=64)
+        logger.info(
+            "FastH3 adapter active: sigma points %s for %d transformer forwards, "
+            "flow_shift=%g, audio_flow_shift=%g, tasks=%s",
+            list(self.base_schedule),
+            FASTH3_DENOISE_STEPS,
+            video_shift,
+            audio_shift,
+            sorted(FASTH3_SUPPORTED_TASKS),
+        )
+
+    def check_task(self, task: str) -> None:
+        """Refuse a task this preview never distilled."""
+        if task not in FASTH3_SUPPORTED_TASKS:
+            raise OmniClientError(
+                f"FastH3 preview v1 distills {sorted(FASTH3_SUPPORTED_TASKS)} only, got task={task!r}"
+            )
+
+    def check_request(self, sampling: Any, *, video_shift: float, audio_shift: float) -> None:
+        """Refuse a request that would sample the student off its rungs."""
+        if sampling.lora_request is not None:
+            raise OmniClientError(
+                f"this server fused {self.source} into the checkpoint at startup, so per-request "
+                "lora is unavailable; drop the lora field"
+            )
+        if int(sampling.num_inference_steps or 0) != FASTH3_DENOISE_STEPS:
+            raise OmniClientError(
+                f"FastH3 is a four-step student and requires num_inference_steps={FASTH3_DENOISE_STEPS} "
+                "(one transformer forward per sigma interval)"
+            )
+        extra = sampling.extra_args or {}
+        for key, expected in (("flow_shift", video_shift), ("audio_flow_shift", audio_shift)):
+            try:
+                requested = float(extra.get(key, expected))
+            except (TypeError, ValueError) as exc:
+                raise OmniClientError(f"FastH3 requires {key}={expected:g}") from exc
+            if not math.isclose(requested, expected):
+                raise OmniClientError(f"FastH3 requires {key}={expected:g}, got {requested:g}")
+
+
+class FastH3WeightFusion(FastH3ServingContract, MiniMaxH3WeightFusion):
     """Fuse a FastH3 adapter into the H3 checkpoint stream as it is loaded."""
 
     adapter_name: ClassVar[str] = "FastH3 adapter"
@@ -504,15 +620,14 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
         super().__init__(source=source, patches=patches, head_dim=head_dim, injections=injections)
         self.requires_vsa = requires_vsa
 
-    @property
-    def base_schedule(self) -> tuple[float, ...]:
-        """The rectified-flow positions this student samples on.
+    @classmethod
+    def header_from_path(
+        cls, path: str | Path, *, head_dim: int, num_blocks: int, num_refiner_blocks: int
+    ) -> FastH3Header | None:
+        """Read structural metadata without constructing an eager applied fusion."""
+        from vllm_omni.diffusion.weight_management.loader.adapters.fasth3 import read_header
 
-        The fused checkpoint is a four-step student, so the ladder comes from
-        the release rather than from the many-step teacher's metadata or from
-        the uniform one ``num_inference_steps`` would otherwise derive.
-        """
-        return FASTH3_BASE_SCHEDULE.base_schedule
+        return read_header(path, head_dim=head_dim, num_blocks=num_blocks, num_refiner_blocks=num_refiner_blocks)
 
     @classmethod
     def from_path(
@@ -548,33 +663,18 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
             if not _is_fasth3_release(metadata):
                 return None
             for name in checkpoint.keys():
-                split = _split_adapter_key(name)
-                if split is None:
-                    unmapped.append(name)
-                    continue
-                module, role = split
-                target = _resolve_native_target(module)
-                if role == "set_weight":
-                    # A VSA compression gate. The base transformer has no such
-                    # parameter, so this is assigned into the stream rather than
-                    # fused onto an existing weight.
-                    if target is None:
-                        unmapped.append(name)
-                        continue
-                    native_module, _, block = target
-                    if block is not None:
-                        blocks_seen.setdefault(block[0], set()).add(block[1])
-                    gate_tensors.append(name)
-                    injections[f"{native_module}.weight"] = checkpoint.get_tensor(name)
-                    continue
+                target = _adapter_target(name)
                 if target is None:
                     unmapped.append(name)
                     continue
-                native_module, layout, block = target
+                native_param, role, layout, block = target
                 if block is not None:
                     blocks_seen.setdefault(block[0], set()).add(block[1])
+                if role == "set_weight":
+                    gate_tensors.append(name)
+                    injections[native_param] = checkpoint.get_tensor(name)
+                    continue
                 counted["diff_tensors" if role in ("diff", "diff_b") else "low_rank_tensors"] += 1
-                native_param = f"{native_module}.{'bias' if role == 'diff_b' else 'weight'}"
                 patch = patches.setdefault(native_param, _ParamPatch(layout=layout))
                 tensor = checkpoint.get_tensor(name)
                 if role in ("diff", "diff_b"):
@@ -631,96 +731,8 @@ class FastH3WeightFusion(MiniMaxH3WeightFusion):
         )
         return fusion
 
-    def check_serving_contract(
-        self,
-        *,
-        partition: str,
-        od_config: Any,
-        video_shift: float,
-        audio_shift: float,
-    ) -> None:
-        """Hold a starting server to the ladder this student was trained on."""
-        if partition == "ref2va":
-            raise ValueError("FastH3 preview v1 distills T2VA only, so it cannot serve a Ref2VA partition")
-        if offload_enabled(od_config):
-            # A host-weight plan installs the transformer without going through
-            # load_weights(), which is where the fusion and its completeness
-            # check live. Serving base H3 weights under a four-step schedule
-            # would otherwise degrade output with nothing to signal it.
-            raise ValueError(
-                "FastH3 is fused while the checkpoint streams in, so it cannot be combined with "
-                f"{resolve_offload_strategy(od_config).value} offload. Serve it without offload."
-            )
-        if self.requires_vsa:
-            check_fasth3_vsa_strategy(od_config)
-            backend = _resolve_dit_attention_backend(od_config)
-            if backend != "FASTVIDEO_VSA":
-                raise ValueError(
-                    f"{self.source} is a Video Sparse Attention variant of FastH3. Its compression "
-                    "gates only mean anything to the VSA kernel, and any other backend would run it "
-                    f"as dense attention on a student distilled for 90% sparsity (got {backend or 'default'}). "
-                    "Serve it with --diffusion-attention-backend FASTVIDEO_VSA."
-                )
-            parallel_config = getattr(od_config, "parallel_config", None)
-            ring_degree = int(getattr(parallel_config, "ring_degree", 1) or 1)
-            allgather_degree = int(getattr(parallel_config, "allgather_degree", 1) or 1)
-            if ring_degree != 1 or allgather_degree != 1:
-                raise ValueError(
-                    "FastH3 VSA supports local attention or pure Ulysses sequence parallelism; "
-                    "ring/all-gather SP does not give the block-sparse kernel the complete packed sequence."
-                )
-            # Imported here because fasth3_checkpoint imports this module.
-            from .fasth3_checkpoint import check_base_vsa_provider, check_scheduled_vsa_providers
 
-            # The fused gates run on tile64, the H3 default.
-            check_base_vsa_provider(_resolve_dit_attention_spec(od_config), name=self.adapter_name, tile_size=64)
-            check_scheduled_vsa_providers(od_config, name=self.adapter_name, tile_size=64)
-        logger.info(
-            "FastH3 adapter active: sigma points %s for %d transformer forwards, "
-            "flow_shift=%g, audio_flow_shift=%g, tasks=%s",
-            list(self.base_schedule),
-            FASTH3_DENOISE_STEPS,
-            video_shift,
-            audio_shift,
-            sorted(FASTH3_SUPPORTED_TASKS),
-        )
-
-    def check_task(self, task: str) -> None:
-        """Refuse a task this preview never distilled."""
-        if task not in FASTH3_SUPPORTED_TASKS:
-            raise OmniClientError(
-                f"FastH3 preview v1 distills {sorted(FASTH3_SUPPORTED_TASKS)} only, got task={task!r}"
-            )
-
-    def check_request(self, sampling: Any, *, video_shift: float, audio_shift: float) -> None:
-        """Refuse a request that would sample the student off its rungs."""
-        if sampling.lora_request is not None:
-            # The adapter is already in the weights and the dynamic LoRA manager
-            # is skipped, so nothing would apply the requested one. Serving the
-            # request anyway would quietly ignore it.
-            raise OmniClientError(
-                f"this server fused {self.source} into the checkpoint at startup, so per-request "
-                "lora is unavailable; drop the lora field"
-            )
-        if int(sampling.num_inference_steps or 0) != FASTH3_DENOISE_STEPS:
-            raise OmniClientError(
-                f"FastH3 is a four-step student and requires num_inference_steps={FASTH3_DENOISE_STEPS} "
-                "(one transformer forward per sigma interval)"
-            )
-        # The checkpoint's per-modality shifts turn the release's positions into
-        # the noise levels the student was distilled at, so a request that moves
-        # them samples where it was never trained.
-        extra = sampling.extra_args or {}
-        for key, expected in (("flow_shift", video_shift), ("audio_flow_shift", audio_shift)):
-            try:
-                requested = float(extra.get(key, expected))
-            except (TypeError, ValueError) as exc:
-                raise OmniClientError(f"FastH3 requires {key}={expected:g}") from exc
-            if not math.isclose(requested, expected):
-                raise OmniClientError(f"FastH3 requires {key}={expected:g}, got {requested:g}")
-
-
-def resolve_fasth3_fusion(od_config: Any, transformer: MiniMaxH3DiTModel) -> FastH3WeightFusion | None:
+def resolve_fasth3_fusion(od_config: Any, transformer: MiniMaxH3DiTModel) -> FastH3WeightFusion | FastH3Header | None:
     """Claim ``--lora-path`` when it points at a FastH3 adapter.
 
     FastH3 rewrites RMSNorm weights and biases, so it cannot be expressed as a
@@ -738,7 +750,10 @@ def resolve_fasth3_fusion(od_config: Any, transformer: MiniMaxH3DiTModel) -> Fas
     # completeness is judged against the model's depth, so the architecture is
     # only read once an adapter is actually configured.
     arch = transformer.arch
-    return FastH3WeightFusion.from_path(
+    from vllm_omni.diffusion.weight_management.components import using_unified_weights
+
+    factory = FastH3WeightFusion.header_from_path if using_unified_weights() else FastH3WeightFusion.from_path
+    return factory(
         lora_path,
         head_dim=arch.attention_head_dim,
         num_blocks=arch.num_layers,
