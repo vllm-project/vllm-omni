@@ -64,7 +64,7 @@ def _packed_inputs(device: str = "cpu"):
     return qkv, q_weight, k_weight, rope_table
 
 
-def _run_packed(qkv, q_weight, k_weight, rope_table, eps=_EPS):
+def _run_packed(qkv, q_weight, k_weight, rope_table, eps=_EPS, qk_output_scale=1.0):
     from vllm_omni.diffusion.layers.fused_qk_norm_rope import fused_qkv_split_norm_rope
 
     return fused_qkv_split_norm_rope(
@@ -76,6 +76,7 @@ def _run_packed(qkv, q_weight, k_weight, rope_table, eps=_EPS):
         num_heads=_HEAD_COUNTS[0],
         num_kv_heads=_HEAD_COUNTS[1],
         head_dim=q_weight.shape[0],
+        qk_output_scale=qk_output_scale,
     )
 
 
@@ -191,7 +192,8 @@ def test_npu_qk_norm_rope_ignores_installed_mindiesd(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.cpu
-def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("qk_output_scale", [1.0, 1.0 / 256.0], ids=["unchanged", "folded-into-norm"])
+def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch, qk_output_scale: float) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
 
     qkv, expected_q_weight, expected_k_weight, rope_table = _packed_inputs()
@@ -205,7 +207,8 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
     ):
         assert qkv.data_ptr() == packed.data_ptr()
         torch.testing.assert_close(qkv, packed, check_stride=True)
-        assert q_weight is expected_q_weight and k_weight is expected_k_weight
+        torch.testing.assert_close(q_weight, expected_q_weight * qk_output_scale)
+        torch.testing.assert_close(k_weight, expected_k_weight * qk_output_scale)
         cos, sin = rope_table.chunk(2, dim=-1)
         torch.testing.assert_close(rope_cos, cos)
         torch.testing.assert_close(rope_sin, sin)
@@ -218,7 +221,9 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(fused, "fused_qk_norm_rope", Mock(side_effect=AssertionError("unexpected fallback")))
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
 
-    q_out, k_out, v_out, q_raw, k_raw = _run_packed(qkv, expected_q_weight, expected_k_weight, rope_table, eps)
+    q_out, k_out, v_out, q_raw, k_raw = _run_packed(
+        qkv, expected_q_weight, expected_k_weight, rope_table, eps, qk_output_scale=qk_output_scale
+    )
 
     assert q_out is outputs[0] and k_out is outputs[1] and v_out is outputs[2]
     assert q_raw is None and k_raw is None
@@ -226,7 +231,8 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("is_npu", [True, False], ids=["npu-without-eagle", "non-npu-with-eagle"])
-def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> None:
+@pytest.mark.parametrize("qk_output_scale", [1.0, 1.0 / 256.0], ids=["unchanged", "folded-into-norm"])
+def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool, qk_output_scale: float) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
 
     qkv, q_weight, k_weight, rope_table = _packed_inputs()
@@ -236,9 +242,11 @@ def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> N
     module = None if is_npu else types.SimpleNamespace(eagle_split_norm_rope_concat=eagle)
     monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", module)
 
-    q_out, k_out, v_out, q_raw, k_raw = _run_packed(qkv, q_weight, k_weight, rope_table)
+    q_out, k_out, v_out, q_raw, k_raw = _run_packed(
+        qkv, q_weight, k_weight, rope_table, qk_output_scale=qk_output_scale
+    )
 
-    expected_q, expected_k = _reference(q, k, q_weight, k_weight, rope_table)
+    expected_q, expected_k = _reference(q, k, q_weight * qk_output_scale, k_weight * qk_output_scale, rope_table)
     torch.testing.assert_close(q_out, expected_q, atol=0, rtol=0)
     torch.testing.assert_close(k_out, expected_k, atol=0, rtol=0)
     torch.testing.assert_close(v_out, v, atol=0, rtol=0)

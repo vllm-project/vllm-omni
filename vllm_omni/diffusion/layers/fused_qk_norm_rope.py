@@ -42,6 +42,7 @@ reduction (the per-stream fused path) keep the default.
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Callable
 from functools import partial
 
@@ -1575,8 +1576,21 @@ def fused_qkv_split_norm_rope(
     num_kv_heads: int,
     head_dim: int,
     num_head_partitions: int = 1,
+    qk_output_scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
+    """Split QKV and apply Q/K norm and RoPE.
+
+    ``qk_output_scale`` is folded into the Q/K norm weights, so scaling is
+    applied by the existing fused norm/RoPE operation without a full-size
+    elementwise pass. The fallback also returns its raw, unscaled Q/K views.
+    """
+    if not math.isfinite(qk_output_scale) or qk_output_scale <= 0:
+        raise ValueError(f"qk_output_scale must be positive and finite, got {qk_output_scale}")
+
+    if qk_output_scale != 1.0:
+        q_weight = q_weight * qk_output_scale
+        k_weight = k_weight * qk_output_scale
+
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
     if current_omni_platform.is_npu():

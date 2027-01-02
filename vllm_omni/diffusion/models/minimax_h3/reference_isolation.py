@@ -128,7 +128,7 @@ class MiniMaxH3ReferenceIsolation:
             "valid_kv_length": kv_rows,
             "npu_attn_varlen": True,
         }
-        for name in ("laser_input_scale", "kv_cache_dtype"):
+        for name in ("laser_input_scale", "laser_qk_prescaled", "kv_cache_dtype"):
             if name in metadata.extra:
                 extra[name] = metadata.extra[name]
         return replace(metadata, attn_mask=None, packed_padding=None, video_layout=None, extra=extra)

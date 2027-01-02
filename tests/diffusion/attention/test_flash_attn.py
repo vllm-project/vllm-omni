@@ -1051,6 +1051,97 @@ def _fake_torch_npu(monkeypatch, *, npu_fusion_attention=None):
     return fake
 
 
+@pytest.mark.cpu
+def test_mindiesd_keyword_detection_is_cached_and_conservative(monkeypatch):
+    from vllm_omni.diffusion.attention.backends import flash_attn
+
+    def accepts_optional_keywords(query, key, value, *, head_first=False, fused_preprocess=False):
+        return query
+
+    def strict_legacy(query, key, value):
+        return query
+
+    flash_attn._mindiesd_attention_forward_parameters.cache_clear()
+    try:
+        monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(attention_forward=accepts_optional_keywords))
+        assert flash_attn._mindiesd_supports_keyword("head_first") is True
+        assert flash_attn._mindiesd_supports_keyword("fused_preprocess") is True
+
+        flash_attn._mindiesd_attention_forward_parameters.cache_clear()
+        monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(attention_forward=strict_legacy))
+        assert flash_attn._mindiesd_supports_keyword("head_first") is False
+        assert flash_attn._mindiesd_supports_keyword("fused_preprocess") is False
+    finally:
+        flash_attn._mindiesd_attention_forward_parameters.cache_clear()
+
+
+@pytest.mark.cpu
+def test_npu_laser_bnsd_helper_transposes_and_restores_layout(monkeypatch):
+    from vllm_omni.diffusion.attention.backends.flash_attn import (
+        _npu_laser_bnsd_attention,
+        _npu_laser_bnsd_fast_path_eligible,
+    )
+
+    calls: list[dict] = []
+
+    def confusion_transpose(tensor, perm, shape, transpose_first):
+        calls.append({"shape": tuple(tensor.shape), "perm": tuple(perm), "shape_out": tuple(shape)})
+        return tensor.permute(perm).reshape(shape).contiguous()
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_confusion_transpose=confusion_transpose))
+
+    def attention_forward(query, key, value, *, attn_mask, opt_mode, op_type, layout, head_first, scale):
+        calls.append(
+            {
+                "query": tuple(query.shape),
+                "key": tuple(key.shape),
+                "value": tuple(value.shape),
+                "attn_mask": attn_mask,
+                "layout": layout,
+                "head_first": head_first,
+                "scale": scale,
+            }
+        )
+        return torch.zeros_like(query)
+
+    query = torch.arange(64, dtype=torch.float32).view(1, 8, 2, 4).contiguous()
+    key = torch.arange(64, dtype=torch.float32).view(1, 8, 2, 4).contiguous()[:, :5]
+    value = -key
+    assert _npu_laser_bnsd_fast_path_eligible(
+        query, key, value, transpose_available=True, head_first_supported=True, device_type="npu"
+    )
+    output = _npu_laser_bnsd_attention(query, key, value, attention_forward, 2.0)
+
+    assert calls[3]["query"] == (1, 2, 8, 4)
+    assert calls[3]["key"] == (1, 2, 5, 4)
+    assert calls[3]["value"] == (1, 2, 5, 4)
+    assert calls[3]["layout"] == "BNSD"
+    assert calls[3]["head_first"] is True
+    assert calls[3]["scale"] == 2.0
+    assert output.shape == query.shape
+    assert torch.equal(output, torch.zeros_like(query))
+
+
+@pytest.mark.cpu
+def test_npu_laser_bnsd_eligibility_matches_padded_views():
+    from vllm_omni.diffusion.attention.backends.flash_attn import _npu_laser_bnsd_fast_path_eligible
+
+    query = torch.randn(1, 8, 2, 4).contiguous()
+    key = torch.randn(1, 8, 2, 4).contiguous()[:, :5]
+    value = torch.randn(1, 8, 2, 4).contiguous()[:, :5]
+
+    assert key.is_contiguous() and value.is_contiguous()
+    assert _npu_laser_bnsd_fast_path_eligible(
+        query, key, value, transpose_available=True, head_first_supported=True, device_type="npu"
+    )
+    assert not _npu_laser_bnsd_fast_path_eligible(
+        query, key, value, transpose_available=False, head_first_supported=True, device_type="npu"
+    )
+    assert not _npu_laser_bnsd_fast_path_eligible(
+        query, key, value, transpose_available=True, head_first_supported=False, device_type="npu"
+    )
+
+
 @pytest.fixture
 def npu_contract(monkeypatch, mocker):
     monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
@@ -1747,12 +1838,154 @@ def test_prefix_kv_slice_applies_laser_input_scaling(monkeypatch):
     assert captured["value"].shape == (1, 5, 2, 4)
     assert captured["query"].shape == (1, 8, 2, 4)
     assert captured["attn_mask"] is None
-    # Pre-divide q/k/v by the factor and compensate the kernel scale by its
-    # square (exact for power-of-two); output scaled back by the factor.
+    # Pre-divide only q/k by the factor and compensate the kernel scale by
+    # its square (exact for power-of-two); V is passed through unscaled and
+    # the output is not rescaled. This mocked test checks dispatch only;
+    # finite-precision equivalence is covered by the A3 sweep for V amax 400
+    # and 2000, not guaranteed outside those tested cases.
     torch.testing.assert_close(captured["query"], q / 256.0)
     torch.testing.assert_close(captured["key"], q[:, :5] / 256.0)
+    torch.testing.assert_close(captured["value"], q[:, :5])
     assert captured["scale"] == pytest.approx(0.5 * 256.0**2)
-    torch.testing.assert_close(out, torch.ones(1, 8, 2, 4) * 256.0)
+    torch.testing.assert_close(out, torch.ones(1, 8, 2, 4))
+
+
+@pytest.mark.cpu
+def test_prefix_kv_slice_skips_qk_scaling_when_fused_upstream(monkeypatch):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured["query"] = query
+        captured["key"] = key
+        captured.update(kwargs)
+        return torch.ones_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    impl = _npu_impl()
+    q = torch.randn(1, 8, 2, 4)
+    cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+    extra = {
+        "cu_seqlens_q": cu,
+        "cu_seqlens_k": cu,
+        "max_seqlen_q": 5,
+        "max_seqlen_k": 5,
+        "laser_input_scale": 256.0,
+        "laser_qk_prescaled": True,
+    }
+
+    impl._forward_prefix_kv_slice_npu(q, q, q, extra)
+
+    torch.testing.assert_close(captured["query"], q)
+    torch.testing.assert_close(captured["key"], q[:, :5])
+    assert captured["scale"] == pytest.approx(0.5 * 256.0**2)
+
+
+@pytest.mark.cpu
+def test_prefix_kv_slice_uses_bnsd_fast_path_for_padded_prefix(monkeypatch):
+    from vllm_omni.diffusion.attention.backends import flash_attn
+
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    monkeypatch.setattr(flash_attn, "_npu_laser_bnsd_fast_path_eligible", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(flash_attn, "_mindiesd_supports_keyword", lambda keyword: keyword == "head_first")
+    captured: dict = {}
+
+    def confusion_transpose(tensor, perm, shape, transpose_first):
+        captured.setdefault("transpose_calls", []).append((tensor, perm, shape, transpose_first))
+        return tensor.permute(perm).reshape(shape).contiguous()
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu_confusion_transpose=confusion_transpose))
+
+    def attention_forward(
+        query,
+        key,
+        value,
+        *,
+        attn_mask=None,
+        opt_mode="manual",
+        op_type="fused_attn_score",
+        layout="BNSD",
+        head_first=False,
+        scale=1.0,
+    ):
+        captured["query"] = query
+        captured["key"] = key
+        captured["value"] = value
+        captured["kwargs"] = {
+            "attn_mask": attn_mask,
+            "opt_mode": opt_mode,
+            "op_type": op_type,
+            "layout": layout,
+            "head_first": head_first,
+            "scale": scale,
+        }
+        return torch.zeros_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=attention_forward)
+    impl = _npu_impl()
+    query = torch.arange(64, dtype=torch.float32).view(1, 8, 2, 4).contiguous()
+    key = torch.arange(64, dtype=torch.float32).view(1, 8, 2, 4).contiguous()
+    value = -key
+    assert value.is_contiguous()
+    cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+    extra = {
+        "cu_seqlens_q": cu,
+        "cu_seqlens_k": cu,
+        "max_seqlen_q": 5,
+        "max_seqlen_k": 5,
+        "laser_input_scale": 256.0,
+        "laser_qk_prescaled": True,
+    }
+
+    output = impl._forward_prefix_kv_slice_npu(query, key, value, extra)
+
+    assert captured["kwargs"]["head_first"] is True
+    assert captured["kwargs"]["layout"] == "BNSD"
+    torch.testing.assert_close(captured["query"], query.permute(0, 2, 1, 3))
+    torch.testing.assert_close(captured["key"], key[:, :5].permute(0, 2, 1, 3))
+    torch.testing.assert_close(captured["value"], value[:, :5].permute(0, 2, 1, 3))
+    assert len(captured["transpose_calls"]) == 4
+    torch.testing.assert_close(output, torch.zeros_like(query))
+
+
+@pytest.mark.cpu
+def test_laser_packed_path_keeps_explicit_attention_mask(monkeypatch):
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured["query"] = query
+        captured["key"] = key
+        captured["kwargs"] = kwargs
+        return torch.zeros_like(query)
+
+    fake_mindiesd = _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    impl = _npu_impl()
+    query = torch.randn(1, 8, 2, 4)
+    key = torch.randn_like(query)
+    value = torch.randn_like(query)
+    mask = torch.tensor([[True, True, True, True, True, False, False, False]])
+    cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+    metadata = AttentionMetadata(
+        attn_mask=mask,
+        extra={
+            "cu_seqlens_q": cu,
+            "cu_seqlens_k": cu,
+            "max_seqlen_q": 5,
+            "max_seqlen_k": 5,
+            "valid_kv_length": 5,
+            "npu_attn_varlen": True,
+            "laser_input_scale": 256.0,
+        },
+    )
+
+    impl.forward_fa_npu(query, key, value, metadata)
+
+    assert fake_mindiesd.attention_forward_varlen.call_count == 0
+    assert captured["kwargs"]["attn_mask"] is not None
+    torch.testing.assert_close(captured["query"], query / 256.0)
+    torch.testing.assert_close(captured["key"], key / 256.0)
+    assert captured["kwargs"]["scale"] == pytest.approx(0.5 * 256.0**2)
 
 
 @pytest.mark.cpu

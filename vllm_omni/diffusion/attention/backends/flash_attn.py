@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import inspect
 import os
 import sys
 from collections.abc import Callable
@@ -60,10 +61,12 @@ def _packed_query_ranges(attn_metadata: AttentionMetadata | None) -> tuple[Query
 
 
 def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tensor) -> bool:
+    if metadata is None or metadata.attn_mask is not None:
+        return False
     op = os.environ.get("MINDIE_SD_FA_TYPE")
     if op == "ascend_laser_attention":
         return True
-    if op not in (None, "fused_attn_score") or metadata is None or metadata.attn_mask is not None:
+    if op not in (None, "fused_attn_score"):
         return False
 
     padding = metadata.packed_padding
@@ -71,6 +74,60 @@ def _use_npu_prefix_kv_slice(metadata: AttentionMetadata | None, key: torch.Tens
         padding is not None
         and padding.kv_length == metadata.extra.get("max_seqlen_k")
         and padding.kv_length < key.shape[1]
+    )
+
+
+def _npu_laser_input_scale(extra: dict) -> float:
+    if os.environ.get("MINDIE_SD_FA_TYPE") != "ascend_laser_attention":
+        return 1.0
+    value = extra.get("laser_input_scale")
+    return float(value) if isinstance(value, (int, float)) and value > 1 else 1.0
+
+
+def _npu_bsnd_to_bnsd(tensor: torch.Tensor) -> torch.Tensor:
+    """Transpose a BSND tensor with Ascend's fused reshape/transpose op."""
+    import torch_npu
+
+    batch, seq_len, heads, head_dim = tensor.shape
+    return torch_npu.npu_confusion_transpose(
+        tensor,
+        (0, 2, 1, 3),
+        (batch, heads, seq_len, head_dim),
+        True,
+    )
+
+
+def _npu_bnsd_to_bsnd(tensor: torch.Tensor) -> torch.Tensor:
+    """Transpose a BNSD tensor with Ascend's fused reshape/transpose op."""
+    import torch_npu
+
+    batch, heads, seq_len, head_dim = tensor.shape
+    return torch_npu.npu_confusion_transpose(
+        tensor,
+        (0, 2, 1, 3),
+        (batch, seq_len, heads, head_dim),
+        True,
+    )
+
+
+def _npu_laser_bnsd_fast_path_eligible(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    transpose_available: bool,
+    head_first_supported: bool,
+    device_type: str | None = None,
+) -> bool:
+    device_type = query.device.type if device_type is None else device_type
+    return (
+        transpose_available
+        and head_first_supported
+        and device_type in ("npu", "privateuseone")
+        and query.ndim == key.ndim == value.ndim == 4
+        and query.is_contiguous()
+        and key.is_contiguous()
+        and value.is_contiguous()
     )
 
 
@@ -90,6 +147,49 @@ def _mindiesd_spec_available() -> bool:
 
 def _mindiesd_available() -> bool:
     return sys.modules["mindiesd"] is not None if "mindiesd" in sys.modules else _mindiesd_spec_available()
+
+
+@cache
+def _mindiesd_attention_forward_parameters(attention_forward: Callable) -> frozenset[str]:
+    try:
+        parameters = inspect.signature(attention_forward).parameters
+    except (TypeError, ValueError):
+        return frozenset()
+    return frozenset(parameters)
+
+
+def _mindiesd_supports_keyword(keyword: str) -> bool:
+    """Feature-detect an optional keyword on MindIE-SD's attention function."""
+    try:
+        from mindiesd import attention_forward
+    except ImportError:
+        return False
+    return keyword in _mindiesd_attention_forward_parameters(attention_forward)
+
+
+def _npu_laser_bnsd_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_forward: Callable,
+    scale: float,
+) -> torch.Tensor:
+    """Run LaserAttention on BNSD inputs and restore the caller's BSND layout."""
+    query_bnsd = _npu_bsnd_to_bnsd(query)
+    key_bnsd = _npu_bsnd_to_bnsd(key)
+    value_bnsd = _npu_bsnd_to_bnsd(value)
+    output_bnsd = attention_forward(
+        query_bnsd,
+        key_bnsd,
+        value_bnsd,
+        attn_mask=None,
+        opt_mode="manual",
+        op_type="fused_attn_score",
+        layout="BNSD",
+        head_first=True,
+        scale=scale,
+    )
+    return _npu_bnsd_to_bsnd(output_bnsd)
 
 
 if not hasattr(torch.ops.vllm_omni, "fa4_dense_attention"):
@@ -1596,11 +1696,21 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
+        extra = attn_metadata.extra if attn_metadata else {}
+        input_scale = _npu_laser_input_scale(extra)
+        attention_scale = self.softmax_scale
+        if input_scale > 1:
+            if extra.get("laser_qk_prescaled") is not True:
+                query = query / input_scale
+                key = key / input_scale
+            extra = {**extra, "laser_qk_prescaled": True}
+            attention_scale *= input_scale**2
+
         # Piecewise block-causal attention takes precedence, mirroring
         # ``forward_cuda``: the caller emitted ``full_attn_spans`` instead of a
         # mask, so the generic mask handling below cannot express it.
         if attn_metadata is not None and attn_metadata.full_attn_spans is not None:
-            return self._forward_piecewise_npu(query, key, value, attn_metadata)
+            return self._forward_piecewise_npu(query, key, value, attn_metadata, softmax_scale=attention_scale)
 
         attention_mask = attn_metadata.attn_mask if attn_metadata else None
         if self.causal:
@@ -1640,11 +1750,10 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 value,
                 atten_mask=npu_attention_mask,
                 sparse_mode=sparse_mode,
-                softmax_scale=self.softmax_scale,
+                softmax_scale=attention_scale,
                 inner_precise=inner_precise,
             )
 
-        extra = attn_metadata.extra if attn_metadata else {}
         if self._uses_native_npu_dense(query, attention_mask, extra):
             return self._npu_fusion_attention(
                 query,
@@ -1652,12 +1761,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 value,
                 atten_mask=None,
                 sparse_mode=0,
-                softmax_scale=self.softmax_scale,
+                softmax_scale=attention_scale,
             )
 
         from mindiesd import attention_forward
 
-        if extra.get("npu_attn_varlen", False):
+        if extra.get("npu_attn_varlen", False) and attention_mask is None:
             query_ranges = _packed_query_ranges(attn_metadata)
             if _use_npu_prefix_kv_slice(attn_metadata, key):
                 out = self._forward_prefix_kv_slice_npu(query, key, value, extra, query_ranges=query_ranges)
@@ -1692,14 +1801,19 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         attention_mask = _maybe_reshape_attn_mask(query, key, attention_mask, mask_mode="full_qk")
 
         layout = self.qkv_layout or "BNSD"
+        attention_kwargs = {
+            "attn_mask": attention_mask,
+            "opt_mode": "manual",
+            "op_type": "fused_attn_score",
+            "layout": layout,
+        }
+        if input_scale > 1:
+            attention_kwargs["scale"] = attention_scale
         return attention_forward(
             query,
             key,
             value,
-            attn_mask=attention_mask,
-            opt_mode="manual",
-            op_type="fused_attn_score",
-            layout=layout,
+            **attention_kwargs,
         )
 
     def _npu_piecewise_attn_func(
@@ -1749,6 +1863,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         key: torch.Tensor,
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
+        *,
+        softmax_scale: float,
     ) -> torch.Tensor:
         """Piecewise block-causal attention on Ascend, mirroring ``forward_cuda``.
 
@@ -1764,7 +1880,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             key,
             value,
             attn_metadata.full_attn_spans,
-            self.softmax_scale,
+            softmax_scale,
             self._npu_piecewise_attn_func,
             query_ranges=attn_metadata.query_ranges,
         )
@@ -1867,6 +1983,14 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         q = query.squeeze(0)  # [T, N, D] == TND
         k = key.squeeze(0)
         v = value.squeeze(0)
+        input_scale = _npu_laser_input_scale(extra)
+        if input_scale > 1:
+            if extra.get("laser_qk_prescaled") is not True:
+                q = q / input_scale
+                k = k / input_scale
+            softmax_scale = self.softmax_scale * input_scale**2
+        else:
+            softmax_scale = self.softmax_scale
         # attention_forward_varlen wants cu_seqlens as host lists of cumulative
         # offsets and forwards cu[1:] as actual_seq_qlen/actual_seq_kvlen.
         out = attention_forward_varlen(
@@ -1875,7 +1999,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             v,
             [0, *seq_q],
             [0, *seq_k],
-            softmax_scale=self.softmax_scale,
+            softmax_scale=softmax_scale,
         )
         return out.unsqueeze(0)
 
@@ -1898,10 +2022,16 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         The laser kernel stores unscaled S=QK^T in an fp16 GM workspace, so
         bf16 activations with large outliers overflow 65504 into ±inf and the
         affected rows turn NaN. Models may opt into exact power-of-two input
-        pre-scaling via extra["laser_input_scale"] (see abstract.py): q/k/v
-        are divided by the factor, the kernel scale_value is multiplied by its
-        square, and the output is scaled back. Absent or invalid factor means
-        no pre-scaling.
+        pre-scaling via extra["laser_input_scale"] (see abstract.py): only q/k
+        are scaled down by the factor and the kernel scale_value is multiplied by
+        its square. MiniMax-H3 can fold the Q/K scale into its fused norm/RoPE
+        path and set ``laser_qk_prescaled`` to skip the backend elementwise
+        passes. The V-scale/output-scale identity holds in real arithmetic,
+        but finite-precision kernels may differ. On A3, the MiniMax-H3 bf16
+        sweep at V amax 400 and 2000 was bit-identical with no non-finite
+        outputs; future activation-range changes must re-run the sweep. Skipping
+        both V passes saves a full-tensor elementwise pass and output rescale.
+        Absent or invalid factor means no pre-scaling.
         """
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
@@ -1926,25 +2056,44 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             input_scale = 1.0
         preserve_input_range = input_scale > 1
         if preserve_input_range:
-            query = query / input_scale
-            key = key / input_scale
-            value = value / input_scale
+            if extra.get("laser_qk_prescaled") is not True:
+                query = query / input_scale
+                key = key / input_scale
         scale = self.softmax_scale
         if preserve_input_range:
             scale *= input_scale**2
 
-        def _postprocess(out: torch.Tensor) -> torch.Tensor:
-            return out * input_scale if preserve_input_range else out
+        try:
+            import torch_npu
+        except ImportError:
+            torch_npu = None
 
-        return _postprocess(
-            attention_forward(
-                query,
-                key,
-                value,
-                attn_mask=None,
-                opt_mode="manual",
-                op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
-                layout=layout,
-                scale=scale,
-            )
+        if use_laser and _npu_laser_bnsd_fast_path_eligible(
+            query,
+            key,
+            value,
+            transpose_available=torch_npu is not None and callable(getattr(torch_npu, "npu_confusion_transpose", None)),
+            head_first_supported=_mindiesd_supports_keyword("head_first"),
+        ):
+            # LaserAttention's kernel is materially faster when the caller
+            # supplies BNSD. The model keeps its packed tensors in BSND, so
+            # use Ascend's fused reshape/transpose operation around the call.
+            # This preserves the exact kernel and numerical path while
+            # avoiding MindIE-SD's generic BSND conversion wrapper.
+            return _npu_laser_bnsd_attention(query, key, value, attention_forward, scale)
+
+        # MindIE-SD 3.3+ can fuse BSND-to-BNSD conversion, alignment
+        # padding, and the required BF16-V cast. Feature-detect the kwarg so
+        # older releases keep their existing preprocessing path.
+        fused = {"fused_preprocess": True} if _mindiesd_supports_keyword("fused_preprocess") else {}
+        return attention_forward(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            opt_mode="manual",
+            op_type="fused_attn_score",  # MINDIE_SD_FA_TYPE env overrides this
+            layout=layout,
+            scale=scale,
+            **fused,
         )
