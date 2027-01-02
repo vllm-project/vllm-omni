@@ -802,6 +802,32 @@ async def test_close_emits_session_closed_and_releases_stage_requests() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("auto_response", [True, False], ids=["auto", "explicit"])
+@pytest.mark.parametrize(
+    "command",
+    [commands.CloseSession(), commands.BargeIn(), commands.CancelInput(), commands.ClearOutputAudio()],
+    ids=["close", "barge-in", "input-cancel", "clear"],
+)
+async def test_ending_between_turns_cleans_up_the_resident_request(command: DuplexCommand, auto_response: bool) -> None:
+    h = await open_harness(auto_response=auto_response)
+    try:
+        await h.run(append_audio())
+        if not auto_response:
+            await h.run(commands.Commit())
+            await h.run(commands.CreateResponse())
+        request_id = h.stage0_request_id()
+        await h.deliver_and_settle(tts_output(request_id, turn_end=True))
+        assert h.session.request_resources[(0, request_id)].fence != h.session.fence
+
+        await h.run(command)
+
+        assert h.port.cleanups == [([request_id], True)]
+        assert h.session.resource_request_ids() == []
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_close_cancels_an_inflight_response_and_aborts_its_request() -> None:
     saw_cancel = asyncio.Event()
 
@@ -1927,8 +1953,6 @@ async def test_barge_in_aborts_draining_tts_as_well_as_the_active_request() -> N
         request_id = h.stage0_request_id()
         await h.deliver_and_settle(tts_output(request_id, samples=24000, text="he"))
         h.session.bind_draining_request("duplex-drain-tts", "resp-old")
-        # Draining TTS sits on an older turn fence. cancel_fence only drops
-        # the fence being cancelled, so these bindings must be popped by id.
         from vllm_omni.engine.duplex.contracts import DuplexFence
         from vllm_omni.engine.duplex.session.engine_session import DuplexRequestResource
 
@@ -1961,6 +1985,7 @@ async def test_barge_in_aborts_draining_tts_as_well_as_the_active_request() -> N
         release_abort.set()
         events = await h.settle()
         assert h.port.aborts == [[request_id, "duplex-drain-tts"]]
+        assert h.port.cleanups == [([request_id, "duplex-drain-tts"], True)]
         assert not h.session.is_draining_request("duplex-drain-tts")
         done_ids = [
             event.response["id"]

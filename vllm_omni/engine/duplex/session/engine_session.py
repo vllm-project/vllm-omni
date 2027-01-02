@@ -461,13 +461,19 @@ class DuplexEngineSession:
         }
         return stale
 
-    def release_resources_for_request_ids(self, request_ids: Iterable[str]) -> list[str]:
-        """Drop bindings for these request ids, whichever fence they sit on.
+    def move_requests_to_fence(self, request_ids: Iterable[str], fence: DuplexFence) -> None:
+        """Bind these requests to ``fence``, so cancelling it cleans them up too.
 
-        Fence-scoped cancellation only releases the fence being cancelled.
-        Overlapped draining output stages belong to an older turn fence and
-        would otherwise stay until the session closes.
+        Draining output stages, and the resident request between a finished
+        turn and the next append, still belong to an older turn fence.
         """
+        wanted = set(request_ids)
+        for resource in self.request_resources.values():
+            if resource.request_id in wanted:
+                resource.fence = fence
+
+    def release_resources_for_request_ids(self, request_ids: Iterable[str]) -> list[str]:
+        """Drop bindings for these request ids, whichever fence they sit on."""
         wanted = {request_id for request_id in request_ids if isinstance(request_id, str) and request_id}
         if not wanted:
             return []
