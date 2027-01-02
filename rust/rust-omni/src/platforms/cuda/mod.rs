@@ -3,6 +3,7 @@
 
 use std::ffi::{CStr, c_int, c_uint, c_void};
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,14 +13,20 @@ use super::{
     Capability, DeviceBackend, DeviceCaps, DeviceError, DeviceId, DeviceKind, DeviceResult,
 };
 
+mod copy;
+mod memory;
 mod scope;
 mod stream;
 
+#[cfg(test)]
+mod copy_tests;
 #[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
 mod tests;
 
+pub use copy::CopySpan;
+pub use memory::DeviceBuffer;
 pub use stream::{CudaEvent, CudaStream, StreamRef};
 
 pub(super) const CUDA_ERROR_NOT_READY: c_int = 600;
@@ -99,9 +106,65 @@ fn check_cuda_allow(
     })
 }
 
+pub(super) struct D2dApi {
+    pub(super) malloc: unsafe extern "C" fn(*mut Handle, usize) -> c_int,
+    pub(super) free: unsafe extern "C" fn(Handle) -> c_int,
+    pub(super) memcpy_async:
+        unsafe extern "C" fn(Handle, *const c_void, usize, c_int, Handle) -> c_int,
+}
+
+impl D2dApi {
+    fn load(rt: &Library) -> Result<Self, LibMissing> {
+        unsafe {
+            Ok(Self {
+                malloc: rt.load_fn(c"cudaMalloc").map_err(LibMissing::from_err)?,
+                free: rt.load_fn(c"cudaFree").map_err(LibMissing::from_err)?,
+                memcpy_async: rt
+                    .load_fn(c"cudaMemcpyAsync")
+                    .map_err(LibMissing::from_err)?,
+            })
+        }
+    }
+}
+
+pub(super) struct LibMissing {
+    lib: String,
+    symbol: Option<String>,
+    detail: String,
+}
+
+impl LibMissing {
+    pub(super) fn from_err(err: DeviceError) -> Self {
+        match err {
+            DeviceError::Library {
+                lib,
+                symbol,
+                detail,
+            } => Self {
+                lib,
+                symbol,
+                detail,
+            },
+            other => Self {
+                lib: "cuda".into(),
+                symbol: None,
+                detail: other.to_string(),
+            },
+        }
+    }
+    pub(super) fn to_error(&self) -> DeviceError {
+        DeviceError::Library {
+            lib: self.lib.clone(),
+            symbol: self.symbol.clone(),
+            detail: self.detail.clone(),
+        }
+    }
+}
+
 pub(super) struct CudaRuntime {
     pub(super) count: u32,
     pub(super) api: CoreApi,
+    pub(super) d2d: Result<D2dApi, LibMissing>,
     poisoned: AtomicBool,
     pub(super) _libs: Option<(Library, Library)>,
 }
@@ -109,6 +172,7 @@ pub(super) struct CudaRuntime {
 impl CudaRuntime {
     pub(super) fn from_api(
         api: CoreApi,
+        d2d: Result<D2dApi, LibMissing>,
         libs: Option<(Library, Library)>,
     ) -> DeviceResult<Arc<Self>> {
         let mut raw_count: c_int = 0;
@@ -119,9 +183,14 @@ impl CudaRuntime {
         Ok(Arc::new(Self {
             count,
             api,
+            d2d,
             poisoned: AtomicBool::new(false),
             _libs: libs,
         }))
+    }
+
+    pub(super) fn d2d(&self) -> DeviceResult<&D2dApi> {
+        self.d2d.as_ref().map_err(LibMissing::to_error)
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -185,7 +254,8 @@ impl CudaBackend {
     pub fn load() -> DeviceResult<Self> {
         let (rt_lib, drv_lib) = (Library::open(CUDART)?, Library::open(DRIVER)?);
         let api = CoreApi::load(&rt_lib, &drv_lib)?;
-        let rt = CudaRuntime::from_api(api, Some((rt_lib, drv_lib)))?;
+        let d2d = D2dApi::load(&rt_lib);
+        let rt = CudaRuntime::from_api(api, d2d, Some((rt_lib, drv_lib)))?;
         Ok(Self {
             rt,
             _nosend: PhantomData,
@@ -225,6 +295,10 @@ impl CudaBackend {
 
     pub fn event(&self, d: DeviceId) -> DeviceResult<CudaEvent> {
         CudaEvent::new(Arc::clone(&self.rt), d)
+    }
+
+    pub fn alloc(&self, d: DeviceId, bytes: NonZeroUsize) -> DeviceResult<DeviceBuffer> {
+        DeviceBuffer::alloc(Arc::clone(&self.rt), d, bytes)
     }
 
     /// Borrow an externally owned explicit CUDA stream without taking ownership.
@@ -272,8 +346,12 @@ impl DeviceBackend for CudaBackend {
 
     fn caps(&self, d: DeviceId) -> DeviceResult<DeviceCaps> {
         self.rt.ordinal(d)?;
-        Ok(DeviceCaps::EMPTY
+        let mut caps = DeviceCaps::EMPTY
             .with(Capability::Streams)
-            .with(Capability::Events))
+            .with(Capability::Events);
+        if self.rt.d2d.is_ok() {
+            caps = caps.with(Capability::D2d);
+        }
+        Ok(caps)
     }
 }

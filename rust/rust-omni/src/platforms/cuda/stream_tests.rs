@@ -7,14 +7,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::tests::{Call, fake_backend, fake_core_api, with_fake};
+use super::tests::{Call, fake_backend, fake_core_api, fake_d2d_api, with_fake};
 use super::{CudaBackend, CudaRuntime, Handle, StreamRef};
 use crate::platforms::{DeviceBackend, DeviceError, DeviceId};
 
 #[test]
 fn stream_event_lifecycle_errors_and_borrowed_rules() {
     let b = fake_backend();
-    let other = CudaBackend::from_runtime(CudaRuntime::from_api(fake_core_api(), None).unwrap());
+    let other = CudaBackend::from_runtime(
+        CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None).unwrap(),
+    );
     let (d0, d1) = (DeviceId::cuda(0), DeviceId::cuda(1));
     let (s0, s1) = (b.stream(d0).unwrap(), b.stream(d1).unwrap());
     let mut ev = b.event(d0).unwrap();

@@ -8,6 +8,7 @@ pub mod cpu;
 pub mod cuda;
 #[cfg(target_os = "linux")]
 pub(crate) mod dynlib;
+pub mod memory;
 
 pub type DeviceResult<T> = Result<T, DeviceError>;
 
@@ -52,6 +53,7 @@ impl fmt::Display for DeviceId {
 pub enum Capability {
     Streams = 1 << 0,
     Events = 1 << 1,
+    D2d = 1 << 2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,6 +105,10 @@ pub enum DeviceError {
         op: &'static str,
         code: i32,
     },
+    Partial {
+        submitted: usize,
+        cause: Box<DeviceError>,
+    },
     Cleanup {
         phase: &'static str,
         primary: Box<DeviceError>,
@@ -128,6 +134,7 @@ impl fmt::Display for DeviceError {
             Self::DeviceMismatch { expected, actual } => write!(f, "{expected}!={actual}"),
             Self::Cuda { op, code, last } => write!(f, "{op} cuda={code} last={last:?}"),
             Self::Driver { op, code } => write!(f, "{op} drv={code}"),
+            Self::Partial { submitted, cause } => write!(f, "partial({submitted}): {cause}"),
             Self::Cleanup {
                 phase,
                 primary,

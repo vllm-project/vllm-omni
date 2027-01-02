@@ -3,11 +3,11 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::{c_int, c_uint};
+use std::ffi::{c_int, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use super::scope::DeviceScope;
-use super::{CoreApi, CudaBackend, CudaRuntime, Handle};
+use super::{CoreApi, CudaBackend, CudaRuntime, D2dApi, Handle};
 use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,11 @@ pub(super) struct FakeState {
     pub(super) destroy_rc: c_int,
     pub(super) record_rc: c_int,
     pub(super) query_rc: c_int,
+    pub(super) alloc_rc: c_int,
+    pub(super) free_rc: c_int,
+    pub(super) memcpy_rcs: VecDeque<c_int>,
+    pub(super) copies: Vec<(usize, usize, usize, c_int)>,
+    pub(super) frees: Vec<usize>,
 }
 
 thread_local! {
@@ -140,16 +145,58 @@ pub(super) fn fake_core_api() -> CoreApi {
     }
 }
 
+pub(super) fn fake_d2d_api() -> D2dApi {
+    unsafe extern "C" fn malloc(out: *mut Handle, bytes: usize) -> c_int {
+        with_fake(|s| {
+            if s.alloc_rc != 0 {
+                return s.alloc_rc;
+            }
+            s.next_handle = (s.next_handle + 0x1000) & !0xfff;
+            unsafe { out.write(s.next_handle as Handle) };
+            s.next_handle += bytes;
+            0
+        })
+    }
+    unsafe extern "C" fn free(ptr: Handle) -> c_int {
+        with_fake(|s| {
+            s.frees.push(ptr as usize);
+            s.free_rc
+        })
+    }
+    unsafe extern "C" fn memcpy_async(
+        dst: Handle,
+        src: *const c_void,
+        bytes: usize,
+        kind: c_int,
+        _: Handle,
+    ) -> c_int {
+        with_fake(|s| {
+            let rc = s.memcpy_rcs.pop_front().unwrap_or(0);
+            if rc == 0 {
+                s.copies.push((dst as usize, src as usize, bytes, kind));
+            }
+            rc
+        })
+    }
+    D2dApi {
+        malloc,
+        free,
+        memcpy_async,
+    }
+}
+
 pub(super) fn fake_backend() -> CudaBackend {
     reset_fake();
-    CudaBackend::from_runtime(CudaRuntime::from_api(fake_core_api(), None).unwrap())
+    CudaBackend::from_runtime(
+        CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None).unwrap(),
+    )
 }
 
 #[test]
 fn device_count_zero_vs_error_and_metadata() {
     reset_fake();
     with_fake(|s| s.count = 0);
-    let rt = CudaRuntime::from_api(fake_core_api(), None).unwrap();
+    let rt = CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None).unwrap();
     let z = CudaBackend::from_runtime(rt);
     assert!(
         z.device_count() == 0 && z.current_device().is_err() && z.caps(DeviceId::cuda(0)).is_err()
@@ -160,7 +207,9 @@ fn device_count_zero_vs_error_and_metadata() {
         s.count_rc = 100;
         s.last_errs.push_back(700);
     });
-    let err = CudaRuntime::from_api(fake_core_api(), None).err().unwrap();
+    let err = CudaRuntime::from_api(fake_core_api(), Ok(fake_d2d_api()), None)
+        .err()
+        .unwrap();
     assert!(matches!(
         err,
         DeviceError::Cuda {

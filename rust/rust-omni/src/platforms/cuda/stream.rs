@@ -6,8 +6,10 @@ use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
+use super::copy::{self, CopySpan};
 use super::scope::DeviceScope;
 use super::{CUDA_ERROR_NOT_READY, CudaRuntime, Handle};
+use crate::platforms::memory::DeviceSlice;
 use crate::platforms::{DeviceError, DeviceId, DeviceResult};
 
 const STREAM_NON_BLOCKING: c_uint = 1;
@@ -98,13 +100,24 @@ impl<'a> StreamRef<'a> {
     pub const fn device(self) -> DeviceId {
         self.device
     }
-    #[cfg(test)]
     pub(super) const fn raw(self) -> NonNull<c_void> {
         self.raw
     }
-    #[cfg(test)]
     pub(super) fn runtime(self) -> &'a Arc<CudaRuntime> {
         self.rt
+    }
+
+    /// Asynchronously copy validated non-overlapping D2D spans into `dst` on this stream.
+    ///
+    /// # Safety
+    /// All source and destination slices must remain valid on this device until this stream drains,
+    /// and must not alias through distinct virtual mappings.
+    pub unsafe fn copy_d2d(
+        &self,
+        dst: DeviceSlice<'_>,
+        spans: &[CopySpan<'_>],
+    ) -> DeviceResult<usize> {
+        copy::copy_d2d(*self, dst, spans)
     }
 
     pub fn wait(self, event: &CudaEvent) -> DeviceResult<()> {
