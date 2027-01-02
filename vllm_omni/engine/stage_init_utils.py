@@ -1762,6 +1762,7 @@ def build_llm_stage_output_processor(
         tokenizer=tokenizer,
         log_stats=log_stats,
         engine_core_output_type=metadata.engine_output_type,
+        stream_interval=stage_vllm_config.scheduler_config.stream_interval,
     )
 
 

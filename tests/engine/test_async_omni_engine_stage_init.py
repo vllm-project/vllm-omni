@@ -341,7 +341,10 @@ def test_stage_runtime_initializes_configured_audio_watermarker(monkeypatch, sta
         watermark_config=WatermarkConfig({"audio": {"algorithm": "audioseal"}}, strict=True),
     )
     if stage_type == "llm":
-        config = types.SimpleNamespace(model_config=types.SimpleNamespace(skip_tokenizer_init=True))
+        config = types.SimpleNamespace(
+            model_config=types.SimpleNamespace(skip_tokenizer_init=True),
+            scheduler_config=types.SimpleNamespace(stream_interval=1),
+        )
         plan = _make_llm_plan(0, stage_id=0, vllm_config=config, final_output=True, final_output_type="audio")
     else:
         plan = _make_diffusion_plan(0, stage_id=0, final_output_type="audio")
@@ -1717,7 +1720,10 @@ def test_stage_runtime_rejects_invalid_output_type_during_initialization(mocker,
         stage_init_timeout=1,
         async_chunk=False,
     )
-    cfg = types.SimpleNamespace(model_config=types.SimpleNamespace(skip_tokenizer_init=True))
+    cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(skip_tokenizer_init=True),
+        scheduler_config=types.SimpleNamespace(stream_interval=1),
+    )
     stage_plan = _make_llm_plan(0, stage_id=0, vllm_config=cfg)
     stage_plan.replicas[0].metadata.engine_output_type = engine_output_type
     stage_client = mocker.Mock()

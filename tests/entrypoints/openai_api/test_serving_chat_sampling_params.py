@@ -530,6 +530,7 @@ def mock_request(mocker: MockerFixture):
     request.frequency_penalty = None
     request.presence_penalty = None
     request.n = None
+    request.stream_interval = None
     # Must be real Python objects (not MagicMock) so the code's explicit-field
     # and extra_body checks work correctly.
     request.model_fields_set = set()
@@ -559,6 +560,7 @@ def test_openai_sampling_fields_contains_expected_fields():
         "frequency_penalty",
         "presence_penalty",
         "n",
+        "stream_interval",
     }
     assert OmniOpenAIServingChat._OPENAI_SAMPLING_FIELDS == expected_fields
 
@@ -640,6 +642,18 @@ def test_request_seed_overrides_yaml_default(mock_engine_client, mock_request):
     comprehension_params = result[0]
     assert comprehension_params.seed == 123  # Overridden
     assert comprehension_params.temperature == 0.4  # Preserved from YAML
+
+
+def test_request_stream_interval_overrides_yaml_default(mock_engine_client, mock_request):
+    """Regression for #13203: request stream_interval reaches the comprehension stage."""
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    mock_request.stream_interval = 20
+    mock_request.model_fields_set = {"stream_interval"}
+
+    result = serving_chat._build_sampling_params_list_from_request(mock_request)
+
+    assert result[0].stream_interval == 20
+    assert result[1].stream_interval is None
 
 
 def test_request_frequency_penalty_overrides(mock_engine_client, mock_request):
