@@ -75,7 +75,7 @@ steps:
             tests/docs/ tests/examples/ tests/helpers/ tests/metrics/ tests/platforms/ tests/profile/
             tests/rl_rollout/ tests/tools/ tests/utils/ tests/watermarking/
             -m 'core_model and cpu' -n 4 --dist loadgroup
-        mirror_hardwares: l4_1
+        mirror_hardwares: cpu
 
   - label: "Simple · ROCm R2-01 Collection Count"
     depends_on: upload-ready-pipeline

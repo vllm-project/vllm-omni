@@ -165,9 +165,26 @@ builtin_omni_platform_plugins = {
 OMNI_PLATFORM_ENV = "VLLM_OMNI_PLATFORM"
 
 
+def ensure_vllm_cpu_platform() -> bool:
+    """Bind upstream ``vllm.platforms`` to ``CpuPlatform`` on opt-in CPU runs."""
+    if os.environ.get(OMNI_PLATFORM_ENV, "").strip().lower() != "cpu":
+        return False
+    import vllm.platforms as vllm_platforms
+    from vllm.platforms.cpu import CpuPlatform
+
+    if not vllm_platforms.current_platform.is_unspecified():
+        return False
+    cpu_platform = CpuPlatform()
+    vllm_platforms._current_platform = cpu_platform
+    if "current_platform" in vllm_platforms.__dict__:
+        vllm_platforms.__dict__["current_platform"] = cpu_platform
+    return True
+
+
 def resolve_current_omni_platform_cls_qualname() -> str:
     """Resolve the current OmniPlatform class qualified name."""
     if os.environ.get(OMNI_PLATFORM_ENV, "").strip().lower() == "cpu":
+        ensure_vllm_cpu_platform()
         logger.debug("%s=cpu, vLLM-Omni is running on CPUOmniPlatform", OMNI_PLATFORM_ENV)
         return "vllm_omni.platforms.cpu.platform.CPUOmniPlatform"
     # SAIL's NVML compatibility layer also reports PPUs as CUDA devices.

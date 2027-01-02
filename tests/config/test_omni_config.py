@@ -818,7 +818,7 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
     from vllm_omni.engine.stage_init_utils import build_engine_args_dict_from_omni_stage_config
     from vllm_omni.entrypoints.utils import filter_dataclass_kwargs
 
-    host_is_npu = host_platform.device_type == "npu"
+    host_is_cuda = host_platform.is_cuda()
 
     # Select CUDA before resolving a fresh deploy; the production merge applies its overlay once.
     monkeypatch.setattr(platforms.current_omni_platform, "device_name", "cuda")
@@ -853,9 +853,9 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
         assert resolved.compilation_config.cudagraph_mode == CUDAGraphMode.NONE
         assert resolved.compilation_config.custom_ops == ["none", "+rotary_embedding"]
         # All other CLI checks above must pass before marking this host limit.
-        if host_is_npu and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
+        if not host_is_cuda and resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is not True:
             pytest.xfail(
-                "Ascend host normalizes the CUDA-only QK norm/RoPE fusion flag despite the mocked Omni platform"
+                "Non-CUDA host normalizes the CUDA-only QK norm/RoPE fusion flag despite the mocked Omni platform"
             )
         assert args["compilation_config"].pass_config.enable_qk_norm_rope_fusion is True
         assert resolved.compilation_config.pass_config.enable_qk_norm_rope_fusion is True
