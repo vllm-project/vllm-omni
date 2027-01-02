@@ -281,6 +281,7 @@ from .vae import (
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdnh3 import VDNCheckpoint
+from .winvae import resolve_winvae_config
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -2153,6 +2154,11 @@ class MiniMaxH3Pipeline(
             vae_build_fp32 = resolve_minimax_h3_vae_build_fp32(od_config.additional_config)
             if vae_build_fp32:
                 logger.info("MiniMax H3 VAE numerics: build_fp32=True")
+            winvae_config = resolve_winvae_config(
+                od_config.additional_config,
+                key_prefix="video_vae_winvae",
+                default_grid_stride=12,
+            )
             video_vae_factory = partial(
                 MiniMaxH3VideoVAE,
                 os.path.join(vae_model_path, "video_vae"),
@@ -2165,11 +2171,13 @@ class MiniMaxH3Pipeline(
                     str(model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors")
                     if lightvae_decoder_path is None
                     and "video_vae" not in self._offline_checkpoints
+                    and winvae_config is None
                     and (model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors").is_file()
                     else None,
                 ),
                 keyframe_encode_cudnn_tf32=True if self._pika_spec is not None else None,
                 lightvae_decoder_path=lightvae_decoder_path,
+                winvae_config=winvae_config,
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
