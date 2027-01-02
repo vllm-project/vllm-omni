@@ -181,6 +181,42 @@ def test_comment_selects_multiple_jobs(monkeypatch, bootstrap, body, expected):
     assert [step["depends_on"] for step in steps[image_count:]] == [expected[index % image_count] for index in range(2)]
 
 
+def test_tts_first_audio_is_one_allocation_without_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = "/ci-cuda nightly/tts-first-audio-2gpu"
+    code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, body)
+    assert code == 0
+    (upload,) = uploads
+    image, trace = yaml.safe_load(upload)["steps"]
+    assert image["key"] == trace["depends_on"] == "image-build"
+    assert trace["key"] == "tts-first-audio-2gpu"
+    assert trace["agents"]["queue"] == "mithril-h100-pool"
+    assert _gpu_limit(trace) == 2
+    assert trace["timeout_in_minutes"] == 60
+    assert trace["retry"] == {"automatic": False, "manual": {"allowed": False}}
+    assert trace["artifact_paths"] == ["tts-first/**/*.json", "tts-first/**/trace-*.jsonl"]
+    assert trace["commands"][-1] == "python3 tools/nightly/tts_diagnostics/run.py first tts-first --execute"
+
+
+def test_tts_diagnostics_are_opt_in_and_bound_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
+    group = next(g for g in pipeline["steps"] if g.get("key") == "tts-performance-diagnostics")
+    assert group["if"] == 'build.env("OMNI_TTS_DIAGNOSTICS") == "1"'
+
+    body = "/ci-cuda nightly/tts-stage0-crossover-2gpu | nightly/tts-original-1gpu"
+    code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, body)
+    assert code == 0
+    (upload,) = uploads
+    image, crossover, original = yaml.safe_load(upload)["steps"]
+    assert image["key"] == "image-build"
+    assert [crossover["key"], original["key"]] == ["tts-stage0-crossover-2gpu", "tts-original-1gpu"]
+    for step, cards, minutes in [(crossover, 2, 240), (original, 1, 60)]:
+        assert step["depends_on"] == image["key"]
+        assert step["agents"]["queue"] == "mithril-h100-pool"
+        assert _gpu_limit(step) == cards
+        assert step["timeout_in_minutes"] == minutes
+        assert step["retry"] == {"automatic": [{"exit_status": 42, "limit": 2}], "manual": {"allowed": False}}
+
+
 def _comment_upload(
     monkeypatch,
     bootstrap: Path,

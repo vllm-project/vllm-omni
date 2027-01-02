@@ -185,6 +185,53 @@ steps:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_tts.json -m "H100 and B200 and cards_2"
 
+  - group: ":mag: TTS performance diagnostics"
+    key: tts-performance-diagnostics
+    depends_on: upload-nightly-pipeline
+    if: build.env("OMNI_TTS_DIAGNOSTICS") == "1"
+    steps:
+      - label: ":mag: TTS · First audio trace"
+        key: tts-first-audio-2gpu
+        mirror_hardwares: h100_2
+        timeout_in_minutes: 60
+        retry:
+          automatic: false
+          manual:
+            allowed: false
+        artifact_paths:
+          - tts-first/**/*.json
+          - tts-first/**/trace-*.jsonl
+        commands:
+          - python3 tools/nightly/tts_diagnostics/run.py first tts-first --execute
+      - label: ":mag: TTS · Stage 0 token budget crossover"
+        key: tts-stage0-crossover-2gpu
+        mirror_hardwares: h100_2
+        timeout_in_minutes: 240
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
+          manual:
+            allowed: false
+        artifact_paths:
+          - tts-stage0/**/*
+        commands:
+          - python3 tools/nightly/tts_diagnostics/run.py stage0 tts-stage0 --execute
+      - label: ":mag: TTS · Chatterbox Original"
+        key: tts-original-1gpu
+        mirror_hardwares: h100_1
+        timeout_in_minutes: 60
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
+          manual:
+            allowed: false
+        artifact_paths:
+          - tts-original/**/*
+        commands:
+          - python3 tools/nightly/tts_diagnostics/run.py original tts-original --execute
+
   - group: ":card_index_dividers: Tiny Model Tests [Multi-GPU]"
     key: nightly-tiny-model-test-group
     depends_on: upload-nightly-pipeline
