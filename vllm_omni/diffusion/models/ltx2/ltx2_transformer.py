@@ -294,12 +294,10 @@ class LTX2FeedForward(nn.Module):
 
 
 class TensorParallelRMSNorm(nn.Module):
-    """RMSNorm that computes stats across TP shards for q/k norm.
+    """Compute the global RMS of each sharded LTX query or key.
 
-    LTX2 uses qk_norm="rms_norm_across_heads" while Q/K are tensor-parallel
-    sharded. A local RMSNorm would compute statistics on only the local shard,
-    which changes the normalization when TP > 1. We all-reduce the squared
-    sum to match the global RMS across all heads.
+    Both ``rms_norm`` and ``rms_norm_across_heads`` normalize across all heads.
+    The sum of squares spans all TP ranks while the affine weights stay local.
     """
 
     def __init__(self, hidden_size: int, eps: float = 1e-6, elementwise_affine: bool = True, tp_size: int = 1):
@@ -313,9 +311,9 @@ class TensorParallelRMSNorm(nn.Module):
         else:
             self.register_parameter("weight", None)
 
-    def _all_reduce(self, tensor: torch.Tensor) -> None:
+    def _all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
         if not torch.distributed.is_initialized():
-            return
+            return tensor
         try:
             import vllm.distributed.parallel_state as vllm_parallel_state
 
@@ -324,21 +322,18 @@ class TensorParallelRMSNorm(nn.Module):
             tp_group = None
 
         if tp_group is not None and hasattr(tp_group, "all_reduce"):
-            tp_group.all_reduce(tensor)
-            return
+            return tp_group.all_reduce(tensor)
 
-        if tp_group is not None:
-            torch.distributed.all_reduce(tensor, group=tp_group)
-        else:
-            torch.distributed.all_reduce(tensor)
+        torch.distributed.all_reduce(tensor, group=tp_group)
+        return tensor
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_dtype = x.dtype
         x_float = x.float()
-        local_sum = x_float.pow(2).sum(dim=-1, keepdim=True)
+        sum_sq = x_float.pow(2).sum(dim=-1, keepdim=True)
         if self.tp_size > 1:
-            self._all_reduce(local_sum)
-        inv_rms = torch.rsqrt(local_sum / self.global_hidden_size + self.eps)
+            sum_sq = self._all_reduce(sum_sq)
+        inv_rms = torch.rsqrt(sum_sq / self.global_hidden_size + self.eps)
         out = x_float * inv_rms
         if self.weight is not None:
             out = out * self.weight.float()
@@ -634,8 +629,6 @@ class LTX2Attention(torch.nn.Module):
         sequence_parallel_mode: str = "local",
     ):
         super().__init__()
-        # LTX-2 uses "rms_norm_across_heads", LTX-2.3 uses "rms_norm" -- both
-        # map to the same RMSNorm implementation applied across Q/K heads.
         if qk_norm not in ("rms_norm_across_heads", "rms_norm"):
             raise NotImplementedError(
                 f"Only 'rms_norm_across_heads' and 'rms_norm' are supported for `qk_norm`, got {qk_norm!r}."
@@ -705,11 +698,7 @@ class LTX2Attention(torch.nn.Module):
 
         self.heads = self.query_num_heads
         tp_size = get_tensor_model_parallel_world_size()
-        # At TP > 1 with rms_norm_across_heads, use TensorParallelRMSNorm
-        # which all-reduces squared sums to match global RMS statistics.
-        # At TP=1, use torch.nn.RMSNorm which is numerically identical to
-        # the diffusers reference (verified via hook-based comparison).
-        if tp_size > 1 and qk_norm == "rms_norm_across_heads":
+        if tp_size > 1:
             self.norm_q = TensorParallelRMSNorm(
                 dim_head * self.query_num_heads,
                 eps=norm_eps,
