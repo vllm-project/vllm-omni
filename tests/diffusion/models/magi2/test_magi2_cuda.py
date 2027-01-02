@@ -195,7 +195,7 @@ def test_routed_kernels_chunk_tokens_without_changing_the_result():
     assert torch.equal(whole, chunked)
 
 
-@hardware_test(res=_CUDA, num_cards=1)
+@hardware_test(res={"cuda": ["B200", "H200", "L4"]}, num_cards=1)
 def test_paired_gate_up_matches_separate_dots(monkeypatch):
     from vllm.platforms.interface import DeviceCapability
 
