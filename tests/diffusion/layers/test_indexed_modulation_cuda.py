@@ -63,3 +63,23 @@ def test_fused_gate_norm_matches_gate_then_norm(table_dtype: torch.dtype, rows: 
     )
     assert torch.equal(actual_residual, expected_residual)
     assert torch.equal(actual_modulated, expected_modulated)
+
+
+def test_indexed_scale_shift_large_offsets() -> None:
+    hidden = 4096
+    boundary = (1 << 31) // hidden
+    try:
+        x = torch.full((boundary + 1, hidden), 2.0, device="cuda", dtype=torch.bfloat16)
+    except torch.OutOfMemoryError:
+        pytest.skip("Large-offset regression requires just over 4 GiB for the input")
+
+    shift = x.new_ones((1, hidden))
+    scale = x.new_full((1, hidden), 0.5)
+    indices = torch.zeros(boundary + 1, device=x.device, dtype=torch.int32)
+    im.indexed_scale_shift_(x, shift, scale, indices)
+    assert torch.all(x[boundary - 1 :] == 4.0)
+
+    x[boundary].fill_(5.0)
+    table_index = indices.new_full((1,), boundary)
+    im.indexed_scale_shift_(shift, x, x, table_index)
+    assert torch.all(shift == 11.0)
