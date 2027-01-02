@@ -10,8 +10,9 @@ Pass-kernel contract (``PASS_KERNELS``): packed ``[total, H, D]`` queries and
 ``[total, H_kv, D]`` keys/values with ``H_kv | H``, int32 cumulative sequence
 offsets, no causal masking, no dropout, no zero-length segment; returns the
 attention output in the query dtype and the per-row log-sum-exp as natural-log
-FP32 ``[total_q, H]``.  Only vLLM's bundled FlashAttention is registered for
-production; a pure-torch kernel serves CPU tests.
+FP32 ``[total_q, H]``.  vLLM's bundled FlashAttention is the production
+default; ``sage`` runs the same-view pass on SageAttention 2.2 and a pure-torch
+kernel serves CPU tests.
 """
 
 import logging
@@ -140,10 +141,75 @@ def torch_reference_pass_kernel(
     return out, lse
 
 
+def _segment_bounds(
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    total_q: int,
+    total_k: int,
+) -> tuple[list[int], list[int]]:
+    """Return host query and key segment offsets: no device read for uniform segments, one otherwise."""
+    segments = cu_seqlens_q.numel() - 1
+    if segments * max_seqlen_q == total_q and segments * max_seqlen_k == total_k:
+        return list(range(0, total_q + 1, max_seqlen_q)), list(range(0, total_k + 1, max_seqlen_k))
+    q_bounds, k_bounds = torch.stack((cu_seqlens_q, cu_seqlens_k)).tolist()
+    return q_bounds, k_bounds
+
+
+def make_segment_lse_kernel(
+    dense_attention: Callable[[torch.Tensor, torch.Tensor, torch.Tensor, float], tuple[torch.Tensor, torch.Tensor]],
+) -> PassKernel:
+    """Adapt a dense attention that returns LSE to the varlen pass-kernel contract.
+
+    ``dense_attention(q, k, v, scale)`` takes ``[1, L, H, D]`` tensors and returns
+    the output plus natural-log LSE as ``[1, H, L_q]``.  It runs once per segment.
+    """
+
+    def kernel(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scale = softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(q.shape[-1])
+        q_bounds, k_bounds = _segment_bounds(
+            cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, q.shape[0], k.shape[0]
+        )
+        out = torch.empty_like(q)
+        lse = torch.empty(q.shape[:2], dtype=torch.float32, device=q.device)
+        for qa, qb, ka, kb in zip(q_bounds, q_bounds[1:], k_bounds, k_bounds[1:]):
+            part, part_lse = dense_attention(q[None, qa:qb], k[None, ka:kb], v[None, ka:kb], scale)
+            out[qa:qb].copy_(part[0])
+            lse[qa:qb].copy_(part_lse[0].transpose(0, 1))
+        return out, lse
+
+    return kernel
+
+
+def _make_sage_kernel() -> PassKernel:
+    """Build the SageAttention 2.2 same-view pass kernel; its quantized attention makes the pass approximate."""
+    from vllm_omni.diffusion.attention.backends.sage_attn import sageattn
+
+    def dense_attention(
+        q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return sageattn(q, k, v, tensor_layout="NHD", is_causal=False, sm_scale=scale, return_lse=True)
+
+    logger.info("Cosmos3 maskless: same-view passes use SageAttention 2.2")
+    return make_segment_lse_kernel(dense_attention)
+
+
 for _version in (2, 3, 4):
     register_pass_kernel(f"fa{_version}", lambda version=_version: _make_vllm_flash_attn_kernel(version))
 register_pass_kernel("torch", lambda: torch_reference_pass_kernel)
 register_pass_kernel("fa3_single_split", lambda: _make_vllm_flash_attn_kernel(3, num_splits=1))
+register_pass_kernel("sage", _make_sage_kernel)
 
 
 @cache
@@ -325,9 +391,15 @@ def _maskless_attention_impl(
             raise ValueError("Maskless key streams must share the query head size and one KV head count.")
     if kv_heads <= 0 or heads % kv_heads:
         raise ValueError("Maskless attention requires an integral GQA ratio.")
+    same_view_sage = kernel_name == "sage"
+    if same_view_sage and not bidirectional:
+        raise ValueError("The sage pass kernel serves only the same-view pass of Cosmos3 multiview attention.")
+    if same_view_sage:
+        kernel_name = resolve_maskless_kernel()
     kernel = get_pass_kernel(kernel_name)
     same_view_fa3 = bidirectional and kernel_name == "fa3"
-    same_view_kernel = get_pass_kernel("fa3_single_split") if same_view_fa3 else kernel
+    same_view_name = "sage" if same_view_sage else "fa3_single_split" if same_view_fa3 else kernel_name
+    same_view_kernel = get_pass_kernel(same_view_name)
     fused_merge = same_view_fa3 and q.device.type == "cuda"
     direct_merge = None
     if fused_merge:

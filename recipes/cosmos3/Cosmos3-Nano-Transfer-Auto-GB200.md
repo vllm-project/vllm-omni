@@ -383,6 +383,15 @@ count, parallel topology, steps, cold/warm latency and peak memory.
   or `triton` to pin one; the removed `fa4` strategy and unknown values fail at
   load time. Goldens taken on one backend must be re-calibrated before they
   gate another, or pinned to that backend.
+- SageAttention (Hopper GPUs): with `SAGE_ATTN` selected for the generation
+  attention, for example `--diffusion-attention-backend SAGE_ATTN`, the
+  same-view maskless pass runs on
+  [SageAttention 2.2](../../docs/user_guide/diffusion/attention_backends/sage.md#sage_attn)
+  and the output differs from the default kernel. Servers that already set
+  `SAGE_ATTN` through the flag or `DIFFUSION_ATTENTION_BACKEND` pick this up
+  too. On B200 and GB200 (SM 100), model loading rejects `SAGE_ATTN` even
+  when selected only for `cosmos3.gen`. SageAttention 2.2 has no SM 100 kernel.
+  On Hopper, install SageAttention 2.2 before selecting this backend.
 - Compilation: the pipeline's `setup_compile()` hook compiles the GEN layers
   statically and regionally, so they specialize per output geometry.
   `--diffusion-compile-dynamic` and its negative form do not change this;
