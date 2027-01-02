@@ -214,7 +214,9 @@ block: the opening pixel frame is followed by four zero pixel frames per later
 latent frame. It retains one current condition block, with separate committed
 and in-flight encoder histories so a failed block cannot overwrite committed
 context. The state reservation includes both encoder histories, derived from
-the encoder's convolution input grids, and the streaming decoder cache. These
+the encoder's convolution input grids, the streaming decoder cache, and the
+512 MiB ceiling of the full-horizon initial noise that a finite session keeps
+on the device until its final block. These
 caches are released through the same close/reset hooks. Condition encoding
 currently requires the unpatched, non-tiled Wan encoder path; the existing
 decoder's tiling fallback remains independent. Real-weight GPU parity with a
@@ -259,6 +261,17 @@ LingBot World v2 uses the runner through step execution rather than ticks:
 
 For finite LingBot requests, each rank checks the full FP32 initial noise
 shape against a 512 MiB per-request budget before encoding the prompt.
+
+Recorded `action_path` replay interpolates the trajectory once, then prepares
+the whole path's normalized framewise poses and requested-resolution
+intrinsics once on the device, checking focal lengths before the first block.
+Step execution retains the interpolated absolute poses in
+`camera_trajectory_cache` (WorldKV retrieval poses and the camera tail) and
+the prepared geometry in `camera_embedding_cache`; request mode holds the same
+two values locally. Both modes render the Plücker rays for one block at a
+time from slices of the prepared geometry, without re-anchoring or
+re-normalizing the block, so resident camera state does not grow with
+per-pixel rays over the horizon.
 
 ## Ulysses sequence parallelism
 

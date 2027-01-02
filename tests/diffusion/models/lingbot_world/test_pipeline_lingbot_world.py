@@ -10,6 +10,7 @@ import weakref
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -432,14 +433,6 @@ def _stub_pipeline_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
             intrinsics=value.intrinsics[:num_frames],
         )
 
-    def build_plucker_embedding(
-        value, *, height, width, target_height, target_width, device, dtype, translation_scale=None
-    ):
-        del target_height, target_width, translation_scale
-        frames = value.poses.shape[0]
-        data = torch.arange(frames * 6 * height * width, device=device, dtype=torch.float32)
-        return data.reshape(frames, 6, height, width).to(dtype=dtype)
-
     replacements = {
         "AutoTokenizer": _FakePretrained,
         "UMT5EncoderModel": _FakePretrained,
@@ -454,7 +447,6 @@ def _stub_pipeline_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
         "_load_json": load_json,
         "load_camera_trajectory": load_camera_trajectory,
         "interpolate_camera_trajectory": interpolate_camera_trajectory,
-        "build_plucker_embedding": build_plucker_embedding,
         "randn_tensor": _diffusers_randn_tensor,
     }
     for name, value in replacements.items():
@@ -554,11 +546,11 @@ def test_ar_diffusion_capability_uses_transformer_local_head_geometry() -> None:
     assert spec.sink_frames == 3
     assert [(branch.name, branch.local_index) for branch in spec.kv_branches] == [("main", 0)]
     assert spec.cross_attention_lengths == {"text": 512}
-    # One condition block, committed + pending encoder caches, the session's
-    # cached prompt embedding (512 tokens x text_dim 8 x fp32), and decoder state.
     # The stub encoder retains 2 RGB frames at 16x16 and 2 feature frames at 2x2.
     encoder_bytes = (2 * 3 * 16 * 16 + 2 * 16 * 2 * 2) * 4
-    assert spec.model_owned_state_bytes_per_session == 960 + 384 + 2 * encoder_bytes + 2_421_248
+    assert spec.model_owned_state_bytes_per_session == (
+        960 + 384 + 2 * encoder_bytes + 2_421_248 + module._MAX_INITIAL_NOISE_BYTES
+    )
 
 
 def test_session_admission_accounts_for_the_streaming_decoder_cache() -> None:
@@ -581,14 +573,14 @@ def test_session_admission_accounts_for_the_streaming_decoder_cache() -> None:
     # than the image condition alone could account for.
     assert widened - small > 2_000_000
 
-    # Removing decoder support leaves the condition, both encoder histories and
-    # the prompt-embedding cache.
     bare = spec_pipeline()
     for attribute in ("decoder", "post_quant_conv"):
         if hasattr(bare.vae, attribute):
             delattr(bare.vae, attribute)
     bare.vae._cached_conv_counts.pop("decoder")
-    assert bare.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session == 960 + 384 + 2 * 6_656
+    assert bare.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session == (
+        960 + 384 + 2 * 6_656 + module._MAX_INITIAL_NOISE_BYTES
+    )
 
 
 @pytest.mark.parametrize("sp_size", [1, 4])
@@ -1666,7 +1658,10 @@ def test_first_frame_condition_and_camera_fold_match_transformer_contract() -> N
     torch.testing.assert_close(first_input[:, 20:36, 1:], expected_future)
 
     raw_camera = module.build_plucker_embedding(
-        SimpleNamespace(poses=torch.empty(3, 4, 4)),
+        _CameraTrajectory(
+            poses=torch.eye(4).repeat(3, 1, 1),
+            intrinsics=torch.tensor([[100.0, 100.0, 8.0, 8.0]]).repeat(3, 1),
+        ),
         height=16,
         width=16,
         target_height=16,
@@ -2612,18 +2607,12 @@ def test_stepwise_progress_metadata_and_commit_trace(reuse_last_step_kv: bool) -
         assert output.output["payload"]["latents"].shape == (1, 16, 3, 2, 2)
 
 
-def test_stepwise_trajectory_camera_matches_request_mode_under_non_uniform_speed(monkeypatch) -> None:
+def test_stepwise_trajectory_camera_matches_request_mode_under_non_uniform_speed() -> None:
     """A trajectory that slows down between blocks must condition every stepwise
-    chunk exactly as request mode does. Request mode embeds the whole trajectory
-    once; embedding per chunk would re-normalize each block's framewise
-    translations by its own largest step and present a slow block as full-speed
-    motion."""
-    from vllm_omni.diffusion.models.lingbot_world import camera as camera_module
-
+    chunk exactly as request mode does. Both normalize by the whole path's
+    largest step; re-normalizing each block's framewise translations by its own
+    largest step would present a slow block as full-speed motion."""
     module = _load_pipeline_module()
-    # The fixture stubs the ray embedding with a pose-blind ramp; parity needs
-    # the real geometry so a scale mismatch actually shows up.
-    monkeypatch.setattr(module, "build_plucker_embedding", camera_module.build_plucker_embedding)
     transformer = _RecordingTransformer()
     pipeline = _pipeline(module, transformer=transformer)
     pipeline._ar_height = 16
@@ -2655,8 +2644,117 @@ def test_stepwise_trajectory_camera_matches_request_mode_under_non_uniform_speed
 
     # Two blocks x (four probes + one commit), in the same order on both paths.
     assert len(request_cameras) == len(stepwise_cameras) == 10
-    for stepwise, request in zip(stepwise_cameras, request_cameras, strict=True):
-        torch.testing.assert_close(stepwise, request)
+    whole = module._fold_camera_embedding(
+        module.build_plucker_embedding(
+            _CameraTrajectory(poses=poses[:6], intrinsics=trajectory.intrinsics[:6]),
+            height=16,
+            width=16,
+            target_height=16,
+            target_width=16,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+    )
+    for index, (stepwise, request) in enumerate(zip(stepwise_cameras, request_cameras, strict=True)):
+        torch.testing.assert_close(stepwise, request, rtol=0.0, atol=0.0)
+        start_frame = 3 * (index // 5)
+        torch.testing.assert_close(request, whole[:, :, start_frame : start_frame + 3], rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("worldkv", [False, True])
+@pytest.mark.parametrize("stepwise", [False, True])
+@pytest.mark.parametrize("offset", [1000.0, 10000.0])
+def test_recorded_replay_far_from_origin_matches_the_whole_path_embedding_exactly(
+    monkeypatch, stepwise: bool, offset: float, worldkv: bool
+) -> None:
+    """The first, middle and last block rendered from the retained prepared
+    geometry must equal the whole interpolated path's FP32 embedding exactly,
+    offline and streaming alike."""
+    from vllm_omni.diffusion.models.lingbot_world import camera as camera_module
+    from vllm_omni.experimental.ar_diffusion.worldkv import WorldKV, WorldKVConfig
+
+    module = _load_pipeline_module()
+    monkeypatch.setattr(module, "interpolate_camera_trajectory", camera_module.interpolate_camera_trajectory)
+    transformer = _RecordingTransformer()
+    pipeline = _pipeline(module, transformer=transformer)
+    yaw = 0.025 * torch.arange(37)
+    poses = torch.eye(4).repeat(37, 1, 1)
+    poses[:, 0, 0] = torch.cos(yaw)
+    poses[:, 0, 2] = torch.sin(yaw)
+    poses[:, 2, 0] = -torch.sin(yaw)
+    poses[:, 2, 2] = torch.cos(yaw)
+    poses[:, 0, 3] = offset + 0.0025 * torch.arange(37)
+    poses[:, 2, 3] = offset
+    recording = _CameraTrajectory(
+        poses=poses,
+        intrinsics=torch.tensor([[100.0, 100.0, 8.0, 8.0]]).repeat(37, 1),
+    )
+    latent_trajectory = camera_module.interpolate_camera_trajectory(
+        _CameraTrajectory(poses=poses[:33], intrinsics=recording.intrinsics[:33]),
+        9,
+    )
+    whole = module._fold_camera_embedding(
+        camera_module.build_plucker_embedding(
+            latent_trajectory,
+            height=16,
+            width=16,
+            target_height=16,
+            target_width=16,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )
+    )
+    assert whole.shape == (1, 384, 9, 2, 2)
+    memory = WorldKV(
+        WorldKVConfig(window_frames=9, sink_frames=3, retrieval_frames=3, bank_bytes=1 << 20),
+        num_layers=2,
+        tokens_per_frame=1,
+    )
+    set_pose = Mock(wraps=memory.set_pose)
+    monkeypatch.setattr(memory, "set_pose", set_pose)
+    if worldkv:
+        pipeline._worldkv_config = transformer.worldkv_config = memory.config
+        cache = _Cache(num_layers=2, max_tokens=6, num_local_heads=2, head_dim=4)
+        cache.worldkv = memory
+        monkeypatch.setattr(transformer, "allocate_cache", Mock(return_value=cache))
+        monkeypatch.setattr(_FakeARState, "worldkv", Mock(return_value=memory), raising=False)
+
+    if stepwise:
+        state = _stepwise_state(num_frames=33)
+        state.sampling.extra_args["_lingbot_camera_trajectory"] = recording
+        state.sampling.extra_args.pop("_lingbot_camera_action_script")
+        with pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
+            _run_stepwise(pipeline, state)
+        retained = state.extra["camera_trajectory_cache"]
+        torch.testing.assert_close(retained.poses, latent_trajectory.poses, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(retained.intrinsics, latent_trajectory.intrinsics, rtol=0.0, atol=0.0)
+        prepared = state.extra["camera_embedding_cache"]
+        assert prepared.poses.shape == (9, 4, 4) and prepared.intrinsics.shape == (9, 4)
+        assert state.extra["camera"].shape == (1, 384, 3, 2, 2)
+    else:
+        sampling = _SamplingParams(num_frames=33)
+        sampling.extra_args["_lingbot_camera_trajectory"] = recording
+        pipeline(_request(sampling=sampling))
+
+    assert [call["start_frame"] for call in transformer.calls] == [0] * 5 + [3] * 5 + [6] * 5
+    for call in transformer.calls:
+        start_frame = call["start_frame"]
+        torch.testing.assert_close(
+            call["camera_hidden_states"],
+            whole[:, :, start_frame : start_frame + 3],
+            rtol=0.0,
+            atol=0.0,
+        )
+    if not worldkv:
+        set_pose.assert_not_called()
+        return
+    assert set_pose.call_count == 15
+    torch.testing.assert_close(
+        torch.stack([call.args[0] for call in set_pose.call_args_list]),
+        latent_trajectory.poses[[1, 4, 7]].repeat_interleave(5, dim=0),
+        rtol=0.0,
+        atol=0.0,
+    )
 
 
 def test_stepwise_emits_latents_without_touching_the_vae() -> None:
@@ -2755,7 +2853,6 @@ def test_prepare_next_chunk_rejects_live_camera_with_scripted_paths() -> None:
         with pytest.raises(ValueError, match="camera_action_script"):
             pipeline.prepare_next_chunk(state)
 
-    # Scenario 2, input pre-scripted camera trajectory via embedding cache
     poses = torch.eye(4).repeat(21, 1, 1)
     trajectory = _CameraTrajectory(
         poses=poses,
