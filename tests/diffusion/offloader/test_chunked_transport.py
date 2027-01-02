@@ -148,3 +148,103 @@ def test_chunked_hook_validates_transformed_metadata(monkeypatch, kind, change):
             hook.initialize_hook(nn.Module())
         # Rejected transforms must fail before the original weights are cleared.
         torch.testing.assert_close(block.weight, values)
+
+
+def test_chunked_weight_transform_accepts_prevalidated_runtime_shape(monkeypatch):
+    """Shape-changing mmap transforms (e.g. MAGI-2 EP slice) are accepted when prevalidated."""
+    patch_offload_runtime(monkeypatch, dist_backend.current_omni_platform)
+    values = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    block = nn.Module()
+    block.register_parameter("weight", nn.Parameter(values.clone()))
+    hook = dist_backend.DistributedLayerwiseOffloadHook(
+        next_block=block,
+        device=torch.device("cpu"),
+        dp_group=object(),
+        dp_size=2,
+        rank=0,
+        pin_memory=False,
+        tensor_transforms={id(block.weight): lambda tensor: tensor[:2].contiguous()},
+        tensor_expected_metadata={id(block.weight): (torch.float32, (2, 4))},
+    )
+    hook.initialize_hook(nn.Module())
+    assert hook.metadata[torch.float32][0]["shape"] == torch.Size((2, 4))
+
+    # Mismatched output shape against the prevalidated runtime shape still fails closed.
+    bad_block = nn.Module()
+    bad_block.register_parameter("weight", nn.Parameter(values.clone()))
+    bad_hook = dist_backend.DistributedLayerwiseOffloadHook(
+        next_block=bad_block,
+        device=torch.device("cpu"),
+        dp_group=object(),
+        dp_size=2,
+        rank=0,
+        pin_memory=False,
+        tensor_transforms={id(bad_block.weight): lambda tensor: tensor[:3].contiguous()},
+        tensor_expected_metadata={id(bad_block.weight): (torch.float32, (2, 4))},
+    )
+    with pytest.raises(ValueError, match="chunked weight transform changed tensor metadata for 'weight'"):
+        bad_hook.initialize_hook(nn.Module())
+
+
+def test_load_weights_via_mmap_records_local_shape_for_sharded_target(tmp_path, monkeypatch):
+    """Sharded DTensor targets record local shard shape, matching _pack_chunk_shards()."""
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.model_loader.host_weight_plan import HostWeightPlan, TensorBinding
+    from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+    from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent
+
+    patch_offload_runtime(monkeypatch, dist_backend.current_omni_platform)
+
+    class _ShardedParameter(nn.Parameter):
+        def to_local(self) -> torch.Tensor:
+            return super().as_subclass(torch.Tensor)[:2]
+
+    class _ShardedTransformer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = _ShardedParameter(
+                torch.empty((4, 4), dtype=torch.float32, device="meta"), requires_grad=False
+            )
+
+    class _Pipeline(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.transformer = _ShardedTransformer()
+
+    weight_file = tmp_path / "model.safetensors"
+    save_file({"transformer.weight": torch.arange(16, dtype=torch.float32).reshape(4, 4)}, str(weight_file))
+
+    pipeline = _Pipeline()
+    backend = dist_backend.DistributedLayerwiseOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, pin_cpu_memory=False),
+        torch.device("cpu"),
+    )
+    plan = HostWeightPlan(
+        backing_kind="checkpoint_mmap",
+        bindings={
+            "transformer.weight": TensorBinding(
+                checkpoint_key="transformer.weight",
+                file_path=str(weight_file),
+                transform=lambda tensor: tensor[:2].contiguous(),
+            )
+        },
+    )
+    dits = (ResolvedComponent(path="transformer", module=pipeline.transformer, selected=True),)
+    backend._load_weights_via_mmap(pipeline, dits, plan)
+
+    weight_id = id(pipeline.transformer.weight)
+    assert backend._mmap_expected_metadata_by_tensor_id[weight_id] == (torch.float32, (2, 4))
+
+    hook = dist_backend.DistributedLayerwiseOffloadHook(
+        next_block=pipeline.transformer,
+        device=torch.device("cpu"),
+        dp_group=object(),
+        dp_size=2,
+        rank=0,
+        pin_memory=False,
+        tensor_transforms=backend._mmap_transforms_by_tensor_id,
+        tensor_expected_metadata=backend._mmap_expected_metadata_by_tensor_id,
+    )
+    hook.initialize_hook(nn.Module())
+    assert hook.metadata[torch.float32][0]["shape"] == torch.Size((2, 4))
