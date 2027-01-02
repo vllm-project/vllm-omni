@@ -1,5 +1,7 @@
 # Gepard-1.0: single-stage native-AR FSQ/NanoCodec TTS (~0.5B).
-# Target 1x L4 24GB. Zero-shot only; enforce_eager until the perf PR.
+# Target 1x L4 24GB. Zero-shot only. CUDA graphs are on: the talker's
+# forward is graph-capturable (sampling/bookkeeping run in postprocess),
+# so the stage captures FULL decode graphs under Model Runner V2.
 #
 # The pipeline pin is required, not cosmetic: the checkpoint's config.json
 # self-identifies as qwen3_5_text, so model_type inference cannot reach the
@@ -14,7 +16,7 @@ stages:
   - stage_id: 0
     max_num_seqs: 4
     gpu_memory_utilization: 0.3      # AR LM + NanoCodec fit in ~2 GiB
-    enforce_eager: true
+    enforce_eager: false
     enable_prefix_caching: false
     async_scheduling: true
     max_num_batched_tokens: 4096

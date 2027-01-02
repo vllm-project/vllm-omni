@@ -1,0 +1,150 @@
+{
+ "generated_at": "2026-12-29T18:00:46.992925",
+ "streaming_continuity": {
+  "eager_c1": {
+   "rounds": 3,
+   "rtf_median_of_rounds": 0.7337118705605956,
+   "ttfp_p50_median_of_rounds_ms": 452.80043105594814,
+   "ttfp_p99_median_of_rounds_ms": 524.3635790515692,
+   "underrun_p50_median_of_rounds_s": 2.1920566280371383,
+   "underrun_p99_median_of_rounds_s": 2.6571207259501204,
+   "underrun_mean_per_round_s": [
+    2.125,
+    1.927,
+    2.29
+   ]
+  },
+  "eager_c16": {
+   "rounds": 3,
+   "rtf_median_of_rounds": 3.8300814639271152,
+   "ttfp_p50_median_of_rounds_ms": 14348.23593054898,
+   "ttfp_p99_median_of_rounds_ms": 16797.54872449208,
+   "underrun_p50_median_of_rounds_s": 3.35667757512991,
+   "underrun_p99_median_of_rounds_s": 4.044213659376732,
+   "underrun_mean_per_round_s": [
+    3.378,
+    3.252,
+    3.664
+   ]
+  },
+  "eager_c4": {
+   "rounds": 3,
+   "rtf_median_of_rounds": 1.109536156742518,
+   "ttfp_p50_median_of_rounds_ms": 697.7156640496105,
+   "ttfp_p99_median_of_rounds_ms": 898.3071821229532,
+   "underrun_p50_median_of_rounds_s": 3.4959161056670234,
+   "underrun_p99_median_of_rounds_s": 4.37564204064077,
+   "underrun_mean_per_round_s": [
+    3.352,
+    3.593,
+    3.427
+   ]
+  },
+  "graph_c1": {
+   "rounds": 3,
+   "rtf_median_of_rounds": 0.1871455049629316,
+   "ttfp_p50_median_of_rounds_ms": 187.2218430507928,
+   "ttfp_p99_median_of_rounds_ms": 233.2170611713082,
+   "underrun_p50_median_of_rounds_s": 0.09524298422027996,
+   "underrun_p99_median_of_rounds_s": 0.18064227180544906,
+   "underrun_mean_per_round_s": [
+    0.076,
+    0.086,
+    0.091
+   ]
+  },
+  "graph_c16": {
+   "rounds": 3,
+   "rtf_median_of_rounds": 1.8181923381086078,
+   "ttfp_p50_median_of_rounds_ms": 6995.534097542986,
+   "ttfp_p99_median_of_rounds_ms": 8369.194909357466,
+   "underrun_p50_median_of_rounds_s": 1.3190434289629447,
+   "underrun_p99_median_of_rounds_s": 1.7008470453693407,
+   "underrun_mean_per_round_s": [
+    1.197,
+    2.515,
+    1.273
+   ]
+  },
+  "graph_c4": {
+   "rounds": 3,
+   "rtf_median_of_rounds": 0.5345177862799133,
+   "ttfp_p50_median_of_rounds_ms": 470.14620155096054,
+   "ttfp_p99_median_of_rounds_ms": 715.8321565436199,
+   "underrun_p50_median_of_rounds_s": 1.3467746545559602,
+   "underrun_p99_median_of_rounds_s": 1.6826547165307093,
+   "underrun_mean_per_round_s": [
+    1.187,
+    2.452,
+    1.298
+   ]
+  }
+ },
+ "wer_paired_bootstrap": {
+  "paired_samples": 30,
+  "mean_wer_eager": 0.05153,
+  "mean_wer_graph": 0.05941,
+  "mean_diff_pp": 0.788,
+  "bootstrap_ci95_pp": [
+   -0.683,
+   2.711
+  ],
+  "bootstrap_resamples": 10000,
+  "seed": 42,
+  "nonzero_pairs": {
+   "smoke005": [
+    0.0,
+    0.08333333333333333
+   ],
+   "smoke007": [
+    0.35714285714285715,
+    0.5714285714285714
+   ],
+   "smoke009": [
+    0.18181818181818182,
+    0.18181818181818182
+   ],
+   "smoke011": [
+    0.07692307692307693,
+    0.07692307692307693
+   ],
+   "smoke012": [
+    0.4,
+    0.4
+   ],
+   "smoke016": [
+    0.06666666666666667,
+    0.0
+   ],
+   "smoke019": [
+    0.0,
+    0.07692307692307693
+   ],
+   "smoke022": [
+    0.14285714285714285,
+    0.07142857142857142
+   ],
+   "smoke023": [
+    0.07692307692307693,
+    0.07692307692307693
+   ],
+   "smoke025": [
+    0.07692307692307693,
+    0.07692307692307693
+   ],
+   "smoke026": [
+    0.08333333333333333,
+    0.08333333333333333
+   ],
+   "smoke029": [
+    0.08333333333333333,
+    0.08333333333333333
+   ]
+  }
+ },
+ "isolation": {
+  "config_diff": "eager.yaml vs graph.yaml differ ONLY in enforce_eager: true -> false (diff verified on server 2026-12-29); same TRITON_ATTN backend, seed 42, max_tokens 1000, max_num_seqs 4, dataset, prompts, client",
+  "matrix": "2 arms x 3 concurrency (1/4/16) x 3 rounds = 18 bench runs, alternating eager/graph per round (ABABAB), 2 warmup requests before each measured run, 30 prompts per run, medians reported (shared-host contention robustness)"
+ },
+ "l4_note": "No L4 24GB host available in this environment (5x RTX 5090 32G shared server; no other hosts provisioned). L4 numbers: not measured. The 5090 measured peak process reservation is ~10.2 GiB (nvidia-smi), which fits a 24 GB card, but this is an inference, not an L4 measurement - reported as N/A in the PR."
+}

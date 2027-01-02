@@ -8,7 +8,8 @@ stop head fires. Neither covers the wiring itself: whether anything calls the
 final emit on a request's last step, and whether the payload it produces
 survives the runner's sparse-audio routing.
 
-These drive the real ``preprocess`` -> ``forward`` -> ``make_omni_output``
+These drive the real ``preprocess`` -> ``forward`` -> ``postprocess`` ->
+``make_omni_output``
 sequence through a stand-in for ``GPUARModelRunner.execute_model``, and use the
 shared ``sparse_audio.resolve_sparse_mm_routing`` helper used by the runner to
 decide what actually reaches the caller. Only the LM backbone and the frame
@@ -121,6 +122,7 @@ class _MiniEngine:
         self.committed_frames: dict[str, int] = {}
         self.steps = 0
         self._tags_handed_out = 0
+        self.current_req: str | None = None
 
     def add_request(
         self,
@@ -206,8 +208,18 @@ class _MiniEngine:
         input_ids = torch.cat(ids_parts, dim=0)
         positions = torch.arange(int(input_ids.shape[0]), dtype=torch.long)
 
-        # --- runner: forward, then build the multimodal payload ---
+        # --- runner: forward, per-request postprocess, then the payload ---
         hidden = talker.forward(input_ids, positions, inputs_embeds=inputs_embeds)
+        start = 0
+        for req_id in live:
+            r = self.reqs[req_id]
+            self.current_req = req_id  # scripted-sampler context, per call
+            talker.postprocess(hidden[start : start + r["span"]], req_id=req_id)
+            start += r["span"]
+        assert talker._pending_requests == {}, (
+            "the runner consumes every pending entry within the step; a "
+            "leftover entry here would hit postprocess's fail-fast miss branch"
+        )
         results = list(talker._results_queue)
         omni_out = talker.make_omni_output(hidden)
         mm = omni_out.multimodal_outputs
@@ -286,7 +298,7 @@ def _make_talker(*, max_model_len: int = 4096) -> tuple[GepardTalkerForCondition
     talker._sample_rate = SAMPLE_RATE
     talker._max_model_len = max_model_len
     talker._active_states = {}
-    talker._pending_requests = []
+    talker._pending_requests = {}
     talker._results_queue = []
     talker._audio_queue = []
     talker._deferred_cleanup_ids = set()
@@ -304,6 +316,54 @@ def test_mrv2_req_ids_create_distinct_request_states() -> None:
     assert set(talker._active_states) == {"req-a", "req-b"}
 
 
+def test_postprocess_without_req_id_fails_fast() -> None:
+    """A missing id would route one request's bookkeeping into another's state."""
+    talker, _codec = _make_talker()
+    with pytest.raises(KeyError, match="req_id"):
+        talker.postprocess(torch.zeros(1, talker.model.hidden))
+    assert talker._results_queue == []
+    assert talker._active_states == {}
+
+
+def test_postprocess_miss_fails_fast_instead_of_placeholder() -> None:
+    """A req_id with no preprocess entry must not degrade to a placeholder row.
+
+    The old fallback queued a ``head0=-1`` placeholder (partial-prefill
+    semantics) for a row the runner never scheduled. On a real decode row that
+    masks a desynced hook pair; failing loudly is the contract.
+    """
+    talker, _codec = _make_talker()
+    with pytest.raises(KeyError, match="ghost"):
+        talker.postprocess(torch.zeros(1, talker.model.hidden), req_id="ghost")
+    assert talker._results_queue == [], "a miss queued a placeholder token"
+    assert "ghost" not in talker._active_states, "a miss minted a request state"
+
+
+def test_postprocess_consumes_its_own_entry_not_a_neighbours() -> None:
+    """Two pending entries: each postprocess call takes exactly its own row."""
+    talker, _codec = _make_talker()
+
+    def _sample_frame(rows: torch.Tensor, generators: list[torch.Generator | None] | None = None):
+        return (
+            torch.zeros(1, dtype=torch.long),
+            torch.zeros(1, NUM_HEADS - 1, dtype=torch.long),
+            torch.zeros(1, dtype=torch.bool),
+        )
+
+    talker._sample_frame = _sample_frame
+    talker._audio_frame_embed = lambda h0, h: torch.zeros(int(h0.shape[0]), talker.model.hidden)
+    hidden = torch.zeros(2, talker.model.hidden)
+    talker.preprocess(torch.zeros(2, dtype=torch.long), request_id="req-a")
+    talker.preprocess(torch.zeros(2, dtype=torch.long), request_id="req-b")
+    assert set(talker._pending_requests) == {"req-a", "req-b"}
+
+    talker.postprocess(hidden[0:1], req_id="req-b")
+    assert set(talker._pending_requests) == {"req-a"}, "req-b's call removed req-a's entry"
+    talker.postprocess(hidden[1:2], req_id="req-a")
+    assert talker._pending_requests == {}, "the step boundary left an entry behind"
+    assert [rid for rid, _h0, _stop in talker._results_queue] == ["req-b", "req-a"]
+
+
 def _install_scripted_sampling(talker: GepardTalkerForConditionalGeneration, engine: _MiniEngine) -> None:
     """Replace the 32-head sampler with a scripted one.
 
@@ -318,20 +378,20 @@ def _install_scripted_sampling(talker: GepardTalkerForConditionalGeneration, eng
     # sampler ignores ``generators`` because seeding is decided in
     # ``_build_with_real_sampler``, which keeps the model's own sampler.
     def _sample_frame(rows: torch.Tensor, generators: list[torch.Generator | None] | None = None):
-        n = int(rows.shape[0])
-        head0 = torch.zeros(n, dtype=torch.long)
-        heads = torch.zeros(n, NUM_HEADS - 1, dtype=torch.long)
-        stop = torch.zeros(n, dtype=torch.bool)
-        for i, (req_id, _span, _samples_frame, *_rest) in enumerate(talker._pending_requests):
-            state = talker._active_states.get(req_id)
-            frame_index = state.frame_count if state is not None else 0
-            tag = engine.reqs[req_id]["tag_base"] + frame_index
-            head0[i] = tag % head0_vocab
-            heads[i] = tag
-            r = engine.reqs[req_id]
-            if r["stop_after"] is not None and frame_index >= r["stop_after"] and not r["stop_fired"]:
-                r["stop_fired"] = True
-                stop[i] = True
+        # postprocess samples one request per call; the engine tracks which.
+        assert int(rows.shape[0]) == 1, "postprocess samples a single request row"
+        req_id = engine.current_req
+        assert req_id is not None, "postprocess ran without the engine tracking its request"
+        state = talker._active_states.get(req_id)
+        frame_index = state.frame_count if state is not None else 0
+        tag = engine.reqs[req_id]["tag_base"] + frame_index
+        head0 = torch.tensor([tag % head0_vocab], dtype=torch.long)
+        heads = torch.full((1, NUM_HEADS - 1), tag, dtype=torch.long)
+        stop = torch.zeros(1, dtype=torch.bool)
+        r = engine.reqs[req_id]
+        if r["stop_after"] is not None and frame_index >= r["stop_after"] and not r["stop_fired"]:
+            r["stop_fired"] = True
+            stop[0] = True
         return head0, heads, stop
 
     talker._sample_frame = _sample_frame

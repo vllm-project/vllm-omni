@@ -1,0 +1,120 @@
++ TAG=graph_r3
++ CFG=/home/vislab-public-c/gepard_cfg/graph.yaml
++ PORT=8444
++ GPU=2
++ NP=30
++ REPO=/home/vislab-public-c/vllm-omni
++ OUT=/home/vislab-public-c/gepard_bench/graph_r3
++ mkdir -p /home/vislab-public-c/gepard_bench/graph_r3
++ export VLLM_USE_FLASHINFER_SAMPLER=0
++ VLLM_USE_FLASHINFER_SAMPLER=0
++ export HF_ENDPOINT=https://hf-mirror.com
++ HF_ENDPOINT=https://hf-mirror.com
++ export HF_HUB_OFFLINE=1
++ HF_HUB_OFFLINE=1
++ '[' -d /home/vislab-public-c/gcc11/bin ']'
++ export PATH=/home/vislab-public-c/gcc11/bin:/home/vislab-public-c/gcc11/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
++ PATH=/home/vislab-public-c/gcc11/bin:/home/vislab-public-c/gcc11/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin
++ export CC=/home/vislab-public-c/gcc11/bin/gcc CXX=/home/vislab-public-c/gcc11/bin/g++
++ CC=/home/vislab-public-c/gcc11/bin/gcc
++ CXX=/home/vislab-public-c/gcc11/bin/g++
++ export CUDA_VISIBLE_DEVICES=2
++ CUDA_VISIBLE_DEVICES=2
++ SRV_PID=660075
++ echo 'server pid 660075'
+server pid 660075
++ nohup /home/vislab-public-c/omni-env/bin/vllm-omni serve nineninesix/gepard-1.0 --omni --port 8444 --trust-remote-code --deploy-config /home/vislab-public-c/gepard_cfg/graph.yaml
+++ seq 1 120
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ kill -0 660075
++ sleep 5
++ for i in $(seq 1 120)
++ curl -s http://127.0.0.1:8444/health
++ READY=1
++ break
++ '[' -z 1 ']'
++ echo SERVER_READY
+SERVER_READY
++ cd /home/vislab-public-c/vllm-omni
++ /home/vislab-public-c/omni-env/bin/python benchmarks/tts/bench_tts.py --model nineninesix/gepard-1.0 --task default_voice --locale en --concurrency 1 4 16 --num-prompts 30 --dataset-path /home/vislab-public-c/vllm-omni/benchmarks/build_dataset/seed_tts_smoke --host 127.0.0.1 --port 8444 --output-dir /home/vislab-public-c/gepard_bench/graph_r3
++ echo 'bench exit=0'
+bench exit=0
++ tail -20 /home/vislab-public-c/gepard_bench/graph_r3/bench.log
+Running: /home/vislab-public-c/omni-env/bin/vllm-omni bench serve --omni --host 127.0.0.1 --port 8444 --model nineninesix/gepard-1.0 --backend openai-audio-speech --endpoint /v1/audio/speech --dataset-name seed-tts-text --num-prompts 30 --num-warmups 2 --percentile-metrics ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_underrun --metric-percentiles 50,99 --dataset-path /home/vislab-public-c/vllm-omni/benchmarks/build_dataset/seed_tts_smoke --seed-tts-locale en --extra-body {"voice":"default"} --trust-remote-code --max-concurrency 1 --request-rate inf --save-result --result-dir /home/vislab-public-c/gepard_bench/graph_r3 --result-filename bench_tts_nineninesix_gepard-1.0_default_voice_c1_20261221-145846.json
+============================================================
+
+============================================================
+Running: /home/vislab-public-c/omni-env/bin/vllm-omni bench serve --omni --host 127.0.0.1 --port 8444 --model nineninesix/gepard-1.0 --backend openai-audio-speech --endpoint /v1/audio/speech --dataset-name seed-tts-text --num-prompts 30 --num-warmups 2 --percentile-metrics ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_underrun --metric-percentiles 50,99 --dataset-path /home/vislab-public-c/vllm-omni/benchmarks/build_dataset/seed_tts_smoke --seed-tts-locale en --extra-body {"voice":"default"} --trust-remote-code --max-concurrency 4 --request-rate inf --save-result --result-dir /home/vislab-public-c/gepard_bench/graph_r3 --result-filename bench_tts_nineninesix_gepard-1.0_default_voice_c4_20261221-145943.json
+============================================================
+
+============================================================
+Running: /home/vislab-public-c/omni-env/bin/vllm-omni bench serve --omni --host 127.0.0.1 --port 8444 --model nineninesix/gepard-1.0 --backend openai-audio-speech --endpoint /v1/audio/speech --dataset-name seed-tts-text --num-prompts 30 --num-warmups 2 --percentile-metrics ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_underrun --metric-percentiles 50,99 --dataset-path /home/vislab-public-c/vllm-omni/benchmarks/build_dataset/seed_tts_smoke --seed-tts-locale en --extra-body {"voice":"default"} --trust-remote-code --max-concurrency 16 --request-rate inf --save-result --result-dir /home/vislab-public-c/gepard_bench/graph_r3 --result-filename bench_tts_nineninesix_gepard-1.0_default_voice_c16_20261221-150026.json
+============================================================
+
+===========================================================================================================================
+BENCHMARK SUMMARY
+===========================================================================================================================
+Task             Task Type    Concurrency   RTF mean   TTFP (ms)   TTFP p50   TTFP p99   Throughput     WER     SIM   UTMOS
+---------------------------------------------------------------------------------------------------------------------------
+default_voice    -                      1      0.189         192        187        239        5.270     n/a     n/a     n/a
+default_voice    -                      4      0.535         416        384        716        7.270     n/a     n/a     n/a
+default_voice    -                     16      1.729        5588       6975       8369        7.380     n/a     n/a     n/a
+===========================================================================================================================
++ kill 660075
++ sleep 5
++ kill -9 660075
++ echo 'BENCH_DONE graph_r3'
+BENCH_DONE graph_r3
