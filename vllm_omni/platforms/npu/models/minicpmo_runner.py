@@ -23,7 +23,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import (
     MINICPMO_TALKER_FRAMES_MAX,
     talker_kstep_frames,
 )
-from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.minicpmo_shared_kv import install_minicpmo_shared_kv
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 from vllm_omni.platforms.npu.worker.npu_omni_model_runner import NPUOmniARModelRunner
@@ -47,10 +46,21 @@ _RETIRED_PREFILL_DECODE_OPTIONS = {
 }
 
 
-def _supports_talker_fused_frame(config: VllmConfig) -> bool:
-    """Return True when the Talker can capture TND attention with ``pse_shift``."""
-    # Ascend 950 FIA rejects pse_shift with the TND layout (EZ0037); keep per-frame replay there.
-    return is_minicpmo_talker(config) and not is_a5()
+def _supports_talker_fused_frame(runner: MiniCPMONPUARModelRunner) -> bool:
+    if not is_minicpmo_talker(runner.vllm_config):
+        return False
+    metadata = runner.model_state.attn_metadata
+    if not isinstance(metadata, dict) or not metadata:
+        return False
+
+    from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+
+    layers = runner.vllm_config.compilation_config.static_forward_context
+    for name in metadata:
+        impl = getattr(layers.get(name), "impl", None)
+        if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_fixed_kv_tnd:
+            return False
+    return True
 
 
 def _optional_import(module_name: str):
@@ -384,7 +394,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
             hidden, _aux = self._split_fullgraph_output(replayed)
             return hidden
 
-        if static_replay and _supports_talker_fused_frame(self.vllm_config):
+        if static_replay and _supports_talker_fused_frame(self):
             if input_batch.num_reqs == 1:
                 from vllm_omni.platforms.npu.models.minicpmo_talker_fused_decode import run_fused_step
 
@@ -478,7 +488,7 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)
         frame_forward = None
-        if using_full_graph and _supports_talker_fused_frame(self.vllm_config):
+        if using_full_graph and _supports_talker_fused_frame(self):
             from vllm_omni.platforms.npu.models.minicpmo_talker_batched_decode import prepare
 
             frame_forward = prepare(self, codec_model, model_inputs, input_batch, width)

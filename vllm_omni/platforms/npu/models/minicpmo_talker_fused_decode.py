@@ -24,7 +24,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms.npu.attention import static_shape_decode
-from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+from vllm_omni.platforms.npu.attention.static_shape_backend import (
+    OmniStaticShapeAttentionBackendImpl,
+    new_talker_frame_mask,
+)
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
@@ -184,9 +187,7 @@ class TalkerFusedGraph:
         self.window = torch.empty(3, dtype=torch.int32, device=device)
         self.frame_indices = torch.arange(WIDTH, dtype=torch.int32, device=device)
         self.active = torch.ones(1, dtype=torch.bool, device=device)
-        self.bias = torch.empty(
-            (1, talker._tts_config.num_attention_heads, 1, capacity), dtype=live.embeds.dtype, device=device
-        )
+        self.bias = new_talker_frame_mask(live.embeds, 1, talker._tts_config.num_attention_heads, capacity)
         self.lse = torch.empty(1, dtype=live.embeds.dtype, device=device)
         self.sampler = make_device_sampler(self.eos, 0.8, 100, 0.8, 1.05, device)
         self.metadata = []
@@ -196,7 +197,7 @@ class TalkerFusedGraph:
         for name in live.metadata:
             layer = no_compile_layers.get(name)
             impl = getattr(layer, "impl", None)
-            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_tnd_pse_shift:
+            if not isinstance(impl, OmniStaticShapeAttentionBackendImpl) or not impl.supports_fixed_kv_tnd:
                 raise ValueError(f"Talker fused decode requires static FIA on {name}")
             for cache in (impl.key_cache, impl.value_cache):
                 if cache is None or cache.ndim != 4 or not cache.is_contiguous():

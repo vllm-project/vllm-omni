@@ -44,8 +44,16 @@ from vllm_ascend.attention.attention_v1 import (
 
 from vllm_omni.platforms.npu import is_a5
 from vllm_omni.platforms.npu.attention import static_shape_decode, static_shape_prefill
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import is_minicpmo_talker
 
 logger = init_logger(__name__)
+
+
+def new_talker_frame_mask(embeds: torch.Tensor, rows: int, heads: int, capacity: int) -> torch.Tensor:
+    """Allocate private mask storage for a fused or compact single-query graph."""
+    if is_a5():
+        return embeds.new_empty((rows, 1, 1, capacity), dtype=torch.bool)
+    return embeds.new_empty((rows, heads, 1, capacity))
 
 
 class OmniStaticShapeMetadataBuilder(AscendAttentionMetadataBuilder):
@@ -179,15 +187,8 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             self.vllm_config.model_config.max_model_len,
             self.vllm_config.cache_config.block_size,
         )
-        # FIA rejects pse_shift with the TND layout on Ascend 950. Keep the
-        # ordinary ACL decode graphs for this platform so their attention
-        # parameters are updated for every replay instead of selecting the
-        # unsupported fixed-KV path.
-        if self._omni_capacity and is_a5():
-            logger.info_once(
-                "Ascend 950: fixed-KV TND+pse_shift attention is unavailable; "
-                "using ordinary updatable ACL decode graphs"
-            )
+        self._omni_bool_mask = is_a5()
+        if self._omni_bool_mask and self._omni_capacity and not is_minicpmo_talker(self.vllm_config):
             self._omni_capacity = 0
 
         # +2 matches the query_start_loc buffer, which carries the FIA padding
@@ -213,9 +214,9 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             # is capturing comes out of that graph's private pool.
             static_shape_decode.prewarm(
                 self._omni_max_rows,
-                self.num_heads,
+                1 if self._omni_bool_mask else self.num_heads,
                 self._omni_buckets,
-                self.vllm_config.model_config.dtype,
+                torch.bool if self._omni_bool_mask else self.vllm_config.model_config.dtype,
                 torch.device("npu", torch.npu.current_device()),
                 self._omni_q_lens,
             )
@@ -320,15 +321,15 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
 
         The general FIA serves this step; it needs its host arguments constant
         to be replayable, so the op declares the full KV capacity and the live
-        sequence length arrives through ``pse_shift``, a device tensor the
-        graph refreshes for itself.
+        sequence length arrives through a mask refreshed by the graph.
         """
         rows = len(attn_metadata.actual_seq_lengths_q)
         q_len = self._uniform_query_len(attn_metadata) or 1
-        pse_all = static_shape_decode.get_pse_buffer(
-            self._omni_max_rows, self.num_heads, capacity, query.dtype, query.device, q_len
-        )
-        pse = pse_all[:rows]
+        mask_heads = 1 if self._omni_bool_mask else self.num_heads
+        mask_dtype = torch.bool if self._omni_bool_mask else query.dtype
+        mask = static_shape_decode.get_pse_buffer(
+            self._omni_max_rows, mask_heads, capacity, mask_dtype, query.device, q_len
+        )[:rows]
 
         seq_lens_device = attn_metadata.seq_lens_device
 
@@ -343,49 +344,68 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
             )
             logger.info(
                 "[minicpmo] static-shape decode capture: graph_size=%d rows=%d q_len=%d "
-                "kv_capacity=%d heads=%d attention=FIA",
+                "kv_capacity=%d heads=%d attention=FIA mask=%s",
                 num_tokens,
                 rows,
                 q_len,
                 capacity,
                 self.num_heads,
+                mask.dtype,
             )
 
         # The bias is per step, not per layer, and only the FIA path reads it,
         # so it is recorded by the first layer that actually wants it.
         if not attn_metadata.static_shape_pse_recorded:
-            static_shape_decode.emit_mask_refresh(pse, seq_lens_device, self.num_heads, capacity, q_len)
+            static_shape_decode.emit_mask_refresh(mask, seq_lens_device, mask_heads, capacity, q_len)
             attn_metadata.static_shape_pse_recorded = True
 
         softmax_lse = static_shape_decode.keep_alive(
             num_tokens, capacity, torch.empty(1, dtype=query.dtype, device=query.device)
         )
+        self._fixed_kv_fia(
+            query, key, value, block_table, block_size, attn_metadata.actual_seq_lengths_q, mask, softmax_lse, output
+        )
+        return output.view(num_tokens, self.num_heads, self.head_size), num_tokens
+
+    def _fixed_kv_fia(self, query, key, value, block_table, block_size, query_lengths, mask, softmax_lse, output):
+        """Use identical masking and workspace selection for wide and single-frame graphs."""
+        rows, _, q_len, capacity = mask.shape
+        use_bool = mask.dtype == torch.bool
         fia_kwargs = dict(
             query=query,
             key=key,
             value=value,
-            pse_shift=pse,
-            atten_mask=None,
+            pse_shift=None if use_bool else mask,
+            atten_mask=mask if use_bool else None,
             block_table=block_table,
             input_layout="TND",
             block_size=block_size,
-            actual_seq_lengths=attn_metadata.actual_seq_lengths_q,
+            actual_seq_lengths=query_lengths,
             actual_seq_lengths_kv=[capacity] * rows,
             num_key_value_heads=self.num_kv_heads,
             num_heads=self.num_heads,
             scale=self.scale,
             sparse_mode=0,
             pre_tokens=SWA_INT_MAX,
-            next_tokens=0,
+            next_tokens=SWA_INT_MAX if use_bool else 0,
         )
         workspace = static_shape_decode.graph_workspace(
-            num_tokens,
+            rows * q_len,
             capacity,
-            (rows, self.num_heads, self.num_kv_heads, self.head_size, block_size, capacity, query.dtype),
+            (
+                rows,
+                q_len,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_size,
+                block_size,
+                capacity,
+                query.dtype,
+                mask.dtype,
+            ),
             lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(**fia_kwargs),
         )
         torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, softmax_lse], **fia_kwargs)
-        return output.view(num_tokens, self.num_heads, self.head_size), num_tokens
 
     def _static_shape_prefill_fia(self, query, key, value, attn_metadata, output):
         """Capture one prefill attention layer with all-constant host arguments.
@@ -422,8 +442,8 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         return output.view(bucket, self.num_heads, self.head_size), bucket
 
     @property
-    def supports_tnd_pse_shift(self) -> bool:
-        """Whether this layer supports paged TND FIA with a ``pse_shift`` bias."""
+    def supports_fixed_kv_tnd(self) -> bool:
+        """Whether this layer can replay paged TND attention with a fixed KV capacity."""
         return bool(self._omni_capacity) and not self.use_bnsd_kv_cache
 
     def forward_impl(self, query, key, value, kv_cache, attn_metadata, output):
@@ -435,43 +455,18 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         fused = getattr(attn_metadata, "talker_fused_frame", None)
         if fused is None:
             return super().forward_impl(query, key, value, kv_cache, attn_metadata, output)
-        if not self.supports_tnd_pse_shift:
-            raise RuntimeError(
-                "talker_fused_frame requires static paged TND+pse_shift attention support on this device"
-            )
-        bias, lse, capacity = fused
+        if not self.supports_fixed_kv_tnd:
+            raise RuntimeError("talker_fused_frame requires static paged TND attention support on this device")
+        bias, lse, _ = fused
         rows = int(query.shape[0])
         key, value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata, kv_cache)
-        kwargs = dict(
-            query=query,
-            key=key,
-            value=value,
-            pse_shift=bias,
-            block_table=block_table,
-            input_layout="TND",
-            block_size=block_size,
-            actual_seq_lengths=list(range(1, rows + 1)),
-            actual_seq_lengths_kv=[capacity] * rows,
-            num_key_value_heads=self.num_kv_heads,
-            num_heads=self.num_heads,
-            scale=self.scale,
-            sparse_mode=0,
-            pre_tokens=SWA_INT_MAX,
-            next_tokens=0,
-        )
-        workspace = static_shape_decode.graph_workspace(
-            rows,
-            capacity,
-            (rows, self.num_heads, self.num_kv_heads, self.head_size, block_size, capacity, query.dtype),
-            lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(**kwargs),
-        )
-        torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, lse], **kwargs)
+        self._fixed_kv_fia(query, key, value, block_table, block_size, list(range(1, rows + 1)), bias, lse, output)
         return output
 
     def full_graph_fia(self, query, key, value, attn_metadata, output, layer=None):
         if getattr(attn_metadata, "static_shape_prefill_bucket", None) is not None:
             return self._static_shape_prefill_fia(query, key, value, attn_metadata, output)
-        if self._omni_capacity and (capacity := static_shape_decode.current_capacity()) is not None:
+        if self.supports_fixed_kv_tnd and (capacity := static_shape_decode.current_capacity()) is not None:
             fixed_key, fixed_value, block_size, block_table, _ = self._get_fia_params(key, value, attn_metadata)
             if self._static_shape_applies(attn_metadata, block_table, block_size, capacity):
                 return self._static_shape_graph_fia(

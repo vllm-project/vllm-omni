@@ -22,6 +22,27 @@ pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"np
 KSTEP_SPEC = {"method": "ngram", "num_speculative_tokens": 7}  # K = 8
 
 
+def _attention_impl():
+    from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+
+    impl = object.__new__(OmniStaticShapeAttentionBackendImpl)
+    impl._omni_capacity = 4096
+    impl.vllm_config = Mock(cache_config=Mock(kv_cache_layout="LBNHC"))
+    return impl
+
+
+def _configure_talker(runner, case):
+    if case == "other-tts":
+        runner.vllm_config.model_config.architectures = ["OtherTTS"]
+    layers = {name: types.SimpleNamespace(impl=_attention_impl()) for name in ("first", "last")}
+    if case == "bnsd":
+        layers["last"].impl.vllm_config.cache_config.kv_cache_layout = "LBHNC"
+    elif case == "zero-capacity":
+        layers["last"].impl._omni_capacity = 0
+    runner.vllm_config.compilation_config = types.SimpleNamespace(static_forward_context=layers)
+    runner.model_state.attn_metadata = dict.fromkeys(layers)
+
+
 def _make_runner(spans, infos, has_prefill=False):
     ns = types.SimpleNamespace()
     ns.vllm_config = types.SimpleNamespace(
@@ -45,7 +66,7 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     return func(ns, model_inputs, input_batch, run_model)
 
 
-@pytest.mark.parametrize("a5", [False, True])
+@pytest.mark.parametrize("case", ["supported", "other-tts", "bnsd", "zero-capacity"])
 @pytest.mark.parametrize(
     ("rows", "static_graph", "has_triton", "fused_batch_decode", "expected"),
     [
@@ -60,15 +81,15 @@ def _run(ns, input_batch, model_inputs, run_model=None):
     ],
 )
 def test_full_graph_dispatches_fused_batch_when_enabled(
-    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected, a5
+    monkeypatch, rows, static_graph, has_triton, fused_batch_decode, expected, case
 ):
-    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
-    if a5:
-        expected = "per-frame"
     descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
     graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
     spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
     runner, batch, inputs = _make_runner(spans, [{"req_id": str(i)} for i in range(rows)])
+    _configure_talker(runner, case)
+    if case != "supported":
+        expected = "per-frame"
     batch.num_reqs = rows
     if fused_batch_decode is not None:
         runner.vllm_config.additional_config = {"fused_batch_decode": fused_batch_decode}
@@ -91,32 +112,33 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
     assert runner._run_kstep_frames.call_count == int(expected == "per-frame")
 
 
-@pytest.mark.parametrize("a5", [False, True])
-def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
+@pytest.mark.parametrize("case", ["supported", "other-tts", "bnsd", "zero-capacity"])
+def test_compact_decode_requires_minicpmo_talker(monkeypatch, case):
     from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
     from vllm_omni.worker import talker_multiframe
 
     runner, batch, inputs = _make_runner([(0, 16), (16, 32)], [{}, {}])
     prepare = Mock()
     run = Mock()
-    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
+    _configure_talker(runner, case)
     monkeypatch.setattr(minicpmo_talker_batched_decode, "prepare", prepare)
     monkeypatch.setattr(talker_multiframe, "run", run)
 
     replay = Mock()
     _run(runner, batch, inputs, run_model=replay)
-    assert prepare.call_count == int(not a5)
-    assert run.call_args.kwargs["frame_forward"] is (None if a5 else prepare.return_value)
+    assert prepare.call_count == int(case == "supported")
+    assert run.call_args.kwargs["frame_forward"] is (prepare.return_value if case == "supported" else None)
     assert run.call_args.kwargs["run_model"] is replay
 
 
-@pytest.mark.parametrize("capacity", [None, 256, 512])
-def test_static_shape_decode_uses_only_the_selected_bucket(monkeypatch, capacity):
+@pytest.mark.parametrize(("capacity", "layout"), [(None, "LBNHC"), (256, "LBNHC"), (512, "LBNHC"), (512, "LBHNC")])
+def test_static_shape_decode_uses_only_the_selected_bucket(monkeypatch, capacity, layout):
     import torch
 
     from vllm_omni.platforms.npu.attention import static_shape_backend as backend
 
-    impl = object.__new__(backend.OmniStaticShapeAttentionBackendImpl)
+    impl = _attention_impl()
+    impl.vllm_config.cache_config.kv_cache_layout = layout
     impl._omni_capacity = 512
     impl._omni_buckets = (512,)
     impl._omni_q_lens = (1,)
@@ -141,8 +163,11 @@ def test_static_shape_decode_uses_only_the_selected_bucket(monkeypatch, capacity
 
     result = impl.full_graph_fia(None, None, None, meta, None)
 
-    selected.assert_called_once_with()
-    if capacity == 512:
+    if layout == "LBHNC":
+        selected.assert_not_called()
+    else:
+        selected.assert_called_once_with()
+    if capacity == 512 and layout == "LBNHC":
         assert result is fixed.return_value
         fixed.assert_called_once_with(None, None, None, meta, None, table, 128, 1, capacity)
         fallback.assert_not_called()
@@ -151,27 +176,24 @@ def test_static_shape_decode_uses_only_the_selected_bucket(monkeypatch, capacity
         fixed.assert_not_called()
 
 
-def test_static_shape_backend_blocks_talker_fused_frame_without_tnd_pse_shift():
+def test_static_shape_backend_blocks_talker_fused_frame_without_fixed_kv_tnd():
     import torch
 
-    from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
     from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
 
-    impl = object.__new__(OmniStaticShapeAttentionBackendImpl)
-    impl._omni_capacity = 4096
-    cache_config = Mock(kv_cache_layout="LBNHC")
-    impl.vllm_config = Mock(cache_config=cache_config)
-    assert impl.supports_tnd_pse_shift is True
+    impl = _attention_impl()
+    cache_config = impl.vllm_config.cache_config
+    assert impl.supports_fixed_kv_tnd is True
 
     cache_config.kv_cache_layout = "LBHNC"
-    assert impl.supports_tnd_pse_shift is False
+    assert impl.supports_fixed_kv_tnd is False
 
     cache_config.kv_cache_layout = "LBNHC"
     impl._omni_capacity = 0
-    assert impl.supports_tnd_pse_shift is False
+    assert impl.supports_fixed_kv_tnd is False
 
     metadata = types.SimpleNamespace(talker_fused_frame=(None, None, 512))
-    with pytest.raises(RuntimeError, match=r"TND\+pse_shift"):
+    with pytest.raises(RuntimeError, match="static paged TND"):
         impl.forward_impl(None, None, None, None, metadata, None)
 
     first = types.SimpleNamespace(
