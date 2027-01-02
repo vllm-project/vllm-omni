@@ -125,6 +125,9 @@ print(decoders.parse_camera_pose(extract_text(result)))
 
 `recon3d` selects raw tensor output. Decode each view before saving or displaying
 it. Each point map has shape `(height, width, 3)` in the first camera's frame.
+Both pipelines use the last view's resized height and width for every point
+map, matching the reference implementation. If you need pixel-wise alignment
+with each input, use views that resize to the same dimensions.
 
 ```python
 result = run("recon3d", "Reconstruct a scene from multiple input images and output one dense "

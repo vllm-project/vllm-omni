@@ -14,6 +14,7 @@ from vllm import ir
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
+from vllm_omni.diffusion.models.bagel.pipeline_bagel import _VAE_SEED_MASK
 from vllm_omni.diffusion.models.sensenova_vision.transforms_sensenova_vision import (
     SENSENOVA_CAMERA_VIT_SIZE,
     max_long_edge_resize,
@@ -133,6 +134,7 @@ class SenseNovaVisionSingleStageMixin:
         *,
         num_images: int,
         understanding: bool,
+        vae_seed: int | None = None,
         camera_pose: bool = False,
     ) -> tuple[int, int]:
         image = self._resize_context_image(image, num_images=num_images, camera_pose=camera_pose)
@@ -147,7 +149,7 @@ class SenseNovaVisionSingleStageMixin:
             )
             with self._single_stage_autocast():
                 context["past_key_values"] = self.bagel.forward_cache_update_vae(
-                    self.vae, context["past_key_values"], **self._single_stage_to_device(vae_input)
+                    self.vae, context["past_key_values"], vae_seed=vae_seed, **self._single_stage_to_device(vae_input)
                 )
 
         vit_input, context["kv_lens"], context["ropes"] = self.bagel.prepare_vit_images(
@@ -201,11 +203,14 @@ class SenseNovaVisionSingleStageMixin:
                 cfg_text_context = _clone_single_stage_context(gen_context)
                 self._update_single_stage_text_context(gen_context, text)
             if index < len(images):
+                # Match BAGEL for the first image without replaying its noise across views.
+                vae_seed = None if sampling.seed is None else sampling.seed ^ _VAE_SEED_MASK ^ index
                 image_shape = self._prefill_single_stage_image(
                     gen_context,
                     images[index],
                     num_images=len(images),
                     understanding=understanding,
+                    vae_seed=vae_seed,
                     camera_pose=camera_pose,
                 )
                 cfg_text_context = _clone_single_stage_context(gen_context)

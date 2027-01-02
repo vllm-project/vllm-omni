@@ -17,12 +17,15 @@ class SenseNovaVisionModelState(BagelModelState):
         """Clip every overlapping view to the scheduled window, in row-local coordinates."""
         ranges = []
         shape = None
+        last_view_offset = -1
         for feature in features:
             pos = feature.mm_position
             if feature.modality != "img2img" or pos.offset >= end or pos.offset + pos.length <= start:
                 continue
             vae, _, height, width = self._edit_layouts[feature.identifier]
-            if shape is None:
+            # The reference decodes every point map on the last input view's grid.
+            if pos.offset > last_view_offset:
+                last_view_offset = pos.offset
                 shape = (height, width)
             # Exclude both VAE markers; the separator and ViT follow them.
             left = max(start, pos.offset + 1)

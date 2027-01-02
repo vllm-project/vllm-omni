@@ -708,6 +708,53 @@ def test_single_stage_think_context_order(modality):
     assert cfg_img["kv_lens"] == [0, system, "question"]
 
 
+def test_single_stage_source_vae_uses_request_seed_per_view():
+    from vllm_omni.diffusion.models.bagel.autoencoder import DiagonalGaussian
+    from vllm_omni.diffusion.models.bagel.pipeline_bagel import _VAE_SEED_MASK
+
+    pipeline = _pipeline()
+    pipeline.device = torch.device("cpu")
+    pipeline.od_config = SimpleNamespace(dtype=torch.float32)
+    pipeline.new_token_ids = {}
+    pipeline.vae = DiagonalGaussian()
+    moments = torch.zeros(1, 4, 8, 8)
+    latents = []
+
+    def prepare(curr_kvlens, curr_rope, **kwargs):
+        return {}, curr_kvlens, curr_rope
+
+    def encode(vae, cache, *, vae_seed=None):
+        latents.append(vae(moments, seed=vae_seed))
+        return cache
+
+    pipeline.bagel = SimpleNamespace(
+        config=SimpleNamespace(llm_config=SimpleNamespace(num_hidden_layers=1)),
+        max_latent_size=64,
+        latent_downsample=16,
+        prepare_vae_images=prepare,
+        forward_cache_update_vae=encode,
+        prepare_vit_images=prepare,
+        forward_cache_update_vit=lambda cache, **kwargs: cache,
+    )
+    pipeline._update_single_stage_text_context = lambda *args: None
+    prompt = {"multi_modal_data": {"img2img": [Image.new("RGB", (256, 256))] * 2}}
+
+    def prefill(seed):
+        latents.clear()
+        pipeline._prepare_single_stage_contexts(prompt, OmniDiffusionSamplingParams(seed=seed))
+        return torch.stack(latents)
+
+    with torch.random.fork_rng(devices=[]):
+        state = torch.get_rng_state()
+        first = prefill(0)
+        assert torch.equal(state, torch.get_rng_state())
+        assert torch.equal(first[0], pipeline.vae(moments, seed=_VAE_SEED_MASK))
+        assert not torch.equal(first[0], first[1])
+        assert not torch.equal(first, prefill(42))
+        assert not torch.equal(prefill(None), prefill(None))
+        assert torch.equal(first, prefill(0))
+
+
 def test_single_stage_camera_uses_reference_resize_for_each_view():
     from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
 

@@ -108,6 +108,44 @@ def test_route_scheduled_views(mocker, views, start):
     }
 
 
+@pytest.mark.parametrize(
+    ("sizes", "expected"),
+    [
+        ([(640, 480), (480, 640)], [512, 384]),
+        ([(480, 640), (640, 480)], [384, 512]),
+        ([(640, 480), (1280, 960)], [384, 512]),
+    ],
+)
+def test_recon3d_last_view_grid_is_independent_of_prefill_chunks(sizes, expected):
+    from vllm_omni.model_executor.models.sensenova_vision.model_state import SenseNovaVisionModelState
+
+    state = object.__new__(SenseNovaVisionModelState)
+    state._edit_layouts = {}
+    features = []
+    offset = 0
+    for index, (width, height) in enumerate(sizes):
+        layout = _sensenova_img2img_token_counts(height, width, num_images=len(sizes))
+        state._edit_layouts[index] = layout
+        length = layout[0] + 1 + layout[1]
+        features.append(
+            SimpleNamespace(modality="img2img", identifier=index, mm_position=PlaceholderRange(offset, length))
+        )
+        offset += length
+
+    model = _model_stub()
+    model._ropes_pending = []
+    model._ropes_metadata = {}
+    boundary = features[1].mm_position.offset
+    for stops in ([offset], [boundary, offset], [boundary + 1, offset]):
+        start = 0
+        for end in stops:
+            layout = state._get_img2img_layout(features, start, end)
+            model._adjust_positions_for_img2img(torch.arange(start, end), None, [end - start], [layout])
+            model.flush_pending_metadata(["scene"])
+            start = end
+        assert model.get_kv_transfer_metadata("scene")["image_shape"] == expected
+
+
 def test_view_window_clips_patches_and_skips_decode(mocker):
     from vllm_omni.model_executor.models.sensenova_vision.model_state import ScheduledViews, SenseNovaVisionModelState
 
