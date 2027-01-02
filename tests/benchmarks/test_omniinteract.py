@@ -1011,6 +1011,64 @@ class _RealtimeClient(oi._RealtimeSession):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slow_step", ["video", "question", "timeout"])
+async def test_annotation_playback_excludes_media_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow_step: str
+):
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.aura_omni.benchmarks import omniinteract_clock as clock
+
+    pending = True
+
+    def prepare(path, fps, **kwargs):
+        nonlocal pending
+        if slow_step == "video":
+            pending = False
+        return 4.0, bytes(2), ["frame"]
+
+    def annotations(path):
+        nonlocal pending
+        if slow_step == "timeout":
+            raise asyncio.TimeoutError
+        pending = False
+        return [{"at_sec": 0.0, "pcm": bytes(320), "sent": False, "qa_index": 0}]
+
+    class VideoSession(_RealtimeClient):
+        async def commit(self):
+            if getattr(self, "saw_frame", False):
+                await super().commit()
+            self.saw_frame = True
+
+    monkeypatch.setattr(
+        oi,
+        "time",
+        SimpleNamespace(monotonic_ns=time.monotonic_ns, monotonic=lambda: time.monotonic() - (10 if pending else 0)),
+    )
+    monkeypatch.setattr(clock, "time", oi.time)
+    monkeypatch.setattr(oi, "_RealtimeSession", VideoSession)
+    monkeypatch.setattr(oi, "_wants_annotation_video_clock", lambda client: True)
+    monkeypatch.setattr(oi, "prepare_media", prepare)
+    monkeypatch.setattr(clock, "load_annotation_utterances", annotations)
+    monkeypatch.setattr(oi, "_COMPLETION_SETTLE_S", 0.0)
+    result = await oi.run_omniinteract_case(
+        _case(tmp_path),
+        oi.OmniInteractBenchmarkConfig(model=MODEL, output_root=tmp_path / "out", timeout_s=10.0),
+        request_index=0,
+        prepared_input=data.OmniInteractPreparedInput(4.0, bytes(2), ("frame",), None),
+    )
+    if slow_step == "timeout":
+        assert not result.success
+        assert result.error == "Realtime upload timed out after 14s"
+        return
+    assert result.success, result.error
+    assert result.audio_bytes == 48
+    assert result.audio_clipped_bytes == 0
+    assert result.transcript == "answer"
+    assert result.duplex_session_metrics["stream_ttfp_ms"] < 4000
+
+
+@pytest.mark.asyncio
 async def test_public_runner_executes_one_prepared_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     case = _case(tmp_path)
     config = oi.OmniInteractBenchmarkConfig(
