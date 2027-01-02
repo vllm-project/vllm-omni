@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 import tempfile
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -1388,6 +1389,88 @@ def test_text_encoder_allgather_rejects_unsupported_online_quantization(monkeypa
         loader.load_model(load_device="cpu")
 
 
+@pytest.mark.parametrize("plan_result", [None, "partial"])
+def test_explicit_direct_io_rejects_unplanned_selected_components(monkeypatch, plan_result):
+    config = _compact_layer_offload_config(["dit", "text_encoder"], {})
+    config.parallel_config.data_parallel_size = 1
+    config.diffusion_offload_config["checkpoint_read_backend"] = "direct_io"
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    model.text_encoder = nn.Linear(2, 2, bias=False)
+
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_a, **_kw: model)
+    monkeypatch.setattr(loader, "load_weights", lambda *_a, **_kw: pytest.fail("fallback ordinary loading"))
+    result = HostWeightPlanResult(
+        HostWeightPlan(
+            backing_kind="checkpoint_mmap",
+            bindings={"transformer.weight": TensorBinding("weight", "unused")},
+            planned_source_prefixes=frozenset({"transformer."}),
+            checkpoint_read_backend="direct_io",
+        )
+        if plan_result == "partial"
+        else None,
+        "text encoder incompatible",
+    )
+
+    def build_plan(*_a, **kwargs):
+        assert kwargs["checkpoint_read_backend"] == "direct_io"
+        return result
+
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", build_plan)
+    with pytest.raises(RuntimeError, match="requires bindings for every selected DLO component.*text_encoder"):
+        loader.load_model(load_device="cpu")
+
+
+@pytest.mark.parametrize(
+    ("initial_backend", "final_backend"),
+    [(None, "direct_io"), ("direct_io", "mmap")],
+)
+def test_checkpoint_backend_uses_post_initialization_offload_policy(monkeypatch, initial_backend, final_backend):
+    from vllm_omni.diffusion.offloader.config import resolve_offload
+
+    config = _compact_layer_offload_config(["dit"], {})
+    config.parallel_config.data_parallel_size = 1
+    if initial_backend is None:
+        config.diffusion_offload_config = None
+    else:
+        config.diffusion_offload_config["checkpoint_read_backend"] = initial_backend
+    resolve_offload(config)
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    ordinary_calls = []
+    plan_backends = []
+
+    def init_model(*_args, **_kwargs):
+        config.diffusion_offload_config = {
+            "mode": "layer",
+            "components": ["dit"],
+            "checkpoint_read_backend": final_backend,
+        }
+        config.__dict__.pop("_resolved_diffusion_offload", None)
+        return model
+
+    def build_plan(*_args, **kwargs):
+        plan_backends.append(kwargs["checkpoint_read_backend"])
+        return HostWeightPlanResult(None, "incompatible test checkpoint")
+
+    monkeypatch.setattr(loader, "_init_from_load_format", init_model)
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", build_plan)
+    monkeypatch.setattr(loader, "load_weights", lambda *_args: ordinary_calls.append("load"))
+    monkeypatch.setattr(loader, "_process_weights_after_loading", lambda *_args: ordinary_calls.append("process"))
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _model: None)
+
+    if final_backend == "direct_io":
+        with pytest.raises(RuntimeError, match="Direct checkpoint loading requires bindings"):
+            loader.load_model(load_device="cpu")
+        assert ordinary_calls == []
+    else:
+        assert loader.load_model(load_device="cpu") is model
+        assert ordinary_calls == ["load", "process"]
+    assert plan_backends == [final_backend]
+
+
 def test_dit_allgather_ignores_unsupported_quantization_on_unselected_encoder(monkeypatch):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
 
@@ -1651,6 +1734,73 @@ def test_taomate_inherited_hook_does_not_enable_startup_fusion(mocker, applicati
         read_weights.assert_called_once_with(model)
         load.assert_called_once()
     prepare.assert_not_called()
+
+
+@pytest.mark.parametrize("preflight_error", [False, True])
+def test_dlo_meta_pipeline_rebuilds_only_on_mmap_incompatibility(monkeypatch, preflight_error):
+    config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config=None,
+        weight_transfer_config=None,
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=False,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    calls = []
+    discarded: list[weakref.ReferenceType[nn.Module]] = []
+
+    def initialize(od_config, *, model_init_kwargs, loader):
+        assert loader.od_config is od_config is config
+        canonical = model_init_kwargs == {"force_canonical_load": True}
+        calls.append("cpu" if canonical else "meta")
+        if canonical:
+            assert all(ref() is None for ref in discarded)
+        with torch.device("cpu" if canonical else "meta"):
+            model = _DummyPipelineModel(source_prefix="transformer.")
+            model.transformer.register_buffer("offset", torch.arange(2), persistent=False)
+        model._requires_checkpoint_mmap = not canonical
+        if not canonical:
+            model.text_encoder = nn.Linear(2, 2, bias=False, device="meta")
+            model._offload_plan = OffloadPlan(
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+                one_shot_component_paths=frozenset({"text_encoder"}),
+            )
+            model.cycle = [model]
+            discarded.extend(weakref.ref(m) for m in (model, model.transformer, model.text_encoder))
+        return model
+
+    def plan(model, **kwargs):
+        calls.append("plan")
+        assert model.transformer.weight.is_meta
+        assert kwargs["encoder_modules"] == ()
+        if preflight_error:
+            raise RuntimeError("unexpected preflight failure")
+        return HostWeightPlanResult(None, "not direct-compatible")
+
+    def get_weights(model):
+        calls.append("load")
+        assert model.transformer.weight.device.type == "cpu"
+        yield "transformer.weight", torch.full((2, 2), 7.0)
+
+    monkeypatch.setattr(loader_module, "initialize_model", initialize)
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", plan)
+    monkeypatch.setattr(loader, "get_all_weights", get_weights)
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda model: None)
+    if preflight_error:
+        with pytest.raises(RuntimeError, match="unexpected preflight failure"):
+            loader.load_model(load_device="cpu")
+        assert calls == ["meta", "plan"]
+        return
+
+    model = loader.load_model(load_device="cpu")
+    assert calls == ["meta", "plan", "cpu", "load"]
+    torch.testing.assert_close(model.transformer.weight, torch.full((2, 2), 7.0))
+    torch.testing.assert_close(model.transformer.offset, torch.arange(2))
+    assert not model.training
+    assert loader.take_host_weight_plan() is None
 
 
 def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeypatch):
@@ -3613,7 +3763,8 @@ def test_host_weight_plan_transfer_matches_the_source_group(uses_allgather, grou
     assert _host_weight_plan_transfer(uses_allgather, group_size) == expected
 
 
-def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
+@pytest.mark.parametrize("use_allgather", [False, True])
+def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch, use_allgather):
     """Do not hand a meta-built component to the ordinary loader.
 
     A pipeline that built its components for mmap streaming (for example the
@@ -3628,7 +3779,7 @@ def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
         dtype=torch.float32,
         parallel_config=DiffusionParallelConfig(data_parallel_size=2, sequence_parallel_size=1),
         enable_distributed_layerwise_offload=True,
-        dlo_use_allgather=True,
+        dlo_use_allgather=use_allgather,
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
     model = nn.Module()

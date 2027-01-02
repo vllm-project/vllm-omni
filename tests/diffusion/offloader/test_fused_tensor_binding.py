@@ -10,6 +10,8 @@ validation, and the staged values against the concatenation the ordinary
 loader would have produced.
 """
 
+import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -95,7 +97,7 @@ def _write_checkpoint(tmp_path) -> tuple[object, dict[str, torch.Tensor]]:
     return source, slices
 
 
-def _build_plan(tmp_path, monkeypatch):
+def _build_plan(tmp_path, monkeypatch, *, checkpoint_read_backend="mmap", indexed=False):
     import vllm_omni.diffusion.model_loader.host_weight_plan as plan_module
 
     encoder = _FusedEncoder()
@@ -104,6 +106,9 @@ def _build_plan(tmp_path, monkeypatch):
     adapter = _MiniMaxH3DirectMmapAdapter(pipeline)
     monkeypatch.setattr(plan_module, "get_direct_mmap_adapter", lambda _pipeline: adapter)
     source, slices = _write_checkpoint(tmp_path)
+    if indexed:
+        index_path = tmp_path / "text_encoder" / "model.safetensors.index.json"
+        index_path.write_text(json.dumps({"weight_map": {key: "model.safetensors" for key in slices}}))
     result = build_checkpoint_mmap_plan(
         pipeline,
         dit_modules=(),
@@ -113,6 +118,7 @@ def _build_plan(tmp_path, monkeypatch):
         tensor_parallel_size=1,
         use_hsdp=False,
         online_quantization=False,
+        checkpoint_read_backend=checkpoint_read_backend,
     )
     return result, slices
 
@@ -184,6 +190,46 @@ def test_plan_opens_each_fused_checkpoint_file_once(tmp_path, monkeypatch) -> No
     # preflight: the per-slice preflight this guards against would open the
     # header once per source slice instead.
     assert opens == [shard, shard]
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="requires Linux O_DIRECT")
+@pytest.mark.parametrize("indexed", [False, True])
+def test_direct_checkpoint_plan_uses_direct_metadata(tmp_path, monkeypatch, indexed) -> None:
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_module
+
+    monkeypatch.setattr(plan_module, "safe_open", lambda *_a, **_kw: pytest.fail("mmap metadata read"))
+    result, _ = _build_plan(tmp_path, monkeypatch, checkpoint_read_backend="direct_io", indexed=indexed)
+
+    assert result.plan is not None
+    assert result.plan.checkpoint_read_backend == "direct_io"
+    assert result.fallback_reason is None
+    assert all(isinstance(binding, FusedTensorBinding) for binding in result.plan.bindings.values())
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="requires Linux O_DIRECT")
+def test_direct_checkpoint_preflight_does_not_fall_back_after_io_error(tmp_path, monkeypatch) -> None:
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_module
+
+    def fail_read(*_args):
+        raise OSError("injected direct read failure")
+
+    monkeypatch.setattr(plan_module.DirectCheckpointReader, "keys", fail_read)
+    monkeypatch.setattr(plan_module, "safe_open", lambda *_a, **_kw: pytest.fail("mmap fallback"))
+    with pytest.raises(RuntimeError, match="Direct checkpoint metadata preflight failed.*injected direct read failure"):
+        _build_plan(tmp_path, monkeypatch, checkpoint_read_backend="direct_io")
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="requires Linux O_DIRECT")
+def test_direct_checkpoint_unsupported_dtype_keeps_plan_incompatibility(tmp_path, monkeypatch) -> None:
+    import vllm_omni.diffusion.model_loader.host_weight_plan as plan_module
+
+    def unsupported(*_args):
+        raise plan_module.UnsupportedCheckpointDtypeError("unsupported fixture dtype")
+
+    monkeypatch.setattr(plan_module.DirectCheckpointReader, "source", unsupported)
+    result, _ = _build_plan(tmp_path, monkeypatch, checkpoint_read_backend="direct_io", indexed=True)
+    assert result.plan is None
+    assert "unsupported fixture dtype" in result.fallback_reason
 
 
 def test_plan_fails_closed_without_a_fusion_policy(tmp_path, monkeypatch) -> None:

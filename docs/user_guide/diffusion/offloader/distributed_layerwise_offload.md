@@ -72,11 +72,12 @@ vllm serve /path/to/model --omni \
   --usp 4
 ```
 
-A compact layer config whose selected components are all `rank-local` and
-whose `resident_layers` is zero resolves to the ordinary layerwise backend. It
-uses the ordinary loader and does not request DLO's direct-checkpoint mmap.
-Keep the compatibility DLO flags for a model-specific full-topology rank-local
-lifecycle; do not add resident layers solely to force backend selection.
+A compact layer config whose selected components are all `rank-local`,
+whose `resident_layers` is zero, and whose `checkpoint_read_backend` is omitted
+resolves to the ordinary layerwise backend. It uses the ordinary loader.
+Set `checkpoint_read_backend` explicitly to select checkpoint-backed DLO
+without adding resident layers. Keep the compatibility DLO flags for an existing
+model-specific full-topology rank-local lifecycle.
 
 The disk-backed encoder path is rank-local and single-rank in this release. The
 loader plans it only when the DiT transfer is also rank-local (or the DLO group
@@ -116,6 +117,7 @@ omni = Omni(
 | `layer_options.NAME.weight_transfer` | `rank-local` or `allgather` | `rank-local` |
 | `layer_options.dit.resident_layers` | Number of resident main-DiT blocks, leading by default, requires `rank-local` and model-declared resident paths | `0` |
 | `diffusion_offload_config.pin_memory` | Pin streamed host memory for faster H2D copies | `true` |
+| `diffusion_offload_config.checkpoint_read_backend` | `direct_io` or `mmap` for checkpoint-backed DLO in layer mode | `direct_io` for single-GPU rank-local DLO, `mmap` elsewhere |
 | `--data-parallel-size N` | DP ranks; DP is the DLO group when greater than one, otherwise SP is used | `1` |
 | `--host-weight-runtime-mode {disabled,preferred,required}` | HWR policy: no interaction, populate on a miss, or require an exact hit | `disabled` |
 | `--host-weight-runtime-root PATH` | Writable node-local HWR store shared by workers in one storage domain; required for `preferred` and `required` | unset |
@@ -265,13 +267,40 @@ mode disabled.
 
 ## Host-weight loading
 
-When the distributed backend is selected by AllGather, resident DiT layers, or
-the compatibility DLO flag, the diffusion loader chooses host storage before
-DLO is enabled. It first
-attempts to build a complete, validated direct-checkpoint mmap plan. If names,
+When the distributed backend is selected by AllGather, resident DiT layers,
+an explicit checkpoint read backend, or the compatibility DLO flag, the
+diffusion loader chooses host storage before DLO is enabled. It first
+attempts to build a complete, validated checkpoint binding plan. If names,
 coverage, shape, dtype, topology, or loader-callback compatibility cannot be
-proven, it runs the ordinary model loader instead. DLO consumes that result and
-does not make a second checkpoint-compatibility decision.
+proven, the automatic path uses the ordinary model loader. DLO consumes that
+result and does not make a second checkpoint-compatibility decision.
+
+### Selecting checkpoint reads
+
+For single-GPU DLO with rank-local transfers, the default checkpoint reader
+uses Linux `O_DIRECT`. It reads checkpoint tensor data through bounded CPU
+storage without populating Linux's file page cache, and uses the existing DLO
+staging and Block Cache budgets. The default applies to components with a
+compatible checkpoint binding plan.
+
+To require Direct I/O for all selected DLO components, use:
+
+```bash
+vllm serve /path/to/model --omni \
+  --diffusion-offload-config \
+  '{"mode":"layer","components":["dit","text_encoder"],"checkpoint_read_backend":"direct_io"}'
+```
+
+Explicit `direct_io` requires one GPU, rank-local transfers, and complete
+checkpoint bindings for the selected components. It cannot be combined with
+HSDP or Host Weight Runtime. If the checkpoint filesystem or reads do not
+support `O_DIRECT`, the operation fails with the I/O error; it does not silently
+switch to buffered reads. To opt into checkpoint mmap, set
+`"checkpoint_read_backend":"mmap"` in the same configuration.
+
+Multi-GPU checkpoint-backed DLO continues using mmap by default. Ordinary
+offload paths and component loaders outside the compatible checkpoint binding
+plan retain their existing storage behavior.
 
 The shared-mmap optimization in this phase is supported only with TP1. TP
 greater than one falls back before model mutation to ordinary TP-aware loading.

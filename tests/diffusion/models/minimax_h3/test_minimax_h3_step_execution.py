@@ -244,7 +244,7 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mo
     torch.testing.assert_close(state.extra[mod._STEP_AUDIO_ROWS], reference_audio)
 
 
-def _run_file_backed_pass(pipeline, *, seed=5, height=4, request_context=None):
+def _run_dlo_pass(pipeline, *, seed=5, height=4, request_context=None):
     pipeline.diffuse(
         task="t2va",
         text_embeddings=torch.zeros(2, _HIDDEN),
@@ -268,21 +268,27 @@ def _run_file_backed_pass(pipeline, *, seed=5, height=4, request_context=None):
     )
 
 
-def test_file_backed_offload_plans_once_per_heun_step(mocker):
+def test_rank_local_dlo_plans_once_per_heun_step(mocker):
     model = _SegmentMeanModel()
     pipeline = _step_pipeline(model)
     pipeline._cache_dit_runtime.refresh = mocker.Mock()
     events: list[str | tuple[int, int, int]] = []
-    pipeline._file_backed_dit = SimpleNamespace(
-        activate=lambda: events.append("activate"),
-        begin_step=lambda step, remaining: events.append((step, remaining, len(model.calls))),
-        deactivate=lambda: events.append("deactivate"),
+    cache = SimpleNamespace(begin_step=lambda step, remaining: events.append((step, remaining, len(model.calls))))
+
+    def load(dit_path):
+        assert dit_path == "transformer"
+        events.append("activate")
+        return cache
+
+    pipeline._dlo_residency_controller = SimpleNamespace(
+        load_resident_layers=load,
+        offload_resident_layers=lambda: events.append("deactivate"),
     )
-    _run_file_backed_pass(pipeline)
+    _run_dlo_pass(pipeline)
     assert events == ["activate", (0, 3, 0), (1, 2, 2), (2, 1, 4), "deactivate"]
 
 
-def test_file_backed_workspace_is_scoped_to_request_and_layout(mocker):
+def test_rank_local_dlo_workspace_is_scoped_to_request_and_layout(mocker):
     pipeline = _step_pipeline(_SegmentMeanModel())
     pipeline._cache_dit_runtime.refresh = mocker.Mock()
     workspaces: list[int | None] = []
@@ -295,30 +301,40 @@ def test_file_backed_workspace_is_scoped_to_request_and_layout(mocker):
     def deactivate():
         offloader.cache = None
 
-    offloader = SimpleNamespace(activate=lambda: None, begin_step=begin_step, deactivate=deactivate)
-    pipeline._file_backed_dit = offloader
+    offloader = SimpleNamespace(begin_step=begin_step)
+    pipeline._dlo_residency_controller = SimpleNamespace(
+        load_resident_layers=lambda dit_path: offloader,
+        offload_resident_layers=deactivate,
+    )
     context: dict = {}
-    _run_file_backed_pass(pipeline, request_context=context)
-    _run_file_backed_pass(pipeline, seed=6, request_context=context)
-    _run_file_backed_pass(pipeline, height=8, request_context=context)
-    _run_file_backed_pass(pipeline, request_context={})
+    _run_dlo_pass(pipeline, request_context=context)
+    _run_dlo_pass(pipeline, seed=6, request_context=context)
+    _run_dlo_pass(pipeline, height=8, request_context=context)
+    _run_dlo_pass(pipeline, request_context={})
     assert workspaces == [None, 1024, None, None]
 
 
-def test_file_backed_dlo_dispatch_runs_the_denoise_loop_without_adaptive_cache(mocker):
+@pytest.mark.parametrize("cached", [True, False])
+def test_rank_local_dlo_dispatch_uses_the_controller_step_cache(mocker, cached):
     model = _SegmentMeanModel()
     pipeline = _step_pipeline(model)
     pipeline._cache_dit_runtime.refresh = mocker.Mock()
-    pipeline._file_backed_offload = True
+    cache = mocker.Mock()
+    cache.cache.workspace = 1024
     controller = mocker.Mock()
+    controller.load_resident_layers.return_value = cache if cached else None
     pipeline._dlo_residency_controller = controller
     context: dict = {}
 
-    _run_file_backed_pass(pipeline, request_context=context)
+    _run_dlo_pass(pipeline, request_context=context)
 
-    controller.load_resident_layers.assert_called_once()
+    controller.load_resident_layers.assert_called_once_with("transformer")
     controller.offload_resident_layers.assert_called_once()
-    assert "dit_workspace_bytes" not in context
+    if cached:
+        assert cache.begin_step.call_args_list == [mocker.call(i, 3 - i, workspace=None) for i in range(3)]
+        assert list(context["dit_workspace_bytes"].values()) == [1024]
+    else:
+        assert "dit_workspace_bytes" not in context
     assert len(model.calls) == 5
 
 

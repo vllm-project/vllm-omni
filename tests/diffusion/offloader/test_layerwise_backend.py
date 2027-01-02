@@ -686,6 +686,74 @@ class TestLayerwiseComponentConfig:
         plan = OffloadPlan(encoder_component_types={"mllm": "text_encoder"})
         assert config.offloads_encoder("mllm", plan)
 
+    def test_explicit_checkpoint_read_backend_selects_rank_local_dlo(self):
+        from vllm_omni.diffusion.offloader.config import CheckpointReadBackend, resolve_offload
+
+        for backend in CheckpointReadBackend:
+            config = _offload_od_config(
+                diffusion_offload_config={
+                    "mode": "layer",
+                    "components": ["dit", "text_encoder"],
+                    "checkpoint_read_backend": backend.value,
+                }
+            )
+            resolved = resolve_offload(config)
+            assert resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+            assert not resolved.any_allgather
+            assert resolved.checkpoint_read_backend is backend
+
+    @pytest.mark.parametrize(
+        "parallel_config, expected",
+        [
+            (SimpleNamespace(world_size=1), "direct_io"),
+            (SimpleNamespace(world_size=2), "mmap"),
+            (SimpleNamespace(world_size=1, use_hsdp=True), "mmap"),
+            (SimpleNamespace(world_size=1, tensor_parallel_size=2), "mmap"),
+        ],
+    )
+    def test_rank_local_dlo_checkpoint_read_backend_default(self, parallel_config, expected):
+        from vllm_omni.diffusion.offloader.config import resolve_offload
+
+        config = _offload_od_config(
+            enable_distributed_layerwise_offload=True,
+            dlo_use_allgather=False,
+            parallel_config=parallel_config,
+        )
+        assert resolve_offload(config).checkpoint_read_backend.value == expected
+
+    @pytest.mark.parametrize(
+        "overrides, message",
+        [
+            ({"mode": "module"}, "requires mode='layer'"),
+            ({"checkpoint_read_backend": "other"}, "Unknown checkpoint_read_backend"),
+            ({"layer_options": {"dit": {"weight_transfer": "allgather"}}}, "requires rank-local"),
+        ],
+    )
+    def test_checkpoint_read_backend_invalid_combinations(self, overrides, message):
+        from vllm_omni.diffusion.offload_config import parse_diffusion_offload_config
+
+        config = {"mode": "layer", "components": ["dit"], "checkpoint_read_backend": "direct_io"}
+        with pytest.raises(ValueError, match=message):
+            parse_diffusion_offload_config(config | overrides)
+
+    @pytest.mark.parametrize(
+        "parallel_config",
+        [SimpleNamespace(world_size=2), SimpleNamespace(world_size=1, use_hsdp=True)],
+    )
+    def test_direct_checkpoint_requires_single_gpu_without_hsdp(self, parallel_config):
+        from vllm_omni.diffusion.offloader.config import resolve_offload
+
+        config = _offload_od_config(
+            diffusion_offload_config={
+                "mode": "layer",
+                "components": ["dit"],
+                "checkpoint_read_backend": "direct_io",
+            },
+            parallel_config=parallel_config,
+        )
+        with pytest.raises(ValueError, match="requires single-GPU rank-local DLO"):
+            resolve_offload(config)
+
     @pytest.mark.parametrize("component", ["image_encoder", "vae", "scheduler", "text-encoder"])
     def test_unknown_or_noncanonical_component_is_rejected(self, component):
         with pytest.raises(ValueError, match="Unknown diffusion offload component"):

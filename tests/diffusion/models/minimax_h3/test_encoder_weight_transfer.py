@@ -92,7 +92,6 @@ def encoder(mocker):
     obj.text_model = torch.nn.Module()
     obj.text_model.embed_tokens = torch.nn.Embedding(4, 2)
     obj.text_model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
-    obj.text_model.block_offloader = None
     return obj
 
 
@@ -146,10 +145,8 @@ def test_encoder_pinning_propagates_unrelated_errors(mocker, encoder):
         encoder.prepare_weight_offload(pin_memory=True)
 
 
-@pytest.mark.parametrize("block_offload", [False, True])
-def test_prepare_rejects_layer_offload(encoder, block_offload):
-    encoder._omni_layerwise_enabled = not block_offload
-    encoder.text_model.block_offloader = object() if block_offload else None
+def test_prepare_rejects_layer_offload(encoder):
+    encoder._omni_layerwise_enabled = True
     with pytest.raises(RuntimeError, match="requires whole-component offload"):
         encoder.prepare_weight_offload(pin_memory=False)
 

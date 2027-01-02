@@ -15,7 +15,6 @@ rejected.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -62,13 +61,10 @@ class PImageOSSQwen3VLTextModel(MiniMaxH3Qwen3VLTextModel):
         hidden_states = inputs_embeds
         captured = {0: hidden_states}
         position_embeddings = self.rotary_emb(hidden_states, positions)
-        offloader = self.block_offloader
-        with offloader.run() if offloader is not None else nullcontext():
-            for layer_idx, decoder_layer in enumerate(self.layers):
-                with offloader.layer(layer_idx) if offloader is not None else nullcontext(decoder_layer) as layer:
-                    hidden_states = layer(hidden_states, position_embeddings=position_embeddings)
-                if layer_idx + 1 in wanted:
-                    captured[layer_idx + 1] = hidden_states
+        for layer_idx, decoder_layer in enumerate(self.layers):
+            hidden_states = decoder_layer(hidden_states, position_embeddings=position_embeddings)
+            if layer_idx + 1 in wanted:
+                captured[layer_idx + 1] = hidden_states
         captured[self.num_layers] = self.norm(hidden_states)
         return [captured[index] for index in self.hidden_state_indices]
 

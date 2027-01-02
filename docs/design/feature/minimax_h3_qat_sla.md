@@ -235,7 +235,7 @@ raise SystemExit(pytest.main([
     "tests/diffusion/models/minimax_h3/test_streaming_decoder_residency.py",
     "tests/diffusion/models/minimax_h3/test_minimax_h3_quantization.py",
     "tests/diffusion/models/minimax_h3/test_minimax_h3_contract.py::test_pipeline_loads_task_selected_components_with_encoder_ownership",
-    "tests/diffusion/models/minimax_h3/test_file_backed_offload.py",
+    "tests/diffusion/models/minimax_h3/test_minimax_h3_dlo_loading.py",
     "tests/diffusion/models/wan2_2/test_create_transformer_quant.py",
     "tests/diffusion/lora/test_lora_manager.py",
     "tests/diffusion/lora/test_merged_manager.py",

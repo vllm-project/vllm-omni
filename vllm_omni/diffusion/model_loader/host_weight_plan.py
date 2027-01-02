@@ -19,6 +19,11 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.model_loader.checkpoint_adapters import (
     get_direct_mmap_adapter,
 )
+from vllm_omni.diffusion.model_loader.direct_io import (
+    SAFETENSORS_DTYPES,
+    DirectCheckpointReader,
+    UnsupportedCheckpointDtypeError,
+)
 
 logger = init_logger(__name__)
 
@@ -64,6 +69,7 @@ class HostWeightPlan:
     bindings: dict[str, TensorBinding | FusedTensorBinding]
     planned_source_prefixes: frozenset[str] = frozenset()
     lease_carrier: HostWeightLeaseCarrier | None = None
+    checkpoint_read_backend: str = "mmap"
 
 
 @dataclass(frozen=True)
@@ -76,26 +82,6 @@ class HostWeightPlanResult:
 
 class _PlanIncompatibleError(RuntimeError):
     pass
-
-
-_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
-    "BOOL": torch.bool,
-    "U8": torch.uint8,
-    "I8": torch.int8,
-    "I16": torch.int16,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "F16": torch.float16,
-    "BF16": torch.bfloat16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-}
-for _safe_name, _torch_name in (
-    ("F8_E4M3", "float8_e4m3fn"),
-    ("F8_E5M2", "float8_e5m2"),
-):
-    if (_dtype := getattr(torch, _torch_name, None)) is not None:
-        _SAFETENSORS_DTYPES[_safe_name] = _dtype
 
 
 def has_online_quantization(model: nn.Module) -> bool:
@@ -142,12 +128,50 @@ def _record_binding(
     entries.append(candidate)
 
 
+def _checkpoint_keys(file_path: str, direct_reader: DirectCheckpointReader | None) -> tuple[str, ...]:
+    if direct_reader is not None:
+        try:
+            return direct_reader.keys(file_path)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Direct checkpoint metadata preflight failed for {file_path}: {exc}") from exc
+    with safe_open(file_path, framework="pt", device="cpu") as handle:
+        return tuple(handle.keys())
+
+
+def _checkpoint_metadata(
+    file_path: str, keys: Sequence[str], direct_reader: DirectCheckpointReader | None
+) -> dict[str, tuple[tuple[int, ...], torch.dtype | None, str]]:
+    metadata = {}
+    if direct_reader is not None:
+        available = set(_checkpoint_keys(file_path, direct_reader))
+        try:
+            for key in keys:
+                if key in available:
+                    source = direct_reader.source(file_path, key)
+                    metadata[key] = (tuple(source.shape), source.dtype, str(source.dtype))
+        except UnsupportedCheckpointDtypeError as exc:
+            raise _PlanIncompatibleError(str(exc)) from exc
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Direct checkpoint metadata preflight failed for {file_path}: {exc}") from exc
+        return metadata
+
+    with safe_open(file_path, framework="pt", device="cpu") as handle:
+        available = set(handle.keys())
+        for key in keys:
+            if key in available:
+                mmap_slice = handle.get_slice(key)
+                dtype_name = mmap_slice.get_dtype()
+                metadata[key] = (tuple(mmap_slice.get_shape()), SAFETENSORS_DTYPES.get(dtype_name), dtype_name)
+    return metadata
+
+
 def _add_safetensors_source(
     checkpoint_dir: str,
     prefix: str,
     remap_fn: Callable[[str], str | None] | None,
     model_to_ckpt: _SourceBindings,
     allow_patterns: Sequence[str] | None = None,
+    direct_reader: DirectCheckpointReader | None = None,
 ) -> int:
     indexed_keys = 0
     # Like the ordinary loader, explicit patterns replace index discovery so
@@ -181,13 +205,12 @@ def _add_safetensors_source(
     for filename in filenames:
         if not filename.endswith(".safetensors"):
             raise _PlanIncompatibleError(f"direct checkpoint loading requires safetensors files, got {filename}")
-        with safe_open(filename, framework="pt", device="cpu") as handle:
-            for checkpoint_key in handle.keys():
-                source_name = prefix + checkpoint_key
-                model_name = remap_fn(source_name) if remap_fn is not None else source_name
-                if model_name is not None:
-                    _record_binding(model_to_ckpt, model_name, checkpoint_key, filename)
-                indexed_keys += 1
+        for checkpoint_key in _checkpoint_keys(filename, direct_reader):
+            source_name = prefix + checkpoint_key
+            model_name = remap_fn(source_name) if remap_fn is not None else source_name
+            if model_name is not None:
+                _record_binding(model_to_ckpt, model_name, checkpoint_key, filename)
+            indexed_keys += 1
     return indexed_keys
 
 
@@ -210,6 +233,7 @@ def build_checkpoint_source_plan(
     model_path: str | None,
     use_pipeline_key_remap: bool = True,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    direct_reader: DirectCheckpointReader | None = None,
 ) -> tuple[frozenset[str], tuple[tuple[int | None, _SourceBindings], ...]]:
     """Plan checkpoint entries before validating their final runtime layouts.
 
@@ -241,6 +265,7 @@ def build_checkpoint_source_plan(
             _remap_for_prefix(prefix, remap_fn, component_remaps),
             bindings,
             allow_patterns,
+            direct_reader,
         )
         source_maps.append((index, bindings))
 
@@ -275,6 +300,7 @@ def build_checkpoint_source_plan(
                 "",
                 _remap_for_prefix("", remap_fn, component_remaps),
                 legacy_bindings,
+                direct_reader=direct_reader,
             )
         source_maps.append((None, legacy_bindings))
 
@@ -329,6 +355,7 @@ def _planned_source_prefixes(
 def _validate_source_metadata(
     required: dict[str, torch.Tensor],
     bindings: dict[str, TensorBinding | FusedTensorBinding],
+    direct_reader: DirectCheckpointReader | None = None,
 ) -> None:
     fused: dict[str, tuple[torch.Tensor, FusedTensorBinding]] = {}
     by_file: dict[str, list[tuple[str, torch.Tensor, TensorBinding]]] = {}
@@ -342,57 +369,51 @@ def _validate_source_metadata(
     for file_path, entries in by_file.items():
         if not os.path.isfile(file_path):
             raise _PlanIncompatibleError(f"checkpoint file does not exist: {file_path}")
-        with safe_open(file_path, framework="pt", device="cpu") as handle:
-            available = set(handle.keys())
-            for runtime_name, target, binding in entries:
-                if binding.checkpoint_key not in available:
-                    raise _PlanIncompatibleError(
-                        f"checkpoint key {binding.checkpoint_key!r} for {runtime_name!r} is missing from {file_path}"
-                    )
-                source = handle.get_slice(binding.checkpoint_key)
-                source_shape = tuple(source.get_shape())
-                source_dtype = _SAFETENSORS_DTYPES.get(source.get_dtype())
-                if source_dtype is None:
-                    raise _PlanIncompatibleError(
-                        f"dtype mismatch for {runtime_name!r}: checkpoint={source.get_dtype()}, runtime={target.dtype}"
-                    )
+        metadata = _checkpoint_metadata(file_path, [binding.checkpoint_key for _, _, binding in entries], direct_reader)
+        for runtime_name, target, binding in entries:
+            if binding.checkpoint_key not in metadata:
+                raise _PlanIncompatibleError(
+                    f"checkpoint key {binding.checkpoint_key!r} for {runtime_name!r} is missing from {file_path}"
+                )
+            source_shape, source_dtype, source_dtype_name = metadata[binding.checkpoint_key]
+            if source_dtype is None:
+                raise _PlanIncompatibleError(
+                    f"dtype mismatch for {runtime_name!r}: checkpoint={source_dtype_name}, runtime={target.dtype}"
+                )
 
-                runtime_shape = source_shape
-                runtime_dtype = source_dtype
-                if binding.transform is not None:
-                    # Adapter transforms can map full checkpoint tensors to a
-                    # rank-local runtime shape. Validate that contract without
-                    # materializing the source tensor during preflight.
-                    try:
-                        transformed = binding.transform(
-                            torch.empty(
-                                source_shape,
-                                dtype=source_dtype,
-                                device="meta",
-                            )
+            runtime_shape = source_shape
+            runtime_dtype = source_dtype
+            if binding.transform is not None:
+                try:
+                    transformed = binding.transform(
+                        torch.empty(
+                            source_shape,
+                            dtype=source_dtype,
+                            device="meta",
                         )
-                    except (NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
-                        raise _PlanIncompatibleError(
-                            f"checkpoint transform for {runtime_name!r} cannot be validated on tensor metadata: {exc}"
-                        ) from exc
-                    if not isinstance(transformed, torch.Tensor):
-                        raise _PlanIncompatibleError(
-                            f"checkpoint transform for {runtime_name!r} returned {type(transformed).__name__}, "
-                            "expected torch.Tensor"
-                        )
-                    runtime_shape = tuple(transformed.shape)
-                    runtime_dtype = transformed.dtype
+                    )
+                except (NotImplementedError, RuntimeError, TypeError, ValueError) as exc:
+                    raise _PlanIncompatibleError(
+                        f"checkpoint transform for {runtime_name!r} cannot be validated on tensor metadata: {exc}"
+                    ) from exc
+                if not isinstance(transformed, torch.Tensor):
+                    raise _PlanIncompatibleError(
+                        f"checkpoint transform for {runtime_name!r} returned {type(transformed).__name__}, "
+                        "expected torch.Tensor"
+                    )
+                runtime_shape = tuple(transformed.shape)
+                runtime_dtype = transformed.dtype
 
-                if runtime_shape != tuple(target.shape):
-                    raise _PlanIncompatibleError(
-                        f"shape mismatch for {runtime_name!r}: checkpoint={source_shape}, "
-                        f"transformed={runtime_shape}, runtime={tuple(target.shape)}"
-                    )
-                if runtime_dtype != target.dtype:
-                    raise _PlanIncompatibleError(
-                        f"dtype mismatch for {runtime_name!r}: checkpoint={source.get_dtype()}, "
-                        f"transformed={runtime_dtype}, runtime={target.dtype}"
-                    )
+            if runtime_shape != tuple(target.shape):
+                raise _PlanIncompatibleError(
+                    f"shape mismatch for {runtime_name!r}: checkpoint={source_shape}, "
+                    f"transformed={runtime_shape}, runtime={tuple(target.shape)}"
+                )
+            if runtime_dtype != target.dtype:
+                raise _PlanIncompatibleError(
+                    f"dtype mismatch for {runtime_name!r}: checkpoint={source_dtype_name}, "
+                    f"transformed={runtime_dtype}, runtime={target.dtype}"
+                )
 
     fused_sources: dict[str, dict[str, list[str]]] = {}
     for runtime_name, (_target, binding) in fused.items():
@@ -405,25 +426,21 @@ def _validate_source_metadata(
     for file_path, keys in fused_sources.items():
         if not os.path.isfile(file_path):
             raise _PlanIncompatibleError(f"checkpoint file does not exist: {file_path}")
-        with safe_open(file_path, framework="pt", device="cpu") as handle:
-            available = set(handle.keys())
-            for checkpoint_key, runtime_names in keys.items():
-                if checkpoint_key not in available:
-                    raise _PlanIncompatibleError(
-                        f"checkpoint key {checkpoint_key!r} for fused tensor "
-                        f"{runtime_names[0]!r} is missing from {file_path}"
-                    )
-                source = handle.get_slice(checkpoint_key)
-                source_dtype = _SAFETENSORS_DTYPES.get(source.get_dtype())
-                if source_dtype is None:
-                    first_target = fused[runtime_names[0]][0]
-                    raise _PlanIncompatibleError(
-                        f"dtype mismatch for fused tensor {runtime_names[0]!r}: "
-                        f"checkpoint={source.get_dtype()}, runtime={first_target.dtype}"
-                    )
-                fused_slices[(file_path, checkpoint_key)] = torch.empty(
-                    tuple(source.get_shape()), dtype=source_dtype, device="meta"
+        metadata = _checkpoint_metadata(file_path, list(keys), direct_reader)
+        for checkpoint_key, runtime_names in keys.items():
+            if checkpoint_key not in metadata:
+                raise _PlanIncompatibleError(
+                    f"checkpoint key {checkpoint_key!r} for fused tensor "
+                    f"{runtime_names[0]!r} is missing from {file_path}"
                 )
+            source_shape, source_dtype, source_dtype_name = metadata[checkpoint_key]
+            if source_dtype is None:
+                first_target = fused[runtime_names[0]][0]
+                raise _PlanIncompatibleError(
+                    f"dtype mismatch for fused tensor {runtime_names[0]!r}: "
+                    f"checkpoint={source_dtype_name}, runtime={first_target.dtype}"
+                )
+            fused_slices[(file_path, checkpoint_key)] = torch.empty(source_shape, dtype=source_dtype, device="meta")
 
     for runtime_name, (target, binding) in fused.items():
         slices: list[torch.Tensor] = [
@@ -481,6 +498,7 @@ def build_checkpoint_binding_plan(
     has_distilled_lora: bool = False,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
     selected_sources: Mapping[str, tuple[str, str]] | None = None,
+    checkpoint_read_backend: str = "mmap",
 ) -> HostWeightPlanResult:
     """Build validated HSDP bindings, optionally from Reader-selected canonical metadata.
 
@@ -501,6 +519,7 @@ def build_checkpoint_binding_plan(
 
     adapter = get_direct_mmap_adapter(pipeline)
     component_modules = tuple(dit_modules) + tuple(encoder_modules)
+    direct_reader = DirectCheckpointReader() if checkpoint_read_backend == "direct_io" else None
 
     try:
         if selected_sources is None:
@@ -511,6 +530,7 @@ def build_checkpoint_binding_plan(
                 model_path=model_path,
                 use_pipeline_key_remap=use_pipeline_key_remap,
                 encoder_modules=encoder_modules,
+                direct_reader=direct_reader,
             )
             model_to_ckpt: _SourceBindings = {}
             for _, bindings_for_source in source_maps:
@@ -572,7 +592,7 @@ def build_checkpoint_binding_plan(
                 f"multiple checkpoint entries map to runtime tensor {runtime_name!r}: {entries[0]!r} and {entries[1]!r}"
             )
 
-        _validate_source_metadata(required, bindings)
+        _validate_source_metadata(required, bindings, direct_reader)
     except (OSError, ValueError, _PlanIncompatibleError) as exc:
         if not (encoder_modules and dit_modules):
             return HostWeightPlanResult(None, str(exc))
@@ -597,6 +617,7 @@ def build_checkpoint_binding_plan(
             use_pipeline_key_remap=use_pipeline_key_remap,
             has_distilled_lora=has_distilled_lora,
             selected_sources=selected_sources,
+            checkpoint_read_backend=checkpoint_read_backend,
         )
         if dit_only.plan is None:
             return dit_only
@@ -604,12 +625,16 @@ def build_checkpoint_binding_plan(
             dit_only.plan,
             f"text encoder(s) {encoder_paths} cannot join the checkpoint-mmap plan: {exc}",
         )
+    finally:
+        if direct_reader is not None:
+            direct_reader.close()
 
     return HostWeightPlanResult(
         HostWeightPlan(
             backing_kind="checkpoint_mmap",
             bindings=bindings,
             planned_source_prefixes=planned_source_prefixes,
+            checkpoint_read_backend=checkpoint_read_backend,
         )
     )
 
@@ -676,6 +701,7 @@ def build_checkpoint_mmap_plan(
     online_quantization: bool,
     has_distilled_lora: bool = False,
     encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+    checkpoint_read_backend: str = "mmap",
 ) -> HostWeightPlanResult:
     """Build the DLO mmap plan without changing its HSDP eligibility."""
     if use_hsdp:
@@ -690,6 +716,7 @@ def build_checkpoint_mmap_plan(
         use_pipeline_key_remap=False,
         has_distilled_lora=has_distilled_lora,
         encoder_modules=encoder_modules,
+        checkpoint_read_backend=checkpoint_read_backend,
     )
 
 

@@ -3,6 +3,7 @@
 import contextlib
 import dataclasses
 import fnmatch
+import gc
 import glob
 import inspect
 import json
@@ -61,6 +62,7 @@ from vllm_omni.diffusion.offloader.component_utils import encoder_component_type
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
+    CheckpointReadBackend,
     OffloadStrategy,
     resolve_offload,
     validate_disk_backing,
@@ -315,6 +317,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         weight_iterator_factory: Callable[[], Iterable[tuple[str, torch.Tensor]]] | None = None
         """Optional streaming reader yielding unprefixed names; bypasses default prep and DLO mmap."""
+
+        cpu_fallback_factory: Callable[[], nn.Module] | None = None
 
         _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
             default=None, init=False, repr=False, compare=False
@@ -936,6 +940,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         shared_group = self._get_shared_weight_group()
         if shared_group is not None:
+            resolved_offload = resolve_offload(self.od_config)
+            if (
+                resolved_offload.public is not None
+                and resolved_offload.public.checkpoint_read_backend is CheckpointReadBackend.DIRECT_IO
+            ):
+                raise ValueError("Direct checkpoint loading does not support shared-backbone loading")
             if weight_sharing_backend is None:
                 raise ValueError("shared-backbone loading requires a runner-owned weight-sharing backend")
             return self._load_model_with_shared_backbone(
@@ -945,6 +955,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         skipped_pipeline_load = False
         with set_default_torch_dtype(self.od_config.dtype):
             if self.parallel_config.use_hsdp:
+                resolve_offload(self.od_config)
                 model = self._load_model_with_hsdp(
                     target_device=device,
                     load_format=load_format,
@@ -963,6 +974,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
                 resolved_offload = resolve_offload(self.od_config)
+                explicit_direct_io = (
+                    resolved_offload.public is not None
+                    and resolved_offload.public.checkpoint_read_backend is CheckpointReadBackend.DIRECT_IO
+                )
                 startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
                 distributed_offload = resolved_offload.strategy in (
                     OffloadStrategy.DISTRIBUTED_LAYER_WISE,
@@ -1107,15 +1122,49 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
                             has_distilled_lora=has_distilled_lora,
                             encoder_modules=encoder_mmap_modules,
+                            checkpoint_read_backend=resolved_offload.checkpoint_read_backend.value,
                         )
                         self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
+                if explicit_direct_io:
+                    selected_by_role = {
+                        DIT_COMPONENT: modules.dit_names,
+                        TEXT_ENCODER_COMPONENT: [
+                            name
+                            for name in modules.encoder_names
+                            if encoder_component_type(name, plan) == TEXT_ENCODER_COMPONENT
+                        ],
+                    }
+                    missing = [
+                        name
+                        for role in sorted(resolved_offload.components)
+                        for name in selected_by_role[role] or [role]
+                        if host_weight_plan is None
+                        or not any(binding.startswith(f"{name}.") for binding in host_weight_plan.bindings)
+                    ]
+                    if (
+                        missing
+                        or host_weight_plan is None
+                        or host_weight_plan.checkpoint_read_backend != CheckpointReadBackend.DIRECT_IO.value
+                    ):
+                        reason = getattr(plan_result, "fallback_reason", None) or "no compatible checkpoint plan"
+                        raise RuntimeError(
+                            f"Direct checkpoint loading requires bindings for every selected DLO component: "
+                            f"{missing}; {reason}"
+                        )
 
                 if host_weight_plan is not None:
                     stranded = _meta_components_outside_plan(
                         host_weight_plan, (*dit_mmap_modules, *encoder_mmap_modules)
                     )
+                    if stranded:
+                        for source in weight_sources:
+                            name = source.prefix.removesuffix(".")
+                            if name in stranded and source.cpu_fallback_factory is not None:
+                                with torch.device("cpu"):
+                                    model.set_submodule(name, source.cpu_fallback_factory())
+                                stranded.remove(name)
                     if stranded:
                         raise RuntimeError(
                             "DLO checkpoint-mmap planning left meta tensors in component(s) "
@@ -1125,9 +1174,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             f"{getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
                         )
                     logger.info(
-                        "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
+                        "DLO host-weight plan active (%s, %s, read=%s): skipping ordinary materialization for %s",
                         _host_weight_plan_transfer(dit_uses_allgather, dlo_group_size),
                         host_weight_plan.backing_kind,
+                        host_weight_plan.checkpoint_read_backend,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
                     if host_weight_plan.backing_kind != "host_weight_runtime":
@@ -1171,6 +1221,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             "DLO direct checkpoint mmap unavailable; using ordinary loader: %s",
                             plan_result.fallback_reason,
                         )
+                        if getattr(model, "_requires_checkpoint_mmap", False):
+                            del model, modules, dit_mmap_modules, encoder_mmap_modules
+                            del selected_encoders, allgather_modules
+                            gc.collect()
+                            model = self._init_from_load_format(
+                                load_format, torch.device("cpu"), custom_pipeline_name, force_canonical_load=True
+                            )
                         meta_tensors = [name for name, parameter in model.named_parameters() if parameter.is_meta]
                         if meta_tensors and not has_online_quantization(model):
                             raise RuntimeError(
@@ -1695,8 +1752,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         custom_pipeline_name: str | type[nn.Module] | None = None,
         is_hsdp: bool = False,
         backbone_meta: bool = False,
+        force_canonical_load: bool = False,
     ) -> nn.Module:
         """Initialize the model from a specified load format."""
+        model_init_kwargs: dict[str, Any] = {"force_canonical_load": True} if force_canonical_load else {}
         if load_format == "custom_pipeline":
             # NOTE: Custom pipelines call HuggingFace `from_pretrained(...).to(device)`
             # internally. If we construct them under `with target_device:` (CUDA),
@@ -1712,12 +1771,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # tracked by CuMemAllocator.
             model_cls = _resolve_custom_pipeline_cls(custom_pipeline_name)
             with set_current_diffusion_config(self.od_config):
-                kwargs = (
-                    {"checkpoint_loader": self}
-                    if "checkpoint_loader" in inspect.signature(model_cls).parameters
-                    else {}
-                )
-                model = model_cls(od_config=self.od_config, **kwargs)
+                if "checkpoint_loader" in inspect.signature(model_cls).parameters:
+                    model_init_kwargs["checkpoint_loader"] = self
+                model = model_cls(od_config=self.od_config, **model_init_kwargs)
             # HSDP normally defers GPU placement to apply_hsdp_to_model to keep peak
             # load-time memory on CPU. Online quantization (e.g. fp8) runs CUDA-only
             # kernels inside load_weights via the layerwise loader, so when a quant
@@ -1731,8 +1787,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             device_ctx = contextlib.nullcontext() if hsdp_defer_to_cpu else target_device
             with device_ctx:
                 if load_format == "default":
-                    model_init_kwargs = {"backbone_meta": True} if backbone_meta else None
-                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs, loader=self)
+                    if backbone_meta:
+                        model_init_kwargs["backbone_meta"] = True
+                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs or None, loader=self)
                 elif load_format == "diffusers":
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:

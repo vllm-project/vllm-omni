@@ -58,7 +58,13 @@ def test_no_allgather_example_selects_distributed_backend():
     assert config.chunk_size_bytes == 64 * 1024 * 1024
 
 
-def test_encoder_non_block_children_use_one_shared_snapshot_stager(monkeypatch, mocker):
+@pytest.mark.parametrize(
+    ("pin_memory", "rank_local_mmap", "pin_snapshot"),
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_encoder_non_block_children_use_one_shared_snapshot_stager(
+    monkeypatch, mocker, pin_memory, rank_local_mmap, pin_snapshot
+):
     from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
 
     class VisionStack(torch.nn.Module):
@@ -70,7 +76,6 @@ def test_encoder_non_block_children_use_one_shared_snapshot_stager(monkeypatch, 
     class TextStack(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.block_offloader = None
             self.embed_tokens = torch.nn.Embedding(4, 2)
             self.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)])
 
@@ -79,8 +84,7 @@ def test_encoder_non_block_children_use_one_shared_snapshot_stager(monkeypatch, 
     encoder.device_target = torch.device("cpu")
     encoder.vision = VisionStack()
     encoder.text_model = TextStack()
-    hook = mocker.Mock()
-    hook.pin_memory = False
+    hook = mocker.Mock(pin_memory=pin_memory, rank_local_mmap=rank_local_mmap)
     encoder._omni_layerwise_hooks = [hook]
     encoder._omni_layerwise_enabled = True
     cache = mocker.Mock()
@@ -95,7 +99,7 @@ def test_encoder_non_block_children_use_one_shared_snapshot_stager(monkeypatch, 
     stager_cls.assert_called_once_with(
         [encoder.vision.patch_embed, encoder.text_model.embed_tokens],
         torch.device("cpu"),
-        pin_memory=False,
+        pin_memory=pin_snapshot,
         cache_retention=cache,
     )
     stager.load.assert_called_once_with()

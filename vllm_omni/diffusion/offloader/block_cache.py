@@ -95,7 +95,7 @@ class BlockCache:
         self.workspace = workspace
         self._peak_gpu_bytes = max(self._peak_gpu_bytes, gpu_bytes)
         reusable = min(peak - live, reserved - live, workspace + self._peak_gpu_bytes - gpu_bytes)
-        ram = ram_bytes + available - _GIB
+        ram = ram_bytes + available - 4 * _GIB
         gpu = gpu_bytes + _device_headroom(self.device, reserved) - 2 * _GIB
         return max(0, ram), max(0, gpu - (workspace - reusable))
 
