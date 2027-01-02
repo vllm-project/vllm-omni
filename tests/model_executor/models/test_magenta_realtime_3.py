@@ -21,7 +21,7 @@ from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntime
 from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
 from vllm_omni.model_executor.models.magenta_realtime_3 import model_state, mrt3
 from vllm_omni.model_executor.models.magenta_realtime_3.codec import Conv, StreamingSpectroStream
-from vllm_omni.model_executor.models.magenta_realtime_3.depthformer import Attention, Depthformer, draw, rotate
+from vllm_omni.model_executor.models.magenta_realtime_3.depthformer import Attention, Depthformer, draw, rms, rotate
 from vllm_omni.model_executor.models.magenta_realtime_3.duplex import plugin as plugin_module
 from vllm_omni.model_executor.models.magenta_realtime_3.duplex.plugin import MagentaRealtime3DuplexPlugin
 from vllm_omni.model_executor.models.magenta_realtime_3.model_state import MagentaRT3ModelState
@@ -65,8 +65,9 @@ def test_strict_loading_and_square_projection_layout():
         weights.load([("params/q", q.half())])
 
 
-def test_ring_wrap_reorder_and_distance_decay():
-    weights = Weights(torch.float32)
+@pytest.mark.parametrize("dtype, tolerance", [(torch.float32, {}), (torch.bfloat16, {"rtol": 0.02, "atol": 0.02})])
+def test_ring_wrap_reorder_and_distance_decay(dtype, tolerance):
+    weights = Weights(dtype)
     attn = Attention(weights, "x", 4, 1, 2)
     attn.pre.fill_(1)
     attn.post.fill_(1)
@@ -78,7 +79,7 @@ def test_ring_wrap_reorder_and_distance_decay():
     for t in range(55):
         slots = torch.tensor([1, 0] if t % 2 else [0, 1]) if t > 1 else torch.tensor([0])
         pos = torch.tensor([len(history[i]) for i in slots])
-        x = torch.randn(len(slots), 4, generator=generator)
+        x = torch.randn(len(slots), 4, generator=generator).to(dtype)
         angle = pos[:, None, None] * torch.tensor([1.0, 0.01])
         age = (pos[:, None] - torch.arange(51)) % 51
         actual = attn.step(
@@ -92,18 +93,36 @@ def test_ring_wrap_reorder_and_distance_decay():
         )
         for i, slot in enumerate(slots):
             h = history[slot]
-            h.append(x[i])
+            h.append(x[i].float())
             values = F.rms_norm(torch.stack(h[-51:]), (4,), eps=1e-6)
             theta = torch.arange(len(h) - len(values), len(h))[:, None] * torch.tensor([1.0, 0.01])
             keys = rotate(values, theta.cos(), theta.sin())
             scores = keys @ keys[-1] / 2
             prob = torch.cat([torch.tensor([0.3]), scores]).softmax(0)[1:]
             prob *= (0.001 + 0.9 ** torch.arange(len(values)).flip(0)).clamp_max(1)
-            expected = x[i] + F.rms_norm(prob @ values, (4,), eps=1e-6)
-            torch.testing.assert_close(actual[i], expected)
+            expected = h[-1] + F.rms_norm(prob @ values, (4,), eps=1e-6)
+            assert actual.dtype == dtype
+            torch.testing.assert_close(actual[i].float(), expected, **tolerance)
     torch.testing.assert_close(
         rotate(torch.arange(4.0), torch.zeros(2), torch.ones(2)), torch.tensor([-2.0, -3.0, 0.0, 1.0])
     )
+
+
+def test_bf16_attention_rounds_once_after_distance_decay():
+    attn = Attention(Weights(torch.bfloat16), "x", 4, 1, 64)
+    attn.pre.fill_(1)
+    attn.post.fill_(1)
+    attn.in_proj.copy_(torch.eye(4).repeat(3, 1))
+    attn.out.copy_(torch.eye(4))
+    attn.sink.fill_(-1e9)
+    x = torch.randn(64, 4, generator=torch.Generator().manual_seed(19)).bfloat16()
+    first = torch.arange(51).expand(64, 51) == 0
+    angle = torch.zeros(64, 1, 2)
+    slots, index = torch.arange(64), torch.zeros(64, dtype=torch.long)
+    decay = torch.full((64, 51), 0.7)
+    actual = attn.step(x, angle.cos(), angle.sin(), slots=slots, index=index, visible=first, decay=decay)
+    context = (0.7 * attn.cache[:, 0, 1].float()).bfloat16()
+    torch.testing.assert_close(actual, x + rms(context.flatten(1), attn.post), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("up", [True, False])
@@ -163,8 +182,8 @@ def _config(**overrides):
     "options, message",
     [
         ({"duplex_max_sessions": 3}, "max_num_seqs"),
-        ({"dtype": torch.bfloat16}, "FP32"),
-        ({"quantization": "fp8"}, "FP32"),
+        ({"dtype": torch.float16}, "FP32 or BF16"),
+        ({"quantization": "fp8"}, "FP32 or BF16"),
         ({"hf_config": MagentaRealtime3Config(hidden_size=256)}, "hidden_size"),
     ],
 )
@@ -173,17 +192,23 @@ def test_worker_guards_before_allocation(options, message):
         MagentaRT3ForConditionalGeneration(vllm_config=_config(**options))
 
 
-def test_full_frame_geometry_and_state_ownership():
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_full_frame_geometry_and_state_ownership(dtype):
     with torch.device("meta"):
-        model = MagentaRT3ForConditionalGeneration(vllm_config=_config())
+        model = MagentaRT3ForConditionalGeneration(vllm_config=_config(dtype=dtype))
         assert len(model._weight_targets) == 510
         assert set(model.state_dict()) == set(dict(model.named_parameters()))
         model.codec.prepare()
         hidden, pcm = model._frame(
             torch.zeros(2, 2400, 2), torch.zeros(2, 18), torch.arange(2), torch.arange(2), torch.zeros(2, 12, 1024)
         )
-        assert hidden.shape == (2, 3072)
+        assert hidden.shape == (2, 3072) and hidden.dtype == dtype
         assert pcm.shape == (2, 1920, 2) and pcm.dtype == torch.int16
+        assert {spec.dtype for spec in model.model_local_kv_specs()} == {dtype}
+        assert model.lm.temporal[0].attn.cache.dtype == dtype
+        for name, (_, path, _, _) in model._weight_targets.items():
+            fp32 = any(part in name for part in ("soundstream/", "_norm/", "_ln/", "sink_scalars"))
+            assert model.get_parameter(path).dtype == (torch.float32 if fp32 else dtype), name
         buffers = dict(model.named_buffers())
         assert {
             "lm.encoder.0.attn.cache",

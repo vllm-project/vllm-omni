@@ -77,8 +77,8 @@ class Attention(nn.Module):
             scores = torch.cat((sink, scores), -1)
         probs = scores.softmax(-1)[..., -keys.shape[1] :].to(values.dtype)
         if decay is not None:
-            probs = (probs * decay[:, None]).to(values.dtype)
-        context = torch.einsum("bht,bthd->bhd", probs, values)
+            probs = probs * decay[:, None]
+        context = torch.einsum("bht,bthd->bhd", probs, values.to(probs.dtype)).to(values.dtype)
         return x + rms(F.linear(context.flatten(1), self.out), self.post)
 
 

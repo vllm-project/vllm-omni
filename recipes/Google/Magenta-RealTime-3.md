@@ -19,9 +19,13 @@ python -m vllm_omni.entrypoints.cli.main serve \
   --deploy-config vllm_omni/deploy/magenta_realtime_3.yaml
 ```
 
-The [official checkpoint](https://huggingface.co/google/magenta-realtime-3)
-is CC BY 4.0. MRT3 Base requires unquantized FP32 to preserve the JAX
-reference's RVQ decisions. Use a single CUDA GPU per replica. The deployment
+The [official checkpoint](https://huggingface.co/google/magenta-realtime-3) is
+CC BY 4.0. The deployment serves it in unquantized FP32, the precision in which
+its RVQ decisions were checked against the JAX reference. Add `--dtype bfloat16`
+to run the transformer stacks in BF16, the default compute precision of Google's
+JAX and MLX code. Normalization, attention softmax, the top-k cutoff and draw, and
+the codec stay in FP32. With concurrent sessions, expect different BF16 audio for
+the same `seed` from run to run. Use a single CUDA GPU per replica. The deployment
 admits four sessions by default. Eight sessions are a stress configuration:
 measure tail latency and playout stalls before increasing the limit. Adjust
 `max_sessions`, `max_num_seqs`, `ar_default_generation_min_batch_size` and
