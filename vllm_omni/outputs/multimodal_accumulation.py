@@ -38,8 +38,11 @@ def _is_chunk_metadata_key(key: str) -> bool:
     return key in CHUNK_METADATA_KEYS
 
 
+_PERSISTENT_SNAPSHOT_KEYS: frozenset[str] = frozenset({"meta.duplex_tools_enabled"})
+
+
 def _is_persistent_snapshot_key(key: str) -> bool:
-    return key.startswith("meta.") and key.endswith("_token_id")
+    return key in _PERSISTENT_SNAPSHOT_KEYS or (key.startswith("meta.") and key.endswith("_token_id"))
 
 
 def replace_snapshot_keys(
