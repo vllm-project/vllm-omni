@@ -578,13 +578,15 @@ def test_sync_dataset_env_preserves_seed_tts_hf_repo_id(monkeypatch):
     assert os.environ["VLLM_SEED_TTS_DATASET_PATH"] == "zhaochenyang20/seed-tts-eval"
 
 
-def test_resolve_seed_tts_root_downloads_only_requested_locale(monkeypatch, tmp_path: Path):
+@pytest.mark.parametrize("revision", [None, "pinned-revision"])
+def test_resolve_seed_tts_root_downloads_only_requested_locale(monkeypatch, tmp_path: Path, revision):
     downloaded_root = tmp_path / "seed_tts_cache"
     (downloaded_root / "zh" / "prompt-wavs").mkdir(parents=True)
     (downloaded_root / "zh" / "meta.lst").write_text("", encoding="utf-8")
     captured: dict[str, object] = {}
 
-    def fake_snapshot_download(*, repo_id, repo_type, allow_patterns):
+    def fake_snapshot_download(*, repo_id, repo_type, revision, allow_patterns):
+        captured["revision"] = revision
         captured["repo_id"] = repo_id
         captured["repo_type"] = repo_type
         captured["allow_patterns"] = allow_patterns
@@ -594,14 +596,16 @@ def test_resolve_seed_tts_root_downloads_only_requested_locale(monkeypatch, tmp_
 
     monkeypatch.setattr(repo_utils.hf_api(), "snapshot_download", fake_snapshot_download)
 
+    repo = "zhaochenyang20/seed-tts-eval"
     resolved = resolve_seed_tts_root(
-        "zhaochenyang20/seed-tts-eval",
+        f"{repo}@{revision}" if revision else repo,
         explicit_root=None,
         locale="zh",
     )
 
     assert resolved == downloaded_root.resolve()
-    assert captured["repo_id"] == "zhaochenyang20/seed-tts-eval"
+    assert captured["repo_id"] == repo
+    assert captured["revision"] == revision
     assert captured["repo_type"] == "dataset"
     assert captured["allow_patterns"] == ["zh/**"]
 

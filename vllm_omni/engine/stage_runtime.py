@@ -74,6 +74,7 @@ from vllm_omni.engine.stage_init_utils import (
     get_stage_connector_spec,
     inject_kv_stage_info,
     inject_omni_kv_connector_config,
+    is_cpu_diffusion_encode_replica,
     load_omni_transfer_config_for_model,
     parse_physical_device_ids,
     prepare_engine_environment,
@@ -672,6 +673,10 @@ class StageRuntime:
     def _mps_environment(self, devices: str | None, runtime_cfg: Any) -> dict[str, str]:
         if not self._mps_enabled(runtime_cfg):
             return {}
+        if current_omni_platform.is_ppu():
+            logger.warning("cuda_mps disabled: NVIDIA CUDA MPS is unavailable on SAIL PPU")
+            self._disable_cuda_mps(runtime_cfg)
+            return {}
         if not current_omni_platform.is_cuda() or devices is None or len(devices.split(",")) != 1:
             logger.warning("cuda_mps disabled: need exactly one explicit CUDA GPU, got %r", devices)
             self._disable_cuda_mps(runtime_cfg)
@@ -781,8 +786,20 @@ class StageRuntime:
         self.stage_metadata = [plan.metadata for plan in stage_plans]
 
     def _before_initialize_stage_replicas(self, stage_plans: Sequence[LogicalStageInitPlan]) -> None:
-        """Hook for runtimes that need infrastructure before replica init."""
-        return None
+        """Check all colocated stages before any replica starts."""
+        if self._external_stage_addresses is not None:
+            return
+        for plan in stage_plans:
+            if not plan.replicas or plan.metadata.stage_type == "diffusion":
+                continue
+            parallel_config = getattr(plan.stage_vllm_config, "parallel_config", None)
+            dp_size = getattr(parallel_config, "data_parallel_size", 1)
+            if dp_size > 1:
+                raise ValueError(
+                    f"LLM stage {plan.stage_id} has data_parallel_size={dp_size}. "
+                    "Colocated LLM stages require data_parallel_size=1. "
+                    "For independent replicas, set num_replicas or use axis: stage_replica in the strategy YAML."
+                )
 
     def _cleanup_after_initialize_failure(self) -> None:
         """Hook for runtimes that own extra infrastructure during init."""
@@ -1320,6 +1337,8 @@ class StageRuntime:
                 # cfg — mark both exempt explicitly. Only this exemption may
                 # skip the ledger: a LOCAL replica that resolves to None below
                 # fails admission (fail-closed in check_admission).
+                return ADMISSION_EXEMPT
+            if is_cpu_diffusion_encode_replica(replica):
                 return ADMISSION_EXEMPT
             resolved = self._resolve_replica_physical_devices(replica.metadata.stage_id, replica.metadata.runtime_cfg)
             parsed = parse_physical_device_ids(resolved)

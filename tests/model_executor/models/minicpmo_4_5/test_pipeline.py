@@ -168,7 +168,8 @@ class TestDeployTopology:
     def test_cuda_attention_backends_are_stage_scoped(self, filename: str, platform: str) -> None:
         deploy = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / filename), platform=platform)
         stages = {stage.stage_id: stage for stage in deploy.stages}
-        assert stages[0].attention_backend == ("TRITON_ATTN" if platform == "cuda" else None)
+        cuda_thinker_backend = "FLASH_ATTN" if filename == "minicpmo_4_5_turn.yaml" else "TRITON_ATTN"
+        assert stages[0].attention_backend == (cuda_thinker_backend if platform == "cuda" else None)
         cuda_flash_talker_profiles = {
             "minicpmo_4_5.yaml",
             "minicpmo_4_5_3gpu_stage1_replicas.yaml",
@@ -211,7 +212,8 @@ class TestDeployTopology:
                 "ar_prefill_admission_max_wait_ms": 100,
             }
         else:
-            assert ("additional_config" in stages[1].yaml_engine_args) is npu_replicas
+            inherits_npu_talker = platform == "npu" and filename != "minicpmo_4_5_8x4090.yaml"
+            assert ("additional_config" in stages[1].yaml_engine_args) is inherits_npu_talker
         assert "skip_mm_profiling" not in stages[0].yaml_engine_args
         assert stages[1].yaml_engine_args["skip_mm_profiling"] is True
         assert stages[2].yaml_engine_args["skip_mm_profiling"] is True

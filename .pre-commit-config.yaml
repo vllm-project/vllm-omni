@@ -22,12 +22,15 @@ repos:
         name: Check security (private keys)
       - id: debug-statements
       - id: end-of-file-fixer
-        # Preserve the checksum of the unmodified third-party ABCJS bundle.
-        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$
+        # Preserve the checksums of the unmodified third-party ABCJS bundle
+        # and MAGI-2 prompt templates.
+        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$|^\.agents/skills/magi2-prompt-writing/references/(t2v|i2v)\.md$
       - id: mixed-line-ending
         args: ["--fix=lf"]
       - id: trailing-whitespace
         args: ["--markdown-linebreak-ext=md"]
+        # Preserve the checksums of the unmodified MAGI-2 prompt templates.
+        exclude: ^\.agents/skills/magi2-prompt-writing/references/(t2v|i2v)\.md$
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.10
@@ -163,6 +166,13 @@ repos:
       files: \.(py|pyi|rs|proto|sh)$
       exclude: ^vllm_omni/diffusion/models/sam3d_body/sam_licensed/
 
+    - id: check-source-provenance
+      name: Check source provenance
+      entry: python tools/pre_commit/check_source_provenance.py
+      language: python
+      types: [python]
+      files: ^vllm_omni/
+
     - id: check-forbidden-imports
       name: Check forbidden imports
       entry: python tools/pre_commit/check_forbidden_imports.py
@@ -184,6 +194,14 @@ repos:
       language: python
       types: [python]
 
+    - id: check-runtime
+      name: Check new eager debug conversions and silent runtime failures
+      entry: python tools/pre_commit/check_runtime.py
+      language: python
+      types: [python]
+      files: ^vllm_omni/
+      require_serial: true
+
     - id: check-removed-config
       name: Check for removed serve flags and deprecated deploy settings
       entry: python tools/pre_commit/check_removed_config.py
@@ -197,6 +215,12 @@ repos:
       language: python
       files: ^\.buildkite/.*\.ya?ml$
       additional_dependencies: [pyyaml, check-jsonschema==0.38.0]
+
+    - id: check-environment-variables
+      name: Check reviewed environment-variable inventory
+      entry: python tools/pre_commit/check_environment_variables.py
+      language: python
+      files: ^(vllm_omni/.*\.py|docs/configuration/environment_variables\.md|tools/pre_commit/check_environment_variables\.py)$
 
     # Keep `suggestion` as the final hook. Run after autofix hooks so the
     # bypass/SKIP tip is not displaced.

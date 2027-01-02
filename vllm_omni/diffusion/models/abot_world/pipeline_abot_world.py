@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
-from transformers import AutoTokenizer, UMT5Config, UMT5EncoderModel
+from transformers import AutoTokenizer, UMT5EncoderModel
 from vllm.distributed import get_tensor_model_parallel_world_size
 
 from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
@@ -37,6 +37,8 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import retrieve_latents
+from vllm_omni.diffusion.models.wan2_2.taew2_2 import TAEW2Decoder
+from vllm_omni.diffusion.models.wan2_2.text_encoder import load_wan_umt5_encoder
 from vllm_omni.diffusion.offloader import sequential_offload_component
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, offload_enabled, resolve_offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
@@ -56,8 +58,8 @@ from .abot_world_transformer import (
     ABotWorldCausalTransformer3DModel,
 )
 from .actions import CAMERA_ACTION_SCRIPT_KEY, PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
-from .interaction import ABotCameraSession
-from .taew2_2 import TAEW2Decoder
+from .interaction import ABotCameraSession, ABotPromptSession, ABotSkillSession
+from .iris_text import IrisText
 
 if TYPE_CHECKING:
     from tqdm.std import tqdm as TqdmProgressBar
@@ -217,42 +219,6 @@ def _validate_local_model_files(model_path: str, *, vae_backend: str = "wan") ->
         missing.append("google/umt5-xxl/")
     if missing:
         raise FileNotFoundError("ABot-World checkpoint is incomplete; missing: " + ", ".join(missing))
-
-
-def _convert_wan_umt5_encoder_state_dict(
-    source: dict[str, torch.Tensor], *, num_layers: int
-) -> dict[str, torch.Tensor]:
-    """Convert the original Wan T5 encoder names to Transformers UMT5."""
-
-    converted: dict[str, torch.Tensor] = {
-        "shared.weight": source["token_embedding.weight"],
-        "encoder.embed_tokens.weight": source["token_embedding.weight"],
-        "encoder.final_layer_norm.weight": source["norm.weight"],
-    }
-    consumed = {"token_embedding.weight", "norm.weight"}
-    mappings = {
-        "norm1.weight": "layer.0.layer_norm.weight",
-        "attn.q.weight": "layer.0.SelfAttention.q.weight",
-        "attn.k.weight": "layer.0.SelfAttention.k.weight",
-        "attn.v.weight": "layer.0.SelfAttention.v.weight",
-        "attn.o.weight": "layer.0.SelfAttention.o.weight",
-        "pos_embedding.embedding.weight": "layer.0.SelfAttention.relative_attention_bias.weight",
-        "norm2.weight": "layer.1.layer_norm.weight",
-        "ffn.gate.0.weight": "layer.1.DenseReluDense.wi_0.weight",
-        "ffn.fc1.weight": "layer.1.DenseReluDense.wi_1.weight",
-        "ffn.fc2.weight": "layer.1.DenseReluDense.wo.weight",
-    }
-    for index in range(num_layers):
-        source_prefix = f"blocks.{index}"
-        target_prefix = f"encoder.block.{index}"
-        for source_suffix, target_suffix in mappings.items():
-            source_name = f"{source_prefix}.{source_suffix}"
-            converted[f"{target_prefix}.{target_suffix}"] = source[source_name]
-            consumed.add(source_name)
-    unexpected = set(source) - consumed
-    if unexpected:
-        raise KeyError(f"Unexpected keys in Wan UMT5 encoder checkpoint: {sorted(unexpected)[:10]}")
-    return converted
 
 
 def _positive_finite_flow_shift(value: object) -> float:
@@ -503,39 +469,7 @@ class ABotWorldCausalPipeline(
         )
 
     def _load_text_encoder(self, model: str, dtype: torch.dtype) -> UMT5EncoderModel:
-        encoder_pth = os.path.join(model, "models_t5_umt5-xxl-enc-bf16.pth")
-
-        # Match the original Wan UMT5-XXL encoder checkpoint exactly.
-        config = UMT5Config(
-            d_model=4096,
-            d_kv=64,
-            d_ff=10240,
-            num_layers=24,
-            num_decoder_layers=24,
-            num_heads=64,
-            relative_attention_num_buckets=32,
-            relative_attention_max_distance=128,
-            dropout_rate=0.1,
-            layer_norm_epsilon=1e-06,
-            feed_forward_proj="gated-gelu",
-            is_encoder_decoder=True,
-            pad_token_id=0,
-            eos_token_id=1,
-            vocab_size=256384,
-            tie_word_embeddings=False,
-            scalable_attention=True,
-        )
-
-        if not os.path.isfile(encoder_pth):
-            raise FileNotFoundError(f"UMT5 encoder checkpoint not found at {encoder_pth}")
-        source = torch.load(encoder_pth, map_location="cpu", weights_only=True)
-        if isinstance(source, dict) and isinstance(source.get("state_dict"), dict):
-            source = source["state_dict"]
-        converted = _convert_wan_umt5_encoder_state_dict(source, num_layers=config.num_layers)
-        with torch.device("meta"):
-            text_encoder = UMT5EncoderModel(config)
-        text_encoder.load_state_dict(converted, strict=True, assign=True)
-        return text_encoder.to(dtype=dtype)
+        return load_wan_umt5_encoder(os.path.join(model, "models_t5_umt5-xxl-enc-bf16.pth"), dtype)
 
     def _load_vae(self, model: str, dtype: torch.dtype) -> DistributedAutoencoderKLWan:
         # Load Wan2.2 VAE from bundled .pth (no HF fallback).
@@ -976,10 +910,22 @@ class ABotWorldCausalPipeline(
 
     # ── Generation ───────────────────────────────────────────────────────
 
-    def _ar_text_caches(self, prompt_embeds: torch.Tensor) -> list[ABotAttentionCache]:
+    @property
+    def iris_text_conditioning(self) -> bool:
+        """Iris (relative RoPE) changes its global and local text rows mid-generation; ABot-World-0 does not."""
+        return bool(self.transformer.config.use_relative_rope)
+
+    def _ar_text_caches(self, prompt_embeds: torch.Tensor, *, invalidate: bool = False) -> list[ABotAttentionCache]:
+        """Return the text cross-attention caches, building them on first use.
+
+        ``invalidate`` releases only the text entry; the reference entry,
+        written once with the source frame, stays.
+        """
         state = self._ar_diffusion_kv_state
         if state is None:
             raise RuntimeError("ABot AR text cache requested without a bound state.")
+        if invalidate:
+            state.kv_cache.release_cross_attention_branch(state.session_id, self._AR_TEXT_CACHE, self._AR_BRANCH)
         if not state.is_cross_attention_populated(self._AR_BRANCH, self._AR_TEXT_CACHE):
             # These projections bypass transformer.forward and its offload hook.
             residency = sequential_offload_component(self.transformer) if self._module_offload else nullcontext()
@@ -1183,6 +1129,8 @@ class ABotWorldCausalPipeline(
             "dtype": dtype,
             "ref_kwargs": self._encode_references(inputs.reference_images, dtype) if relative else {},
         }
+        if relative:
+            state.extra["iris_text"] = IrisText(global_prompt=inputs.prompt)
         return state
 
     def _prefill_source_frame(
@@ -1225,6 +1173,58 @@ class ABotWorldCausalPipeline(
         )
         kv_state.commit_paged_context(self._AR_BRANCH)
 
+    def _update_iris_text(self, state: StepRequestState) -> bool:
+        """Select this chunk's Iris global and local rows; return whether they changed.
+
+        The local row is the active skill, else the caption of the text-action
+        keys the camera handler resolved at this boundary; the skill handler
+        has already cancelled a skill on a tap. Only a changed row is re-encoded, and the caller
+        rebuilds the text cross-attention cache; earlier chunks stay committed
+        to the video KV under their own text.
+        """
+        text: IrisText = state.extra["iris_text"]
+        camera = state.interaction_sessions.get("camera")
+        held: frozenset[str] = frozenset()
+        tapped: frozenset[str] = frozenset()
+        if isinstance(camera, ABotCameraSession):
+            with camera.lock:
+                held, tapped = camera.text_actions_held, camera.text_actions_tapped
+        global_prompt = text.global_prompt
+        prompt = state.interaction_sessions.get("prompt")
+        if isinstance(prompt, ABotPromptSession):
+            with prompt.lock:
+                global_prompt = prompt.prompt if prompt.prompt is not None else global_prompt
+        skill = ""
+        skills = state.interaction_sessions.get("skill")
+        if isinstance(skills, ABotSkillSession):
+            with skills.lock:
+                skill = skills.prompt if skills.chunks else ""
+        _, caption = text.captions.step(held, tapped)
+        local_prompt = skill or caption
+        text.skill_in_chunk = bool(skill)
+        if (global_prompt, local_prompt) == (text.global_prompt, text.local_prompt):
+            return False
+        dtype = state.extra["dtype"]
+        embeds = cast(torch.Tensor, state.prompt_embeds)
+        global_row = embeds[:, :_IRIS_GLOBAL_TOKENS]
+        local_row = embeds[:, _IRIS_GLOBAL_TOKENS:]
+        if global_prompt != text.global_prompt:
+            global_row = self._encode_text(global_prompt, max_sequence_length=_IRIS_GLOBAL_TOKENS, dtype=dtype)
+        if local_prompt != text.local_prompt:
+            local_row = self._encode_text(
+                local_prompt, max_sequence_length=_MAX_SEQUENCE_LENGTH - _IRIS_GLOBAL_TOKENS, dtype=dtype
+            )
+        state.prompt_embeds = torch.cat([global_row, local_row], dim=1)
+        text.global_prompt, text.local_prompt = global_prompt, local_prompt
+        return True
+
+    def _consume_iris_skill_chunk(self, state: StepRequestState) -> None:
+        text = state.extra.get("iris_text")
+        skills = state.interaction_sessions.get("skill")
+        if isinstance(text, IrisText) and text.skill_in_chunk and isinstance(skills, ABotSkillSession):
+            with skills.lock:
+                skills.chunks = max(0, skills.chunks - 1)
+
     def _prepare_next_chunk(self, state: StepRequestState) -> None:
         inputs: _ABotRequestInputs = state.extra["inputs"]
         block_frames = inputs.num_frame_per_block
@@ -1242,7 +1242,10 @@ class ABotWorldCausalPipeline(
         state.extra["action_condition"] = self._build_action_tensor(
             actions, block_frames, inputs.height, inputs.width, state.extra["dtype"]
         )
-        state.extra["ar_cross_attention"] = self._ar_text_caches(cast(torch.Tensor, state.prompt_embeds))
+        text_changed = self._update_iris_text(state) if relative else False
+        state.extra["ar_cross_attention"] = self._ar_text_caches(
+            cast(torch.Tensor, state.prompt_embeds), invalidate=text_changed
+        )
         if relative and state.chunk_index == 0:
             self._prefill_source_frame(state, state.extra["ar_cross_attention"], actions)
         state.extra["ar_reference"] = self._ar_reference_caches() if relative else None
@@ -1328,6 +1331,7 @@ class ABotWorldCausalPipeline(
         if start_frame == 0:
             latents[:, :, 0] = extra["first_frame_latent"][:, :, 0]
         self._commit_stepwise_kv(state, latents)
+        self._consume_iris_skill_chunk(state)
         if state.chunk_index == 0 and self.transformer.config.use_relative_rope:
             latents = torch.cat((extra["first_frame_latent"].to(dtype=latents.dtype), latents), dim=2)
 

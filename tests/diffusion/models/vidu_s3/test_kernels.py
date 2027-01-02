@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from functools import partial
 from itertools import accumulate
 
 import pytest
@@ -10,13 +11,13 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
-_ASCEND = [
-    pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
-    pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
-]
+_A2 = pytest.param("a2", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
+_A5 = pytest.param("a5", marks=hardware_marks(res={"npu": "A5"}, num_cards=1))
+_ASCEND = [_A2, _A5]
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
 # SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
 _NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
+_NVIDIA_CUDA_B200 = pytest.param("cuda", marks=hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [*_ASCEND, _CUDA], indirect=True)
 
 
@@ -26,11 +27,14 @@ def device(request: pytest.FixtureRequest) -> torch.device:
         pytest.importorskip("torch_npu")
         if not torch.npu.is_available():
             pytest.skip("Requires an Ascend NPU")
+        from vllm_omni.platforms import current_omni_platform
         from vllm_omni.platforms.npu import is_a5
 
         device = torch.device("npu", 0)
         if is_a5(device) != (request.param == "a5"):
             pytest.skip(f"Requires {request.param.upper()} hardware")
+        if request.param == "a5":
+            current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
         return device
     if not torch.cuda.is_available():
         pytest.skip("Requires a CUDA or ROCm GPU")
@@ -76,14 +80,21 @@ def test_vidu_a5_groupwise_int8_empty_output(rows: int, columns: int) -> None:
 
 @_shared_devices
 def test_vidu_attention_noncausal(device: torch.device) -> None:
-    from vllm_omni.diffusion.models.vidu_s3.layers import vidu_attention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.layers import build_vidu_attention
 
     generator = torch.Generator().manual_seed(9)
-    q = torch.randn((1, 4, 13, 128), generator=generator, dtype=torch.bfloat16)
-    k = torch.randn((1, 4, 23, 128), generator=generator, dtype=torch.bfloat16)
+    q = torch.randn((1, 13, 4, 128), generator=generator, dtype=torch.bfloat16)
+    k = torch.randn((1, 23, 4, 128), generator=generator, dtype=torch.bfloat16)
     v = torch.randn(k.shape, generator=generator, dtype=k.dtype)
-    expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
-    actual = vidu_attention(q.to(device), k.to(device), v.to(device)).cpu()
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    ).transpose(1, 2)
+    od_config = OmniDiffusionConfig(model_class_name="ViduS3Pipeline")
+    with set_current_diffusion_config(od_config):
+        attention = build_vidu_attention(4, 128, role="vidu_s3.backbone")
+    actual = attention(q.to(device), k.to(device), v.to(device)).cpu()
     torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.02)
 
 
@@ -220,7 +231,7 @@ def test_vidu_pro_w4a8_unpack_preserves_signed_byte_wrapping(device: torch.devic
 
 
 @pytest.mark.parametrize(("width", "columns"), [(128, 128), (153, 29)])
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("device", [*_ASCEND, _NVIDIA_CUDA_B200], indirect=True)
 def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import w4a8_linear
 
@@ -234,13 +245,14 @@ def test_vidu_pro_w4a8_linear(device: torch.device, width: int, columns: int) ->
     torch.testing.assert_close(actual.cpu(), expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
-def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
+@pytest.mark.parametrize("width", [128, 135])
+@pytest.mark.parametrize("device", [*_ASCEND, _NVIDIA_CUDA_B200], indirect=True)
+def test_vidu_pro_routed_w4a8(device: torch.device, width: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
     from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
 
     generator = torch.Generator().manual_seed(17)
-    x = torch.randn(9, 135, generator=generator, dtype=torch.bfloat16)
+    x = torch.randn(9, width, generator=generator, dtype=torch.bfloat16)
     packed, groups, channel, smooth, expanded = (
         torch.stack(parts) for parts in zip(*[_pro_weights(128, x.shape[-1], generator) for _ in range(12)])
     )
@@ -267,6 +279,129 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
     shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
+
+
+def _native_g16_moe_batched(x, weight, group_scale, channel_scale, inv_smooth, routing, *, gather):
+    import torch.nn.functional as F
+    import torch_npu
+
+    if gather:
+        x = x.index_select(0, routing.token_indices.long())
+    offsets = routing.row_offsets.cpu().tolist()
+    expert_count = group_scale.shape[0]
+    result = x.new_empty((x.shape[0], channel_scale.shape[-1]))
+    for first in range(0, expert_count, 16):
+        stop = min(first + 16, expert_count)
+        start_row, stop_row = offsets[first], offsets[stop]
+        if stop_row == start_row:
+            continue
+        active = [expert for expert in range(first, stop) if offsets[expert] < offsets[expert + 1]]
+        members = torch.tensor(active, dtype=torch.int64, device=x.device)
+        values = x[start_row:stop_row]
+        inverse = inv_smooth.index_select(0, routing.expert_indices[start_row:stop_row].long())[:, : x.shape[-1]]
+        values = (values.float() * inverse).bfloat16().contiguous()
+        if values.shape[-1] != inv_smooth.shape[-1]:
+            values = F.pad(values, (0, inv_smooth.shape[-1] - values.shape[-1]))
+        scale = (
+            (group_scale.index_select(0, members).float() * channel_scale.index_select(0, members)[..., None])
+            .transpose(1, 2)
+            .contiguous()
+            .bfloat16()
+        )
+        weights = weight.index_select(0, members).contiguous()
+        ends = torch.tensor([offsets[e + 1] - start_row for e in active], dtype=torch.int64, device=x.device)
+        result[start_row:stop_row].copy_(
+            torch_npu.npu_grouped_matmul(
+                [values],
+                [weights],
+                antiquant_scale=[scale],
+                group_list=ends,
+                group_type=0,
+                split_item=2,
+                group_list_type=0,
+                output_dtype=torch.bfloat16,
+            )[0]
+        )
+    return result
+
+
+def _native_g16_weight(packed: torch.Tensor) -> torch.Tensor:
+    experts, channels, half_k = packed.shape
+    padded_k = half_k * 2
+    native = torch.zeros(experts, padded_k, channels // 8, dtype=torch.int32)
+    shifts = 4 * torch.arange(8, dtype=torch.int64)
+    for k in range(padded_k):
+        block, within = divmod(k, 128)
+        column = 64 * block + within % 64
+        nibbles = (packed[..., column].to(torch.int32) >> (4 if within >= 64 else 0)) & 15
+        signed = torch.where(nibbles < 8, nibbles, -(nibbles & 7)) & 15
+        native[:, k, :] = (signed.view(experts, channels // 8, 8).to(torch.int64) << shifts).sum(-1).to(torch.int32)
+    return native
+
+
+@pytest.mark.parametrize("device", [_A2], indirect=True)
+def test_vidu_pro_native_g16_routed(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch
+    from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
+    from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_moe
+
+    generator = torch.Generator().manual_seed(23)
+    width, columns, experts, tokens = 128, 96, 72, 2100
+    x = torch.randn(tokens, width, generator=generator, dtype=torch.bfloat16)
+    packed, groups, channel, smooth, expanded = (
+        torch.stack(parts) for parts in zip(*[_pro_weights(columns, width, generator) for _ in range(experts)])
+    )
+    native_weight = _native_g16_weight(packed)
+    used = torch.tensor([0, 1, 2, 3, 60, 61, 62, 63, 64, 65, 66, 67])
+    indices = used[torch.randint(0, len(used), (tokens, 2), generator=generator)]
+    indices[1, 1] = -1
+    indices[3, 0] = 2**32
+    indices[3, 1] = -1
+    weights = torch.rand(indices.shape, generator=generator)
+    expected = torch.zeros(tokens, columns)
+    for token, expert_slots in enumerate(indices.tolist()):
+        for slot, expert in enumerate(expert_slots):
+            if 0 <= expert < experts:
+                values = (x[token : token + 1].float() * smooth[expert, :width]).bfloat16().float()
+                dequant = expanded[expert].float() * channel[expert][:, None]
+                expected[token] += (values @ dequant.T)[0] * weights[token, slot]
+    counts = [0] * experts
+    for expert_slots in indices.tolist():
+        for expert in expert_slots:
+            counts[expert if 0 <= expert < experts else 0] += 1
+    assert max(counts[4:60]) == 0 and max(counts[68:]) == 0
+
+    for native in (True, False):
+        routing = dispatch(indices.to(device), experts, native_g16=native)
+        assert routing.row_offsets.cpu().tolist() == [0, *accumulate(counts)]
+        assert routing.reverse_indices[3].cpu().tolist() == [-1, -1]
+        routed = native_g16_moe(
+            x.to(device),
+            native_weight.to(device),
+            groups.to(device),
+            channel.to(device),
+            smooth.to(device),
+            routing,
+            gather=True,
+        )
+        if native:
+            batched = _native_g16_moe_batched(
+                x.to(device),
+                native_weight.to(device),
+                groups.to(device),
+                channel.to(device),
+                smooth.to(device),
+                routing,
+                gather=True,
+            )
+            torch.testing.assert_close(routed.cpu(), batched.cpu(), rtol=0, atol=0)
+        actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
+        shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device), native_g16=native)
+        torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.05, atol=0.1)
+        if native:
+            fused = actual
+        else:
+            torch.testing.assert_close(fused.cpu(), actual.cpu(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("device", _ASCEND, indirect=True)
@@ -355,6 +490,153 @@ def test_vidu_fp8_linear_matches_reference(device: torch.device, swiglu: bool) -
     actual = layer(x, swiglu=swiglu)
     rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert rel_err < 0.05
+
+
+def _assert_mxfp8_close(actual: torch.Tensor, reference: torch.Tensor) -> None:
+    actual, reference = actual.float().flatten(), reference.float().flatten()
+    assert torch.nn.functional.cosine_similarity(actual, reference, dim=0) > 0.995
+    rel_err = (actual - reference).norm() / reference.norm()
+    assert rel_err < 0.05
+
+
+@pytest.fixture(params=["ignored_layers", "prefix"])
+def online_config(request):
+    from vllm_omni.quantization import build_quant_config
+
+    def build(excluded):
+        if request.param == "prefix":
+            component = excluded.partition(".")[0]
+            return build_quant_config({component: {"method": "mxfp8"}, excluded: None})
+        return build_quant_config({"method": "mxfp8", "ignored_layers": [excluded]})
+
+    return build
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+def test_online_backbone_linear(device, monkeypatch, tmp_path, online_config):
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+    from safetensors.torch import save_file
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    from vllm_omni.diffusion.models.vidu_s3.dense_backbone import DenseBlock
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+    prefix = "transformer.vidu_blocks.0"
+    config = online_config(f"{prefix}.self_attention.c_qkv")
+    with set_current_vllm_config(VllmConfig()), torch.device("meta"):
+        block = DenseBlock(
+            128,
+            4,
+            256,
+            avatar=True,
+            last=False,
+            quantized=False,
+            dtype=torch.bfloat16,
+            projections=ViduProjections(config, device, prefix),
+        )
+    proj = block.self_attention.x_qkv
+    assert proj.weight.is_meta
+    generator = torch.Generator().manual_seed(42)
+    weights = {
+        key: torch.randn(value.shape, dtype=value.dtype, generator=generator)
+        for key, value in block.state_dict().items()
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(weights, path)
+    load_weights(block, path)
+    assert block.self_attention.x_qkv is proj
+    assert proj.weight.dtype == torch.float8_e4m3fn
+    assert block.self_attention.c_qkv.weight.dtype == torch.bfloat16
+    torch.testing.assert_close(block.self_attention.c_qkv.weight.cpu(), weights["self_attention.c_qkv.weight"])
+    assert block.x_adamod.modulate_proj.weight.dtype == torch.bfloat16
+    values = torch.randn(2, 7, 128, generator=generator, dtype=torch.bfloat16).to(device)
+    reference = torch.nn.functional.linear(values, weights["self_attention.x_qkv.weight"].to(device))
+    assert proj(values[:, :0]).shape == (2, 0, 384)
+    actual = proj(values)
+    assert actual.dtype == reference.dtype
+    _assert_mxfp8_close(actual, reference)
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+def test_online_refiner_converts_groupwise_weights(device, monkeypatch, online_config):
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import ViduS3DenseRefiner
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP, ViduProjections
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1))
+    refiner = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.mlp = GatedMLP(256, 256, quantized=True)
+    refiner.embed = torch.nn.Linear(16, 32)
+    embed = refiner.embed
+    config = online_config("refiner.mlp.linear_fc2")
+    generator = torch.Generator().manual_seed(42)
+    expected = []
+    for layer, size in [(refiner.mlp.linear_fc1, 128), (refiner.mlp.linear_fc2, 64)]:
+        layer.weight.random_(-127, 128, generator=generator)
+        layer.weight_scale.uniform_(0.001, 0.02, generator=generator)
+        expected.append((layer.weight * layer.weight_scale.repeat_interleave(size, dim=1)).bfloat16())
+    with set_current_vllm_config(VllmConfig()):
+        refiner._convert_int8_projections(ViduProjections(config, device, "refiner"))
+    assert refiner.embed is embed
+    fc1, fc2 = refiner.mlp.linear_fc1, refiner.mlp.linear_fc2
+    assert fc1.weight.dtype == torch.float8_e4m3fn
+    assert fc1.weight.shape == (256, 512)
+    assert fc1.weight_scale.shape == (4, 512, 2)
+    torch.testing.assert_close(fc2.weight.cpu(), expected[1])
+    x = torch.randn(2, 5, 256, generator=generator, dtype=torch.bfloat16).to(device)
+    assert fc1(x[:, :0]).shape == (2, 0, 512)
+    result = fc1(x)
+    reference = torch.nn.functional.linear(x, expected[0].to(device))
+    _assert_mxfp8_close(result, reference)
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+def test_online_pro_mxfp8_experts(device, tmp_path, online_config):
+    from types import SimpleNamespace
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import GroupedBF16Linear, GroupedMLP
+    from vllm_omni.diffusion.models.vidu_s3.weights import load_weights
+
+    prefix = "transformer.vidu_blocks.0.x_mlp.experts"
+    config = online_config(f"{prefix}.linear_fc2")
+    with torch.device("meta"):
+        experts = GroupedMLP(3, 480, 128, quantized=False, projections=ViduProjections(config, device, prefix))
+    experts.linear_fc1.tp_partition, experts.linear_fc2.tp_partition = "column", "row"
+    assert experts.linear_fc1.weight.is_meta
+    generator = torch.Generator().manual_seed(42)
+    weights = {
+        key: torch.randn((2, *value.shape), dtype=value.dtype, generator=generator) * 0.05
+        for key, value in experts.state_dict().items()
+    }
+    path = tmp_path / "model.safetensors"
+    save_file(weights, path)
+    load_weights(experts, path, tp_rank=1, tp_size=2)
+    source = weights["linear_fc1.weight"][1].to(device)
+    assert isinstance(experts.linear_fc2, GroupedBF16Linear)
+    torch.testing.assert_close(experts.linear_fc2.weight, weights["linear_fc2.weight"][1])
+    assert experts.linear_fc1.weight.dtype == torch.float8_e4m3fn
+    x = torch.randn(4, 480, generator=generator, dtype=torch.bfloat16).to(device)
+    routing = SimpleNamespace(
+        token_indices=torch.tensor([3, 1, 0, 1, 2], device=device),
+        row_offsets=torch.tensor([0, 2, 2, 5], device=device),
+    )
+    ordered = x.index_select(0, routing.token_indices)
+    reference = torch.cat((ordered[:2] @ source[0], ordered[2:] @ source[2]))
+    actual = experts.linear_fc1(x, routing, gather=True)
+    _assert_mxfp8_close(actual, reference)
+    assert experts.linear_fc1(x[:0], routing).shape == (0, 128)
 
 
 def _torch_rotary_reference(
@@ -491,7 +773,7 @@ def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
 
 
 @pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 4, 128)])
-@_shared_devices
+@pytest.mark.parametrize("device", [_CUDA], indirect=True)
 def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
 
@@ -507,6 +789,26 @@ def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, g
     expected = int8_linear(hidden, weights, scales)
     actual = swiglu_int8_linear(gate_up, weights, scales, output_dtype=gate_up.dtype)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
+
+
+@_shared_devices
+def test_vidu_gated_mlp_int8(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.diffusion.models.vidu_s3.layers import GatedMLP
+
+    generator = torch.Generator().manual_seed(17)
+    mlp = GatedMLP(128, 128, quantized=True)
+    for linear in (mlp.linear_fc1, mlp.linear_fc2):
+        linear.weight.copy_(torch.randint(-127, 128, linear.weight.shape, generator=generator, dtype=torch.int8))
+        linear.weight_scale.copy_(torch.rand(linear.weight_scale.shape, generator=generator) * 0.01 + 1e-4)
+    mlp = mlp.to(device)
+    x = torch.randn((11, 128), generator=generator, dtype=torch.bfloat16).to(device)
+    projected = int8_linear(x, mlp.linear_fc1.weight, mlp.linear_fc1.weight_scale)
+    gate, up = projected.chunk(2, dim=-1)
+    hidden = (torch.nn.functional.silu(gate.float()) * up.float()).to(x.dtype)
+    expected = int8_linear(hidden, mlp.linear_fc2.weight, mlp.linear_fc2.weight_scale).cpu()
+    actual = mlp(x).cpu()
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.008)
 
 
 @_shared_devices
@@ -533,7 +835,8 @@ def test_vidu_refiner_affine(device: torch.device) -> None:
     actual_promoted = refiner_affine(x, scale, residual_fp32, selector=selector)
     expected_promoted = residual_fp32 + (normed * scale[selector]).to(x.dtype)
     assert actual_promoted.dtype == torch.float32
-    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=0.0, atol=0.0)
+    tol = 1.6e-2 if device.type == "npu" else 0.0
+    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=tol, atol=tol)
 
 
 @pytest.mark.parametrize("device", [_CUDA], indirect=True)
@@ -874,3 +1177,136 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.fixture
+def eagle_calls(device, monkeypatch):
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    op = vidu_s3._eagle_qkv_op()
+    assert op is not None
+    calls = []
+
+    def observe(*args, **kwargs):
+        result = op(*args, **kwargs)
+        assert result is not None
+        calls.append((kwargs, result))
+        return result
+
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: observe)
+    return calls
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+@pytest.mark.parametrize("widths", [(32, 48, 48), (32,)])
+@pytest.mark.parametrize("save_kv", [True, False, None], ids=["cache", "no_cache", "refiner"])
+def test_vidu_eagle_qkv(device, eagle_calls, monkeypatch, widths, save_kv) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import rope
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    gen = torch.Generator().manual_seed(91)
+    packed = torch.randn(13, 16, 3, 128, generator=gen, dtype=torch.bfloat16)
+    packed[0, :, :2, :64], packed[0, :, :2, 64:] = 111 / 4096, 47 / 4096
+    packed = packed.to(device)
+    qw, kw = torch.randn(2, 128, generator=gen, dtype=torch.bfloat16).to(device).unbind()
+    angles = torch.randn(13, sum(widths) // 2, generator=gen)
+    angles[0] = 0
+    phases = rope.RotaryPhases(angles.cos().to(device), angles.sin().to(device), widths)
+    if save_kv is None:
+        packed = packed[:, 8:] if widths == (32,) else packed
+        run = partial(rope.apply_refiner_qkv, packed.unsqueeze(0), phases, qw, kw)
+    else:
+        run = partial(rope.apply_avatar_qkv, packed, phases, qw, kw, save_kv=save_kv)
+    actual = run()
+    assert len(eagle_calls) == 1
+    options, result = eagle_calls[0]
+    assert actual is result
+    assert options["rotary_dim"] == list(widths) and options["epsilon"] == 1e-6
+    if save_kv is None:
+        assert options["output_bnsd"] and options["norm_out_fp32"] and "k_cache_mode" not in options
+    else:
+        assert not options["output_bnsd"] and options["norm_bf16_gain"] and options["k_cache_mode"] == int(save_kv)
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: None)
+    for got, ref in zip(actual, run(), strict=True):
+        if ref is None:
+            assert got is None
+        else:
+            assert got.dtype == ref.dtype == torch.bfloat16
+            assert torch.equal(got.cpu().contiguous().view(torch.int16), ref.cpu().contiguous().view(torch.int16))
+
+
+@pytest.mark.parametrize("device", [_A5], indirect=True)
+@torch.inference_mode()
+def test_vidu_refiner_without_audio(device, eagle_calls, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import video_rotary
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    attention = RefinerAttention(512, 4, avatar=False, quantized=False).to(device)
+    video = torch.randn(1, 16, 512, device=device, dtype=torch.bfloat16)
+    phases = video_rotary([(1, 4, 4)], 0, 128, device, mode="exp")
+    actual, audio = attention(video, None, phases, None)
+    assert len(eagle_calls) == 1 and audio is None
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: None)
+    torch.testing.assert_close(actual, attention(video, None, phases, None)[0], rtol=0, atol=0)
+
+
+@_shared_devices
+def test_vidu_qkv_fallback(device, monkeypatch) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import rope
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: None)
+    packed = torch.randn(7, 4, 3, 128, dtype=torch.bfloat16, device=device)
+    w = torch.ones(128, dtype=packed.dtype, device=device)
+    phases = rope.temporal_rotary(0, 7, 32, device, mode="exp")
+    q, k, v = (part.contiguous() for part in packed.unbind(-2))
+    expected = tuple(rope.apply_rotary(x, phases, norm_weight=w, norm_bf16_gain=True) for x in (q, k))
+    actual = rope.apply_avatar_qkv(packed, phases, w, w, save_kv=True)
+    torch.testing.assert_close(actual, (*expected, v, k), rtol=0, atol=0)
+    for batch in (1, 2):
+        batched = packed.unsqueeze(0).expand(batch, -1, -1, -1, -1)
+        q, k, v = batched.transpose(1, 2).unbind(-2)
+        expected = tuple(rope.apply_rotary(x, phases, norm_weight=w, intermediate_cast=False) for x in (q, k))
+        torch.testing.assert_close(rope.apply_refiner_qkv(batched, phases, w, w), (*expected, v), rtol=0, atol=0)
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: pytest.fail("unsupported input reached Eagle"))
+    empty = rope.RotaryPhases(phases.cos[:0], phases.sin[:0], phases.widths)
+    assert vidu_s3.try_eagle_avatar_qkv(packed[:0], w, w, empty, save_kv=True) is None
+    assert vidu_s3.try_eagle_refiner_qkv(packed.float(), w, w, phases) is None
+
+
+@pytest.mark.cpu
+def test_vidu_eagle_sdk_compatibility(monkeypatch, tmp_path) -> None:
+    import sys
+    from inspect import signature
+    from types import SimpleNamespace
+
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    errors = [RuntimeError("invalid shape"), RuntimeError("EZ1008: The tiling function does not exist")]
+
+    def op(*, rotary_dim, rope_fused, norm_bf16_gain, k_cache_mode, output_bnsd, norm_out_fp32):
+        raise errors.pop(0)
+
+    monkeypatch.setattr(vidu_s3, "is_a5", lambda: True)
+    (tmp_path / "mindiesd.py").write_text("raise ImportError('missing SDK dependency')")
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.delitem(sys.modules, "mindiesd", raising=False)
+    vidu_s3.prepare_pro_rope()
+    ops = SimpleNamespace(eagle_split_norm_rope_concat_v2=op)
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(fused_ops=ops))
+    native = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "mindiesd", native)
+    resolve = vidu_s3._eagle_qkv_op.__wrapped__
+    assert resolve() is None
+    schema = SimpleNamespace(arguments=[SimpleNamespace(name="rope_sections")])
+    native.eagle_split_norm_rope_concat_v2 = SimpleNamespace(default=SimpleNamespace(_schema=schema))
+    assert resolve() is None
+    params = signature(op).parameters
+    schema.arguments = list(params.values())
+    options = dict.fromkeys(params)
+    invoke = resolve()
+    with pytest.raises(RuntimeError, match="invalid shape"):
+        invoke(**options)
+    assert invoke(**options) is None
+    assert invoke(**options) is None

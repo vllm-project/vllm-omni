@@ -94,6 +94,12 @@ def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[s
         if not stage.final_output:
             continue
 
+        if (
+            stage.is_comprehension
+            and stage.final_output_type == "text"
+            and stage.stage_pipeline_config.supports_transcription
+        ):
+            tasks.add("transcription")
         output_types = {stage.final_output_type}
         audio_task = "speech"
         if isinstance(stage, VllmOmniDiffusionStageConfig):
@@ -166,6 +172,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    _stage0_sender_in_orchestrator: bool = False
 
     def __init__(
         self,
@@ -502,7 +509,9 @@ class OmniEngineBase:
             build_stage0_input_processor(
                 self.stage_vllm_configs[0],
                 # Distributed frontends can gain replicas after initialization.
-                replicated=self.single_stage_mode or self.stage_pools[0].live_num_replicas > 1,
+                replicated=self.single_stage_mode
+                or self.stage_pools[0].live_num_replicas > 1
+                or self._stage0_sender_in_orchestrator,
             )
             if self.stage_vllm_configs and self.stage_vllm_configs[0] is not None
             else None
