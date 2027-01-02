@@ -103,17 +103,23 @@ def test_stage_overrides_have_cli_precedence_for_nested_compiler_config() -> Non
     assert parsed.offload.enabled is False
 
 
-def test_shared_stage_boundary_rejects_nested_compiler_typos() -> None:
+def test_shared_stage_boundary_preserves_model_specific_diffusion_extensions() -> None:
     stage = StageConfig(
         stage_id=0,
         model_stage="diffusion",
         stage_type=StageType.DIFFUSION,
         final_output=True,
-        yaml_engine_args={"additional_config": {"diffusion": {"unexpected_option": {"backend": "magi"}}}},
+        yaml_engine_args={"additional_config": {"diffusion": {"model_specific": {"backend": "magi"}}}},
     )
 
+    resolved = stage.to_omegaconf()
+
+    assert resolved.engine_args.additional_config.diffusion.model_specific.backend == "magi"
+
+
+def test_compiler_parser_remains_strict_by_default() -> None:
     with pytest.raises(ValueError, match="additional_config.diffusion.unexpected_option"):
-        stage.to_omegaconf()
+        parse_diffusion_compile_config({"diffusion": {"unexpected_option": {"backend": "magi"}}})
 
 
 def test_resolve_diffusion_additional_config_accepts_stage_engine_extras() -> None:

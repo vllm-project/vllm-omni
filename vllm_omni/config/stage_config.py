@@ -2330,13 +2330,16 @@ class StageConfig:
         # An earlier YAML combination may be corrected by a later CLI layer.
         if StageType(self.stage_type) == StageType.DIFFUSION:
             additional_config = engine_args.get("additional_config")
-            if additional_config is not None:
-                from vllm_omni.diffusion.compile import parse_diffusion_compile_config
+            if isinstance(additional_config, Mapping):
+                diffusion_config = additional_config.get("diffusion")
+                if isinstance(diffusion_config, Mapping):
+                    from vllm_omni.diffusion.compile import parse_diffusion_compile_config
 
-                parse_diffusion_compile_config(
-                    additional_config,
-                    path=f"stage {self.stage_id}.engine_args.additional_config",
-                )
+                    parse_diffusion_compile_config(
+                        {"diffusion": diffusion_config},
+                        path=f"stage {self.stage_id}.engine_args.additional_config",
+                        allow_model_extensions=True,
+                    )
 
         # Terminal-stage ownership comes from topology, not engine overrides.
         engine_args["final_output"] = self.final_output

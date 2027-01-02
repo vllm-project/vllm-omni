@@ -210,6 +210,7 @@ def parse_diffusion_compile_config(
     additional_config: Mapping[str, Any] | None,
     *,
     path: str = "additional_config",
+    allow_model_extensions: bool = False,
 ) -> DiffusionCompileConfig:
     """Parse nested compiler config after all deploy layers are merged."""
 
@@ -220,9 +221,14 @@ def parse_diffusion_compile_config(
     if diffusion is None:
         return DiffusionCompileConfig()
     diffusion_values = _require_mapping(diffusion, f"{path}.diffusion")
-    _validate_keys(diffusion_values, frozenset({"compilation", "offload"}), f"{path}.diffusion")
+    # The shared contract owns only these two namespaces. Sibling keys are
+    # reserved for model-specific diffusion configuration and must survive
+    # projection without being rejected by an unrelated compiler parser.
+    if not allow_model_extensions:
+        _validate_keys(diffusion_values, frozenset({"compilation", "offload"}), f"{path}.diffusion")
+    compiler_values = {key: value for key, value in diffusion_values.items() if key in {"compilation", "offload"}}
 
-    compilation_values = diffusion_values.get("compilation")
+    compilation_values = compiler_values.get("compilation")
     compilation = None
     if compilation_values is not None:
         values = _require_mapping(compilation_values, f"{path}.diffusion.compilation")
@@ -268,7 +274,7 @@ def parse_diffusion_compile_config(
             ),
         )
 
-    offload_values = diffusion_values.get("offload")
+    offload_values = compiler_values.get("offload")
     offload = None
     if offload_values is not None:
         values = _require_mapping(offload_values, f"{path}.diffusion.offload")
