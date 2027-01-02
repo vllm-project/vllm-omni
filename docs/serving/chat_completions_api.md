@@ -38,6 +38,13 @@ Use `stream: true` for Server-Sent Events. Input media syntax, supported output
 [model-specific online serving examples](../user_guide/examples/online_serving/qwen3_omni.md).
 For bilingual spoken dialogue disambiguation and multi-turn audio comprehension evaluation over `/v1/chat/completions`, see the [C3 spoken dialogue benchmark](../cli/bench/serve.md#c3-spoken-dialogue-benchmark).
 
+For text output, when continuing an assistant message with
+`continue_final_message: true`
+and `add_generation_prompt: false`, set `stream: true` and `echo: true` to
+receive the draft text once per choice before the continuation. If the
+template represents the draft as content blocks, the stream joins text
+parts with newlines and skips media.
+
 !!! tip
     Each server hosts one model. Query `GET /v1/models` for its served model
     name when your client requires the `model` field.

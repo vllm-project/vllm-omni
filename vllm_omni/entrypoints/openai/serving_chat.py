@@ -82,6 +82,7 @@ from vllm.entrypoints.generate.base.protocol import (
 )
 from vllm.entrypoints.generate.base.serving import clamp_prompt_logprobs
 from vllm.entrypoints.launchers.launcher import terminate_if_errored
+from vllm.entrypoints.openai.chat_completion.message_assembly import get_echo_content
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionNamedToolChoiceParam,
     ChatCompletionRequest,
@@ -2066,10 +2067,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     # Send response to echo the input portion of the
                     # last message
                     if request.echo and not audio_only_tools:
-                        last_msg_content: str | list[dict[str, str]] = ""
-                        if conversation and "content" in conversation[-1] and conversation[-1].get("role") == role:
-                            last_msg_content = conversation[-1]["content"] or ""
-
+                        last_msg_content = get_echo_content(conversation, role)
                         if last_msg_content:
                             for i in range(num_choices):
                                 choice_data = ChatCompletionResponseStreamChoice(
