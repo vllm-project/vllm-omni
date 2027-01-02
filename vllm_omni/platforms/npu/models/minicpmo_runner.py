@@ -474,6 +474,9 @@ class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):
         model_kwargs_extra = {
             "request_token_spans": spans,
             "model_intermediate_buffer": infos,
+            "request_sampling_params": [
+                info.get("sampling_params") if isinstance(info, dict) else None for info in infos
+            ],
         }
         # The frame loop uses hooks on the inner Talker.
         codec_model = getattr(self.model, "talker", self.model)
