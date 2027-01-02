@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
+
 import pytest
 import torch
 from diffusers import FlowMatchEulerDiscreteScheduler
-from diffusers.image_processor import VaeImageProcessor
 from PIL import Image
 
 from vllm_omni.diffusion.models.flux2_klein.pipeline_flux2_klein import (
-    Flux2ImageProcessor,
     Flux2KleinPipeline,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -100,24 +100,62 @@ def test_check_inputs_accepts_nonempty_or_default_dimensions(height, width):
     _make_pipeline().check_inputs(prompt="valid prompt", height=height, width=width)
 
 
-@pytest.fixture
-def edit_pipeline(mocker):
-    pipe = _make_pipeline()
-    torch.nn.Module.__init__(pipe)
-    pipe._execution_device = torch.device("cpu")
-    pipe.latent_channels = 2
-    pipe.image_processor = Flux2ImageProcessor(vae_scale_factor=16)
-    pipe.mask_processor = VaeImageProcessor(
-        vae_scale_factor=16, do_normalize=False, do_binarize=True, do_convert_grayscale=True
+def _load_edit_pipeline(tmp_path, mocker, index, **kwargs):
+    from vllm_omni.diffusion.models.flux2_klein import pipeline_flux2_klein as module
+
+    if index is not None:
+        (tmp_path / "model_index.json").write_text(json.dumps(index), encoding="utf-8")
+    config = mocker.Mock(
+        model=str(tmp_path), revision=None, dtype=torch.float32, enable_diffusion_pipeline_profiler=False
     )
-    pipe.scheduler = FlowMatchEulerDiscreteScheduler()
-    pipe.transformer = mocker.Mock(dtype=torch.float32)
-    pipe.transformer.config.in_channels = 8
-    pipe.vae = mocker.Mock(dtype=torch.float32, bn=torch.nn.BatchNorm2d(8))
-    pipe.vae.config.batch_norm_eps = 0.0
+    config.tf_model_config.to_dict.return_value = {}
+    mocker.patch.object(module, "get_local_device", return_value=torch.device("cpu"))
+    mocker.patch.object(module, "prefetch_subfolders")
+    mocker.patch.object(module.Qwen2TokenizerFast, "from_pretrained")
+    mocker.patch.object(
+        FlowMatchEulerDiscreteScheduler, "from_pretrained", return_value=FlowMatchEulerDiscreteScheduler()
+    )
+    vae = mocker.Mock(dtype=torch.float32, bn=torch.nn.BatchNorm2d(8))
+    vae.config.block_out_channels = (8, 8, 8, 8)
+    vae.config.latent_channels = 2
+    vae.config.batch_norm_eps = 0.0
+    vae.to.return_value = vae
+    mocker.patch.object(module, "from_pretrained_with_prefetch", side_effect=[mocker.Mock(), vae])
+    transformer = mocker.patch.object(module, "Flux2Transformer2DModel").return_value
+    transformer.dtype = torch.float32
+    transformer.config.in_channels = 8
+
+    pipe = Flux2KleinPipeline(od_config=config, **kwargs)
     pipe.encode_prompt = mocker.Mock(return_value=(torch.zeros(1, 1, 1), None))
     pipe.predict_noise_maybe_with_cfg = mocker.Mock()
     return pipe
+
+
+@pytest.fixture
+def edit_pipeline(tmp_path, mocker):
+    return _load_edit_pipeline(tmp_path, mocker, {"is_distilled": True})
+
+
+@pytest.mark.parametrize(
+    ("index", "override", "expect_cfg"),
+    [
+        ({"is_distilled": False}, {}, True),
+        ({}, {}, True),
+        ({"is_distilled": True}, {"is_distilled": False}, True),
+        ({}, {"is_distilled": True}, False),
+    ],
+)
+def test_klein_guidance_respects_checkpoint_and_override(tmp_path, mocker, index, override, expect_cfg):
+    pipe = _load_edit_pipeline(tmp_path, mocker, index, **override)
+    pipe._guidance_scale = 3.5
+    assert pipe.do_classifier_free_guidance is expect_cfg
+
+
+def test_klein_without_model_index_defaults_to_non_distilled(tmp_path, mocker):
+    pipe = _load_edit_pipeline(tmp_path, mocker, None)
+    pipe._guidance_scale = 3.5
+    assert pipe.is_distilled is False
+    assert pipe.do_classifier_free_guidance
 
 
 @pytest.mark.parametrize(("inpaint", "width"), [(True, 64), (True, 128), (False, 64)])
@@ -202,7 +240,6 @@ def test_inpaint_rejects_swapped_source_and_output_dimensions(edit_pipeline, wit
 
 def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
     pipe = edit_pipeline
-    pipe.scheduler_step_maybe_with_cfg = lambda noise, *_: noise
     pipe._encode_vae_image = mocker.Mock(side_effect=[torch.ones(1, 8, 4, 4), torch.full((1, 8, 4, 2), 2.0)])
     pipe.predict_noise_maybe_with_cfg.return_value = torch.zeros(1, 16, 8)
     mask = Image.new("L", (64, 64))
@@ -215,7 +252,12 @@ def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
     req = OmniDiffusionRequest(
         prompt={"prompt": "paint", "multi_modal_data": media},
         sampling_params=OmniDiffusionSamplingParams(
-            height=64, width=64, num_inference_steps=1, latents=torch.zeros(1, 8, 4, 4), output_type="latent"
+            height=64,
+            width=64,
+            num_inference_steps=1,
+            guidance_scale=3.5,
+            latents=torch.zeros(1, 8, 4, 4),
+            output_type="latent",
         ),
         request_id="inpaint-reference",
     )
@@ -223,6 +265,7 @@ def test_inpaint_conditions_on_source_and_reference(edit_pipeline, mocker):
 
     assert [call.kwargs["image"].shape[-1] for call in pipe._encode_vae_image.call_args_list] == [64, 32]
     prediction = pipe.predict_noise_maybe_with_cfg.call_args.kwargs
+    assert not prediction["do_true_cfg"]
     assert prediction["output_slice"] == 16
     inputs = prediction["positive_kwargs"]
     torch.testing.assert_close(inputs["img_ids"][0, :, 0], torch.tensor([0] * 16 + [10] * 16 + [20] * 8))

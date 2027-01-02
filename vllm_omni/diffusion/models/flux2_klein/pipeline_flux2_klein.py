@@ -47,6 +47,7 @@ from vllm_omni.diffusion.models.flux2_klein.flux2_klein_transformer import (
 )
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.utils.hf_utils import get_diffusion_model_index
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -203,10 +204,13 @@ class Flux2KleinPipeline(
         *,
         od_config: OmniDiffusionConfig,
         prefix: str = "",
-        is_distilled: bool = False,
+        is_distilled: bool | None = None,
     ):
         super().__init__()
         self.od_config = od_config
+        if is_distilled is None:
+            model_index = get_diffusion_model_index(od_config.model, revision=od_config.revision) or {}
+            is_distilled = model_index.get("is_distilled", False)
         self.is_distilled = is_distilled
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
