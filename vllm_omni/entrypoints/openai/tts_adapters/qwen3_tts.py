@@ -386,12 +386,18 @@ class Qwen3TTSAdapter(ARTTSAdapter):
                 ref_audio=ref_audio,
                 ref_text="Warmup reference.",
             )
-            speaker_embedding = np.random.default_rng(42).normal(size=self._get_expected_speaker_embedding_dim())
-            await generate(
-                "qwen3-tts-warmup-speaker-embedding",
-                task_type="Base",
-                speaker_embedding=speaker_embedding.tolist(),
-            )
+            speaker_embedding_dim = self._get_warmup_speaker_embedding_dim()
+            if speaker_embedding_dim is None:
+                logger.info(
+                    "Skipping Qwen3-TTS Base speaker-embedding warmup because talker hidden size is unavailable"
+                )
+            else:
+                speaker_embedding = np.random.default_rng(42).normal(size=speaker_embedding_dim)
+                await generate(
+                    "qwen3-tts-warmup-speaker-embedding",
+                    task_type="Base",
+                    speaker_embedding=speaker_embedding.tolist(),
+                )
         elif variant == "CustomVoice":
             if self.capabilities.default_speaker is None:
                 logger.info("Skipping Qwen3-TTS CustomVoice warmup because no default speaker is available")
@@ -858,6 +864,22 @@ class Qwen3TTSAdapter(ARTTSAdapter):
         hf_config = self.ctx.server.engine_client.model_config.hf_config
         talker_config = hf_config.talker_config
         return int(talker_config.hidden_size)
+
+    def _get_warmup_speaker_embedding_dim(self) -> int | None:
+        """Return the Talker hidden size for warmup, or None when unavailable."""
+        try:
+            config = self.ctx.server.engine_client.model_config.hf_config.talker_config
+            if isinstance(config, dict):
+                hidden_size = config.get("hidden_size")
+            else:
+                hidden_size = getattr(config, "hidden_size", None)
+            if hidden_size is None:
+                logger.warning("Could not determine Qwen3-TTS talker hidden size; skipping speaker-embedding warmup")
+                return None
+            return int(hidden_size)
+        except Exception as exc:
+            logger.warning("Could not read Qwen3-TTS talker hidden size: %s", exc)
+            return None
 
     def _load_precomputed_speakers(self) -> dict[str, dict]:
         return load_precomputed_speakers(

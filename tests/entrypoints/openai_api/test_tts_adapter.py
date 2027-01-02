@@ -874,6 +874,10 @@ def _qwen3_tts_warmup_adapter(variant, default_speaker=None):
         model_name="test-qwen3-tts",
         _tts_stage=None,
         _generate_audio_bytes=AsyncMock(return_value=(b"wav", "audio/wav")),
+        uploaded_speakers={},
+        _max_instructions_length=4096,
+        _validate_ref_audio_format=lambda _ref_audio: None,
+        _get_available_speakers=lambda: {"alice"},
     )
     engine_client = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -890,6 +894,14 @@ def _qwen3_tts_warmup_adapter(variant, default_speaker=None):
         supported_speakers=frozenset({default_speaker} if default_speaker else set()),
         default_speaker=default_speaker,
     )
+    original_generate = server._generate_audio_bytes
+
+    async def validate_then_generate(request, request_id=None):
+        error = adapter.validate(request)
+        assert error is None, error
+        return await original_generate(request, request_id=request_id)
+
+    server._generate_audio_bytes = AsyncMock(side_effect=validate_then_generate)
     return adapter, server
 
 
@@ -898,6 +910,17 @@ def test_qwen3_tts_warmup_ref_audio_is_an_in_memory_wav():
     prefix, payload = data_uri.split(",", 1)
     assert prefix == "data:audio/wav;base64"
     assert base64.b64decode(payload)[:4] == b"RIFF"
+
+
+def test_qwen3_tts_base_warmup_skips_embedding_when_hidden_size_is_unavailable():
+    adapter, server = _qwen3_tts_warmup_adapter("Base")
+    server.engine_client.model_config.hf_config.talker_config = {"codec_language_id": {"english": 2050}}
+
+    asyncio.run(adapter.warmup())
+
+    server._generate_audio_bytes.assert_awaited_once()
+    call = server._generate_audio_bytes.call_args
+    assert call.kwargs["request_id"] == "qwen3-tts-warmup-ref-audio"
 
 
 def test_qwen3_tts_base_warmup_covers_reference_and_embedding_paths(mocker):
