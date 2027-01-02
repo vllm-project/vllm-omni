@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+#include <cstdint>
+#include "acl/acl.h"
+#include "mc2_common.h"
+
+// Pure 40-AIV zero-HCCL cross-process SIO P2P AllReduce + Residual + RMSNorm/LayerNorm + AdaLN.
+// Supports arbitrary M (1..65536+, including 16..16640) and 16-aligned D (up to 6144 single-pass).
+extern "C" __global__ __vector__ void p2p_reduce_add_rms_tp2_kernel(
+    __gm__ const bfloat16_t* local_x,
+    __gm__ bfloat16_t* local_sio_data,
+    __gm__ const bfloat16_t* peer_sio_data,
+    __gm__ uint64_t* local_sio_flag,
+    __gm__ uint64_t* peer_sio_flag,
+    int64_t M,
+    int64_t D,
+    int64_t ipc_buf_bytes,
+    uint64_t seq_base,
+    Mc2EpilogueParams ep)
+{
+#ifdef __DAV_C220_VEC__
+    mc2_init_soc_state_aiv();
+    int64_t bid  = get_block_idx();
+    int64_t bnum = get_block_num();
+    if (M <= 0 || D <= 0) {
+        return;
+    }
+
+    int32_t d_i32 = static_cast<int32_t>(D);
+    int32_t row_bytes = d_i32 * 2;
+    int32_t row_bytes_aligned = ((row_bytes + 255) / 256) * 256;
+    int32_t f32_bytes_aligned = ((d_i32 * 4 + 255) / 256) * 256;
+    uint16_t nblk = static_cast<uint16_t>(row_bytes >> 5);
+
+    // Preload broadcast parameters once into UB
+    AivBcastCache bc = aiv_preload_bcast(ep, d_i32);
+    int32_t off = bc.next_ub_off;
+
+    // Allocate FP32 working buffers + reduction scratch (register-resident pointers, zero stack arrays)
+    __ubuf__ float* ub_f32_h   = (__ubuf__ float*)(uintptr_t)off; off += f32_bytes_aligned;
+    __ubuf__ float* ub_f32_tmp = (__ubuf__ float*)(uintptr_t)off; off += f32_bytes_aligned;
+    __ubuf__ float* ub_red     = (__ubuf__ float*)(uintptr_t)off; off += 2048;
+
+    bool has_res = (ep.residual_ptr != 0);
+    bool need_aux = ((ep.gate_ptr != 0 && ep.gate_stride != 0) ||
+                     (ep.scale_ptr != 0 && ep.scale_stride != 0) ||
+                     (ep.shift_ptr != 0 && ep.shift_stride != 0));
+    int32_t per_buf_slots = 2 + (has_res ? 1 : 0) + (need_aux ? 1 : 0);
+    bool double_buf = (off + 2 * per_buf_slots * row_bytes_aligned <= 188 * 1024);
+
+    __ubuf__ bfloat16_t* ub_loc0  = (__ubuf__ bfloat16_t*)(uintptr_t)off; off += row_bytes_aligned;
+    __ubuf__ bfloat16_t* ub_peer0 = (__ubuf__ bfloat16_t*)(uintptr_t)off; off += row_bytes_aligned;
+    __ubuf__ bfloat16_t* ub_res0  = has_res ? (__ubuf__ bfloat16_t*)(uintptr_t)off : nullptr;
+    if (has_res) off += row_bytes_aligned;
+    __ubuf__ bfloat16_t* ub_aux0  = need_aux ? (__ubuf__ bfloat16_t*)(uintptr_t)off : nullptr;
+    if (need_aux) off += row_bytes_aligned;
+
+    __ubuf__ bfloat16_t* ub_loc1  = ub_loc0;
+    __ubuf__ bfloat16_t* ub_peer1 = ub_peer0;
+    __ubuf__ bfloat16_t* ub_res1  = ub_res0;
+    __ubuf__ bfloat16_t* ub_aux1  = ub_aux0;
+    if (double_buf) {
+        ub_loc1  = (__ubuf__ bfloat16_t*)(uintptr_t)off; off += row_bytes_aligned;
+        ub_peer1 = (__ubuf__ bfloat16_t*)(uintptr_t)off; off += row_bytes_aligned;
+        if (has_res)  { ub_res1 = (__ubuf__ bfloat16_t*)(uintptr_t)off; off += row_bytes_aligned; }
+        if (need_aux) { ub_aux1 = (__ubuf__ bfloat16_t*)(uintptr_t)off; off += row_bytes_aligned; }
+    }
+
+    // Split M into 2-slot ping-pong slices that fit inside ipc_buf_bytes
+    int64_t half_buf_bytes = ipc_buf_bytes >> 1;
+    int64_t slice_rows = half_buf_bytes / row_bytes;
+    if (slice_rows < bnum) slice_rows = bnum;
+    int64_t slot_elems = slice_rows * D;
+
+    __gm__ uint64_t* my_ready_flag   = local_sio_flag + MC2_P2P_READY_BASE_C + bid * MC2_FLAG_STRIDE_U64_C;
+    __gm__ uint64_t* peer_ready_flag = peer_sio_flag  + MC2_P2P_READY_BASE_C + bid * MC2_FLAG_STRIDE_U64_C;
+    __gm__ uint64_t* my_done_flag    = local_sio_flag + MC2_P2P_DONE_BASE_C  + bid * MC2_FLAG_STRIDE_U64_C;
+    __gm__ uint64_t* peer_done_flag  = peer_sio_flag  + MC2_P2P_DONE_BASE_C  + bid * MC2_FLAG_STRIDE_U64_C;
+
+    __gm__ bfloat16_t* out_h_gm = reinterpret_cast<__gm__ bfloat16_t*>(ep.out_hidden_ptr);
+    __gm__ bfloat16_t* out_m_gm = reinterpret_cast<__gm__ bfloat16_t*>(ep.out_mod_ptr);
+    __gm__ const bfloat16_t* res_gm = reinterpret_cast<__gm__ const bfloat16_t*>(ep.residual_ptr);
+
+    int64_t num_slices = (M + slice_rows - 1) / slice_rows;
+
+    for (int64_t s = 0; s < num_slices; ++s) {
+        int64_t r0 = s * slice_rows;
+        int64_t r1 = r0 + slice_rows;
+        if (r1 > M) r1 = M;
+        uint64_t tag = seq_base + static_cast<uint64_t>(s);
+        int64_t slot = static_cast<int64_t>(tag & 1ULL);
+
+        __gm__ bfloat16_t* my_slot_buf         = local_sio_data + slot * slot_elems;
+        __gm__ const bfloat16_t* peer_slot_buf = peer_sio_data  + slot * slot_elems;
+
+        // Backpressure across slices AND across consecutive async calls:
+        // ensure peer finished reading this slot from 2 tags ago.
+        if (tag > 2ULL) {
+            mc2_wait_flag_ge(peer_done_flag, tag - 2ULL);
+            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID4);
+            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID4);
+        }
+
+        // Phase 1: Copy my rows of local_x -> local_sio_data[slot] (ping-pong MTE2->MTE3)
+        if (r0 + bid < r1) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+            int64_t step = 0;
+            for (int64_t r = r0 + bid; r < r1; r += bnum, ++step) {
+                int p = double_buf ? (step & 1) : 0;
+                event_t ev = p ? EVENT_ID1 : EVENT_ID0;
+                __ubuf__ bfloat16_t* cur_loc = p ? ub_loc1 : ub_loc0;
+                wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+                copy_gm_to_ubuf(cur_loc, const_cast<__gm__ bfloat16_t*>(local_x + r * D), 0, 1, nblk, 0, 0);
+                set_flag(PIPE_MTE2, PIPE_MTE3, ev);
+                wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
+                copy_ubuf_to_gm(my_slot_buf + (r - r0) * D, cur_loc, 0, 1, nblk, 0, 0);
+                set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+            }
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        }
+
+        // Signal peer AIV that our slot data is visible in GM/L2
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID4);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID4);
+        mc2_signal_flag(my_ready_flag, tag);
+
+        // Wait for peer AIV to publish its slot data
+        mc2_wait_flag_ge(peer_ready_flag, tag);
+        set_flag(PIPE_S, PIPE_MTE2, EVENT_ID4);
+        wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID4);
+
+        // Phase 2: Pull peer_sio_data[slot] over SIO + read local_x (hot in L2) + fused epilogue
+        if (r0 + bid < r1) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+            int64_t step = 0;
+            for (int64_t r = r0 + bid; r < r1; r += bnum, ++step) {
+                int p = double_buf ? (step & 1) : 0;
+                event_t ev = p ? EVENT_ID1 : EVENT_ID0;
+                __ubuf__ bfloat16_t* cur_loc  = p ? ub_loc1  : ub_loc0;
+                __ubuf__ bfloat16_t* cur_peer = p ? ub_peer1 : ub_peer0;
+                __ubuf__ bfloat16_t* cur_res  = p ? ub_res1  : ub_res0;
+                __ubuf__ bfloat16_t* cur_aux  = p ? ub_aux1  : ub_aux0;
+
+                wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+                copy_gm_to_ubuf(cur_loc, const_cast<__gm__ bfloat16_t*>(local_x + r * D), 0, 1, nblk, 0, 0);
+                copy_gm_to_ubuf(cur_peer, const_cast<__gm__ bfloat16_t*>(peer_slot_buf + (r - r0) * D), 0, 1, nblk, 0, 0);
+                if (has_res) {
+                    copy_gm_to_ubuf(cur_res, const_cast<__gm__ bfloat16_t*>(res_gm + r * D), 0, 1, nblk, 0, 0);
+                }
+                set_flag(PIPE_MTE2, PIPE_V, ev);
+                wait_flag(PIPE_MTE2, PIPE_V, ev);
+
+                // Output BF16 reuses cur_loc (out_hidden) and cur_peer (out_mod)
+                aiv_compute_row_epilogue(
+                    cur_loc, cur_peer, cur_res, cur_aux,
+                    cur_loc, cur_peer,
+                    ub_f32_h, ub_f32_tmp, ub_red,
+                    bc, ep, r, d_i32);
+
+                set_flag(PIPE_V, PIPE_MTE3, ev);
+                wait_flag(PIPE_V, PIPE_MTE3, ev);
+
+                copy_ubuf_to_gm(out_h_gm + r * D, cur_loc, 0, 1, nblk, 0, 0);
+                if (ep.mode != MC2_MODE_PURE_AR_RES) {
+                    copy_ubuf_to_gm(out_m_gm + r * D, cur_peer, 0, 1, nblk, 0, 0);
+                }
+                set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+            }
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        }
+
+        // Signal peer that we finished reading peer_slot_buf (safe for peer to reuse slot)
+        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID4);
+        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID4);
+        mc2_signal_flag(my_done_flag, tag);
+    }
+
+    // Drain final MTE3 stores before kernel exit
+    pipe_barrier(PIPE_ALL);
+#endif
+}
+
+extern "C" void launch_p2p_reduce_add_rms_tp2(
+    const void* local_x,
+    void* local_sio_data,
+    void* peer_sio_data,
+    uint64_t* local_sio_flag,
+    uint64_t* peer_sio_flag,
+    int64_t M,
+    int64_t D,
+    int64_t ipc_buf_bytes,
+    uint64_t seq_base,
+    Mc2EpilogueParams ep,
+    uint32_t num_aiv,
+    void* stream)
+{
+    p2p_reduce_add_rms_tp2_kernel<<<num_aiv, nullptr, stream>>>(
+        static_cast<const bfloat16_t*>(local_x),
+        static_cast<bfloat16_t*>(local_sio_data),
+        static_cast<const bfloat16_t*>(peer_sio_data),
+        local_sio_flag,
+        peer_sio_flag,
+        M, D, ipc_buf_bytes, seq_base, ep);
+}
