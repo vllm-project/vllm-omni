@@ -88,3 +88,63 @@ def test_runner_fallbacks_short_input_rocm_and_param_reallocation(monkeypatch):
     rocm_runner.device = torch.device("cuda:0")
     rocm_runner.capture()
     assert len(rocm_runner.captured) == 0
+
+
+def test_bucketed_ecapa_batch_matches_single_item_outputs():
+    torch.manual_seed(0)
+    net = small_ecapa().to(torch.bfloat16)
+    pads = collect_nonzero_pads(net)
+    lengths = [9, 17, 29]
+    width = 32
+    mels = [torch.randn(1, length, 16, dtype=torch.bfloat16) for length in lengths]
+    padded = torch.full((len(lengths), width, 16), float("nan"), dtype=torch.bfloat16)
+    for idx, mel in enumerate(mels):
+        padded[idx, : mel.shape[1], :] = mel[0]
+    with torch.inference_mode():
+        refs = torch.cat([net(mel) for mel in mels], dim=0)
+        got = encode_ecapa_bucketed(net, padded, torch.tensor(lengths, dtype=torch.long), pads)
+    assert torch.allclose(got, refs, atol=1e-2, rtol=1e-2)
+
+
+def test_maybe_encode_batch_replays_and_splits_over_max_batch():
+    net = small_ecapa().to(torch.bfloat16)
+    runner = ECAPASpeakerGraphRunner(
+        net,
+        device=torch.device("cpu"),
+        dtype=torch.bfloat16,
+        mel_dim=16,
+        buckets=(32,),
+        batch_buckets=(1, 2),
+    )
+    runner.param_ptrs = tuple(p.data_ptr() for p in runner.params)
+
+    class ReplayCopyGraph:
+        def __init__(self, static_len: torch.Tensor, static_out: torch.Tensor) -> None:
+            self.static_len = static_len
+            self.static_out = static_out
+
+        def replay(self) -> None:
+            self.static_out.copy_(self.static_len.unsqueeze(-1).expand_as(self.static_out).to(self.static_out.dtype))
+
+    for batch_size in (1, 2):
+        static_in = torch.zeros(batch_size, 32, 16, dtype=torch.bfloat16)
+        static_len = (
+            torch.tensor(32, dtype=torch.long) if batch_size == 1 else torch.full((batch_size,), 32, dtype=torch.long)
+        )
+        static_out = torch.zeros(batch_size, 32, dtype=torch.bfloat16)
+        cb = CapturedBucket(
+            graph=ReplayCopyGraph(static_len, static_out),
+            static_in=static_in,
+            static_len=static_len,
+            static_out=static_out,
+        )
+        runner.captured_batch[(batch_size, 32)] = cb
+        if batch_size == 1:
+            runner.captured[32] = cb
+
+    mels = [torch.randn(1, length, 16, dtype=torch.bfloat16) for length in (7, 13, 21)]
+    with torch.inference_mode():
+        out = runner.maybe_encode_batch(mels)
+    assert out is not None
+    assert out.shape == (3, 32)
+    assert [int(out[i, 0].item()) for i in range(3)] == [7, 13, 21]
