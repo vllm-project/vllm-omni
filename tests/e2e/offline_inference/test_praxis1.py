@@ -104,7 +104,7 @@ def _generate(engine, observation, session_id, **extra):
     )
     assert len(outputs) == 1 and outputs[0].final_output_type == "actions"
     payload = outputs[0].multimodal_output
-    return np.asarray(payload["actions"]), payload["trajectory"]
+    return np.asarray(payload["actions"]), payload.get("trajectory")
 
 
 @hardware_test(res={"cuda": ["H100"]}, num_cards=1)
@@ -133,6 +133,12 @@ def test_praxis1_droid_context_reset_and_reference_drift(tmp_path):
                 assert frames.shape == (21, 3, 224, 832) and frames.dtype == torch.uint8
         repeated, _ = _generate(engine, _droid_observation(1), "droid", reset=True, end_session=True)
         np.testing.assert_array_equal(repeated, first)
+        # An action-only call skips the last video step and keeps the target bits.
+        action_only, trace = _generate(
+            engine, _droid_observation(1), "droid", end_session=True, return_diagnostics=False
+        )
+        assert trace is None
+        np.testing.assert_array_equal(action_only, first)
         # A completed episode restarts even without an explicit reset.
         restarted, _ = _generate(engine, _droid_observation(1), "droid", end_session=True)
         np.testing.assert_array_equal(restarted, first)
@@ -160,5 +166,8 @@ def test_praxis1_yam_two_arm_contract(tmp_path):
                 assert tuple(torch.as_tensor(trace["pred_frames"]).shape) == (21, 3, 256, 1248)
         repeated, _ = _generate(engine, _yam_observation(1), "yam", reset=True, end_session=True)
         np.testing.assert_array_equal(repeated, first)
+        action_only, trace = _generate(engine, _yam_observation(1), "yam", end_session=True, return_diagnostics=False)
+        assert trace is None
+        np.testing.assert_array_equal(action_only, first)
     finally:
         engine.close()
