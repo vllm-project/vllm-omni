@@ -241,6 +241,13 @@ def resolve_avatar_dac_device(
     return torch.device("cpu")
 
 
+def _use_refiner_video_qk(cfg: dict) -> bool:
+    enabled = cfg.get("fuse_refiner_video_qk", True)
+    if type(enabled) is not bool:
+        raise ValueError("model_config.fuse_refiner_video_qk must be a boolean")
+    return enabled
+
+
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
     if current_omni_platform.is_npu():
         return False
@@ -443,6 +450,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.stage_residency = cfg.get("stage_residency", "auto")
         if self.stage_residency not in ("auto", "resident", "cpu_offload"):
             raise ValueError("Vidu S3 stage_residency must be auto, resident or cpu_offload")
+        self.fuse_refiner_video_qk = _use_refiner_video_qk(cfg)
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
@@ -785,6 +793,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             enable_sm90_int8(refiner, self.device)
         elif self.variant == "pro" and current_omni_platform.is_cuda():
             refiner.enable_int8_autotune()
+        if not self.fuse_refiner_video_qk:
+            for block in refiner.vidu_blocks:
+                block.self_attention.fuse_video_qk = False
         if self.refiner_cuda_graph:
             refiner.enable_refiner_graph()
         return refiner

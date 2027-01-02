@@ -12,6 +12,13 @@ with 32 GiB each and run one offline request at a time through `Omni`.
 | `avatar-mini`, `editing-mini` | Dense INT8 | `ulysses_degree=4` | CPU |
 | `avatar-pro`, `editing-pro` | MoE W4A8 | `tensor_parallel_size=4` | Sharded across the four TP ranks |
 
+On Ascend 910B (A2), eligible dense backbone calls and all dense refiner
+block variants automatically fuse RMS normalization and
+modulation for contiguous BF16 inputs of width 4096 when Triton-Ascend is
+available. After attention, one kernel produces both the residual update
+and the MLP input. Other layouts and devices, including A3 and A5, keep
+the existing implementations. No configuration change is required.
+
 ## Environment
 
 Follow the [NPU installation guide](../../docs/getting_started/installation/npu.md)
@@ -138,6 +145,24 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
+
+## Automatic dense refiner video Q/K fusion on Ascend A2
+
+The Vidu S3 dense refiner automatically fuses video Q/K RMSNorm and
+three-axis RoPE on Ascend 910B with Triton-Ascend. Dispatch is independent
+of the model variant and world size. After sequence-to-head redistribution,
+each rank checks its local inputs before launching the kernel.
+
+The kernel accepts contiguous BF16 QKV shaped `[tokens, local_heads, 1, 3, 128]`,
+BF16 norm weights of length 128 and FP32 cosine and sine tables shaped
+`[tokens, 64]` with rotary widths `(32, 48, 48)`. It computes in FP32 and
+stores BF16 Q/K. V and audio processing are unchanged.
+
+The shared `apply_refiner_qkv` helper delegates to the NPU platform. A5
+retains the MindIE-SD Eagle path for video and audio, independent of the
+A2 switch. Unsupported inputs use the original normalization and RoPE. Reduction
+order can affect rounding. To compare outputs or disable only this fusion,
+set `model_config.fuse_refiner_video_qk: false`.
 
 ## Avatar Mini VAE on Ascend A2
 

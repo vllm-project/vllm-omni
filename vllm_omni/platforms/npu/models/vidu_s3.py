@@ -88,6 +88,78 @@ def fused_swiglu(projected: Tensor) -> Tensor:
     return torch_npu.npu_swiglu(projected, dim=-1)
 
 
+def _has_ascend_triton() -> bool:
+    try:
+        from vllm.triton_utils import HAS_TRITON, triton
+    except (AttributeError, ImportError, OSError):
+        return False
+    if not HAS_TRITON:
+        return False
+    backends = getattr(getattr(triton, "backends", None), "backends", None)
+    return isinstance(backends, dict) and ("ascend" in backends or "npu" in backends)
+
+
+def supports_refiner_video_qk(device: torch.device) -> bool:
+    return _is_910b(device) and _has_ascend_triton()
+
+
+def try_rms_norm_affine(
+    x: Tensor,
+    scale: Tensor,
+    residual: Tensor | None = None,
+    *,
+    selector: Tensor | None = None,
+    round_norm: bool = False,
+    mlp_scale: Tensor | None = None,
+) -> Tensor | tuple[Tensor, Tensor] | None:
+    """Return None to preserve the original implementation outside the validated A2 layouts."""
+    if not _is_910b(x.device) or not _has_ascend_triton():
+        return None
+    if (
+        x.ndim not in (2, 3)
+        or x.shape[-1] != 4096
+        or not x.numel()
+        or not x.is_contiguous()
+        or x.dtype != torch.bfloat16
+    ):
+        return None
+    if scale.device != x.device or scale.dtype != (x.dtype if round_norm else torch.float32):
+        return None
+    if not scale.ndim or scale.shape[-1] != x.shape[-1] or scale.stride(-1) != 1:
+        return None
+    if selector is None:
+        if scale.numel() != x.shape[-1] or scale.ndim > x.ndim:
+            return None
+    elif (
+        round_norm
+        or scale.ndim != 2
+        or scale.shape[0] != 2
+        or selector.shape != (x.shape[-2],)
+        or selector.device != x.device
+        or not selector.is_contiguous()
+        or selector.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    if residual is not None and (
+        residual.shape != x.shape
+        or residual.dtype != x.dtype
+        or residual.device != x.device
+        or not residual.is_contiguous()
+    ):
+        return None
+    if mlp_scale is not None and (
+        residual is None
+        or mlp_scale.shape != scale.shape
+        or mlp_scale.stride() != scale.stride()
+        or mlp_scale.dtype != scale.dtype
+        or mlp_scale.device != scale.device
+    ):
+        return None
+    from .vidu_s3_rms_norm import rms_norm_affine
+
+    return rms_norm_affine(x, scale, residual, selector=selector, round_norm=round_norm, mlp_scale=mlp_scale)
+
+
 def refiner_rms_norm(values: Tensor) -> Tensor:
     import torch_npu
 
@@ -290,9 +362,21 @@ def try_eagle_avatar_qkv(
     )
 
 
-def try_eagle_refiner_qkv(
-    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases
+def try_refiner_qkv(
+    packed: Tensor, q_weight: Tensor, k_weight: Tensor, phases: RotaryPhases, *, fuse_video_qk: bool
 ) -> tuple[Tensor, Tensor, Tensor] | None:
+    """Dispatch single-batch [T,H,3,D] inputs without copying the packed projection."""
+    if _is_910b(packed.device):
+        if not fuse_video_qk or not _has_ascend_triton():
+            return None
+        from .vidu_s3_refiner import try_refiner_video_qk
+
+        # Restore the singleton batch axis expected by the A2 video kernel.
+        fused = try_refiner_video_qk(packed.unsqueeze(2), q_weight, k_weight, phases)
+        if fused is None:
+            return None
+        q, k = fused
+        return q, k, packed.select(-2, 2).transpose(0, 1).unsqueeze(0)
     return _eagle_qkv(packed, q_weight, k_weight, phases, output_bnsd=True, norm_out_fp32=True)
 
 

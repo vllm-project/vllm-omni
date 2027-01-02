@@ -86,7 +86,50 @@ def _refiner_affine_kernel(
     tl.store(out_ptr + row * width + cols, out, mask)
 
 
-def refiner_affine(x, scale, residual=None, *, selector=None):
+def backbone_affine(norm, x: Tensor, scale: Tensor, residual: Tensor | None = None) -> Tensor:
+    """The backbone rounds the normalized values before applying the scale."""
+    if x.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        result = vidu_s3.try_rms_norm_affine(x, scale, residual, round_norm=True)
+        if result is not None:
+            return result
+    delta = norm(x) * scale
+    return delta if residual is None else residual + delta
+
+
+def backbone_affine_pair(norm, x: Tensor, gate: Tensor, residual: Tensor, mlp_scale: Tensor) -> tuple[Tensor, Tensor]:
+    """Return the updated residual and the MLP input derived from it."""
+    if x.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        result = vidu_s3.try_rms_norm_affine(x, gate, residual, round_norm=True, mlp_scale=mlp_scale)
+        if result is not None:
+            return result
+    updated = residual + norm(x) * gate
+    return updated, norm(updated) * mlp_scale
+
+
+def refiner_affine_pair(x, gate, residual, mlp_scale, *, selector=None, prefer_fused=False):
+    """Apply the same token selection to both refiner modulations."""
+    if prefer_fused and x.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        result = vidu_s3.try_rms_norm_affine(x, gate, residual, selector=selector, mlp_scale=mlp_scale)
+        if result is not None:
+            return result
+    updated = refiner_affine(x, gate, residual, selector=selector)
+    return updated, refiner_affine(updated, mlp_scale, selector=selector)
+
+
+def refiner_affine(x, scale, residual=None, *, selector=None, prefer_fused=False):
+    if prefer_fused and x.device.type == "npu":
+        from vllm_omni.platforms.npu.models import vidu_s3
+
+        result = vidu_s3.try_rms_norm_affine(x, scale, residual, selector=selector)
+        if result is not None:
+            return result
+
     width = x.shape[-1]
     rows = x.numel() // width if width > 0 else 0
     has_selector = selector is not None

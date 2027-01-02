@@ -839,6 +839,174 @@ def test_vidu_refiner_affine(device: torch.device) -> None:
     torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=tol, atol=tol)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("selected", [False, True])
+def test_vidu_affine_pair_fallback(selected: bool) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import fused
+
+    x = torch.linspace(-2, 2, 3 * 128, dtype=torch.bfloat16).view(1, 3, 128)
+    residual = x.flip(-1)
+    scales = torch.linspace(-0.7, 1.3, 2 * 4 * 128).view(2, 4, 128)
+    gate, mlp_scale = scales[:, 1], scales[:, 2]
+    selector = torch.tensor([0, 1, 0]) if selected else None
+    if not selected:
+        gate, mlp_scale = gate[0], mlp_scale[0]
+
+    def norm(values):
+        values = values.float()
+        return values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+
+    def rounded(values):
+        return norm(values).bfloat16()
+
+    bg, bs = scales[0, 1:3].bfloat16()
+    updated = residual + rounded(x) * bg
+    assert torch.equal(fused.backbone_affine(rounded, x, bg, residual), updated)
+    actual, mlp = fused.backbone_affine_pair(rounded, x, bg, residual, bs)
+    assert torch.equal(actual, updated)
+    assert torch.equal(mlp, rounded(updated) * bs)
+
+    actual, mlp = fused.refiner_affine_pair(x, gate, residual, mlp_scale, selector=selector, prefer_fused=True)
+    updated = residual + (norm(x) * (gate[selector] if selected else gate)).bfloat16()
+    assert torch.equal(actual, updated)
+    assert torch.equal(mlp, (norm(updated) * (mlp_scale[selector] if selected else mlp_scale)).bfloat16())
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("name", ["Ascend910_9391", "Ascend950"])
+def test_vidu_affine_non_a2_skips_triton(name, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda _: name)))
+    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", lambda: pytest.fail("unexpected Triton probe"))
+    x = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    assert vidu_s3.try_rms_norm_affine(x, None) is None
+
+
+@pytest.mark.parametrize("device", [_ASCEND[0]], indirect=True)
+@pytest.mark.parametrize("name", ["Ascend910_9391", "Ascend950", "Ascend910B4-1"])
+def test_vidu_affine_fallback_outputs(device, name, monkeypatch):
+    import torch_npu
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels import fused
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    x, residual = torch.randn(2, 25, 4096, device=device, dtype=torch.bfloat16).unbind()
+    gate, scale = torch.randn(2, 4096, device=device).unbind()
+    norm = RMSNorm(4096, affine=False)
+    updated = residual + norm(x) * gate.bfloat16()
+    expected = updated, norm(updated) * scale.bfloat16()
+    video = fused.refiner_affine(x, gate, residual)
+    refiner = video, fused.refiner_affine(video, scale)
+
+    monkeypatch.setattr(torch_npu.npu, "get_device_name", lambda *_: name)
+
+    def unavailable():
+        if not name.startswith("Ascend910B"):
+            pytest.fail("unexpected Triton probe")
+        return False
+
+    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", unavailable)
+    actual = fused.backbone_affine_pair(norm, x, gate.bfloat16(), residual, scale.bfloat16())
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    actual = fused.refiner_affine_pair(x, gate, residual, scale, prefer_fused=True)
+    torch.testing.assert_close(actual, refiner, rtol=0, atol=0)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("available", "backends", "expected"),
+    [
+        (False, {"ascend": None}, False),
+        (True, None, False),
+        (True, {"cuda": None}, False),
+        (True, {"ascend": None}, True),
+        (True, {"npu": None}, True),
+    ],
+)
+def test_vidu_affine_triton_provider(available, backends, expected, monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm import triton_utils
+
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", available)
+    monkeypatch.setattr(triton_utils, "triton", SimpleNamespace(backends=SimpleNamespace(backends=backends)))
+    assert vidu_s3._has_ascend_triton() is expected
+
+
+@pytest.mark.cpu
+def test_vidu_affine_unsupported_layouts(monkeypatch):
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    monkeypatch.setattr(vidu_s3, "_is_910b", lambda _: True)
+    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", lambda: False)
+    x = torch.ones(3, 4096, dtype=torch.bfloat16)
+    scale = torch.ones(4096)
+    op = vidu_s3.try_rms_norm_affine
+    assert op(x, scale) is None
+    monkeypatch.setattr(vidu_s3, "_has_ascend_triton", lambda: True)
+    assert op(x[:0], scale) is None
+    assert op(x[::2], scale) is None
+    assert op(x.float(), scale) is None
+    assert op(x, scale, x.float()) is None
+    assert op(x, scale, x, mlp_scale=scale.bfloat16()) is None
+    assert op(x, scale.expand(2, -1), selector=torch.zeros(2, dtype=torch.long)) is None
+
+
+@pytest.mark.parametrize("device", [_ASCEND[0]], indirect=True)
+@pytest.mark.parametrize("kind", ["backbone", "audio", "video"])
+def test_vidu_a2_affine_launch_and_parity(device, kind, monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import fused
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    if not torch.npu.get_device_name(device).startswith("Ascend910B"):
+        pytest.skip("Requires Ascend 910B")
+    assert vidu_s3._has_ascend_triton(), "The A2 fusion test requires Triton-Ascend"
+    from vllm_omni.platforms.npu.models import vidu_s3_rms_norm
+
+    launches = []
+    launch = vidu_s3_rms_norm.rms_norm_affine
+
+    def track(*args, **kwargs):
+        launches.append(kwargs["mlp_scale"] is not None)
+        return launch(*args, **kwargs)
+
+    monkeypatch.setattr(vidu_s3_rms_norm, "rms_norm_affine", track)
+    generator = torch.Generator().manual_seed(42)
+    shape = {"backbone": (129, 4096), "audio": (1, 25, 4096), "video": (1, 1152, 4096)}[kind]
+    x = torch.randn(shape, generator=generator, dtype=torch.bfloat16).to(device)
+    residual = torch.randn(shape, generator=generator, dtype=torch.bfloat16).to(device)
+    scales = torch.randn(2, 4, 4096, generator=generator).to(device)
+    if kind == "backbone":
+        norm = RMSNorm(4096, affine=False)
+        gate, scale = scales[0, 1:3].bfloat16()
+        delta = norm(x) * gate
+        updated = residual + delta
+        expected = norm(updated) * scale
+        plain = fused.backbone_affine(norm, x, gate)
+        single = fused.backbone_affine(norm, x, gate, residual)
+        actual, mlp = fused.backbone_affine_pair(norm, x, gate, residual, scale)
+    else:
+        selector = (torch.arange(shape[1], device=device) >= 17).long() if kind == "video" else None
+        gate, scale = (scales[:, 1], scales[:, 2]) if selector is not None else scales[0, 1:3]
+        delta = fused.refiner_affine(x, gate, selector=selector)
+        updated = residual + delta
+        expected = fused.refiner_affine(updated, scale, selector=selector)
+        plain = fused.refiner_affine(x, gate, selector=selector, prefer_fused=True)
+        single = fused.refiner_affine(x, gate, residual, selector=selector, prefer_fused=True)
+        actual, mlp = fused.refiner_affine_pair(x, gate, residual, scale, selector=selector, prefer_fused=True)
+    assert launches == [False, False, True]
+    for output, reference in ((plain, delta), (single, updated), (actual, updated), (mlp, expected)):
+        torch.testing.assert_close(output.cpu(), reference.cpu(), rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("device", [_CUDA], indirect=True)
 def test_vidu_dac_audio_vae_staging_roundtrip(device: torch.device, tmp_path) -> None:
     import gc
@@ -1179,6 +1347,80 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("a2", [True, False])
+def test_refiner_qkv_platform_dispatch(monkeypatch, enabled, a2):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm import triton_utils
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    packed = torch.randn(7, 2, 3, 128, dtype=torch.bfloat16)
+    w = torch.ones(128, dtype=packed.dtype)
+    phases = RotaryPhases(torch.ones(7, 64), torch.zeros(7, 64), (32, 48, 48))
+    monkeypatch.setattr(vidu_s3, "_is_910b", lambda device: a2)
+    eagle = Mock(return_value=tuple(packed.transpose(0, 1).unsqueeze(0).unbind(-2)))
+    monkeypatch.setattr(vidu_s3, "_eagle_qkv", eagle)
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", True)
+    monkeypatch.setattr(triton_utils, "triton", SimpleNamespace(backends=SimpleNamespace(backends={"cuda": None})))
+    monkeypatch.setitem(sys.modules, "vllm_omni.platforms.npu.models.vidu_s3_refiner", None)
+    result = vidu_s3.try_refiner_qkv(packed, w, w, phases, fuse_video_qk=enabled)
+    if a2:
+        assert result is None
+        eagle.assert_not_called()
+    else:
+        assert result is eagle.return_value
+        eagle.assert_called_once_with(packed, w, w, phases, output_bnsd=True, norm_out_fp32=True)
+
+
+@pytest.mark.parametrize("device", [_A2], indirect=True)
+@pytest.mark.parametrize("tokens", [1, 33, 65])
+def test_refiner_video_qk(device, tokens):
+    from unittest.mock import patch
+
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import RotaryPhases, apply_refiner_qkv
+    from vllm_omni.platforms.npu.models import vidu_s3_refiner
+    from vllm_omni.platforms.npu.models.vidu_s3 import _is_910b
+    from vllm_omni.platforms.npu.models.vidu_s3_refiner import try_refiner_video_qk
+
+    if not _is_910b(device):
+        pytest.skip("Requires Ascend 910B")
+    generator = torch.Generator().manual_seed(7)
+    qkv = torch.randn(tokens, 3, 1, 3, 128, generator=generator).to(device, torch.bfloat16)
+    original = qkv.clone()
+    weights = torch.randn(2, 128, generator=generator).to(device, torch.bfloat16)
+    angles = torch.randn(tokens, 64, generator=generator).to(device)
+    phases = RotaryPhases(angles.cos(), angles.sin(), (32, 48, 48))
+    packed = qkv.permute(2, 0, 1, 3, 4)
+    launched = []
+
+    def observe(*args):
+        result = try_refiner_video_qk(*args)
+        assert result is not None
+        launched.append(result)
+        return result
+
+    with patch.object(vidu_s3_refiner, "try_refiner_video_qk", side_effect=observe) as launch:
+        baseline = apply_refiner_qkv(packed, phases, *weights, fuse_video_qk=False)
+        launch.assert_not_called()
+        q, k, v = apply_refiner_qkv(packed, phases, *weights, fuse_video_qk=True)
+        launch.assert_called_once()
+        assert launch.call_args.args[0].data_ptr() == qkv.data_ptr()
+    assert q is launched[0][0] and k is launched[0][1]
+    assert v.data_ptr() == baseline[2].data_ptr()
+    torch.testing.assert_close(v, baseline[2], rtol=0, atol=0)
+    torch.testing.assert_close((q, k), baseline[:2], rtol=0.008, atol=1e-5)
+    assert torch.equal(qkv, original)
+    assert try_refiner_video_qk(qkv.float(), *weights, phases) is None
+    assert try_refiner_video_qk(qkv, *weights, phases._replace(widths=(64, 32, 32))) is None
+    assert try_refiner_video_qk(qkv.expand(-1, -1, 2, -1, -1), *weights, phases) is None
+
+
 @pytest.fixture
 def eagle_calls(device, monkeypatch):
     from vllm_omni.platforms.npu.models import vidu_s3
@@ -1214,7 +1456,7 @@ def test_vidu_eagle_qkv(device, eagle_calls, monkeypatch, widths, save_kv) -> No
     phases = rope.RotaryPhases(angles.cos().to(device), angles.sin().to(device), widths)
     if save_kv is None:
         packed = packed[:, 8:] if widths == (32,) else packed
-        run = partial(rope.apply_refiner_qkv, packed.unsqueeze(0), phases, qw, kw)
+        run = partial(rope.apply_refiner_qkv, packed.unsqueeze(0), phases, qw, kw, fuse_video_qk=widths == (32, 48, 48))
     else:
         run = partial(rope.apply_avatar_qkv, packed, phases, qw, kw, save_kv=save_kv)
     actual = run()
@@ -1272,7 +1514,7 @@ def test_vidu_qkv_fallback(device, monkeypatch) -> None:
     monkeypatch.setattr(vidu_s3, "_eagle_qkv_op", lambda: pytest.fail("unsupported input reached Eagle"))
     empty = rope.RotaryPhases(phases.cos[:0], phases.sin[:0], phases.widths)
     assert vidu_s3.try_eagle_avatar_qkv(packed[:0], w, w, empty, save_kv=True) is None
-    assert vidu_s3.try_eagle_refiner_qkv(packed.float(), w, w, phases) is None
+    assert vidu_s3.try_refiner_qkv(packed.float(), w, w, phases, fuse_video_qk=True) is None
 
 
 @pytest.mark.cpu
