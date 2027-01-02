@@ -20,8 +20,6 @@ connectors:
     name: SharedMemoryConnector
     extra:
       # Opt in to the stateful streaming decoder on CUDA.
-      # New ICL reference lengths trigger lazy graph capture and may increase
-      # first-packet latency; warm up with representative references before measuring.
       # Continuous incremental history differs from legacy window recomputation
       # and may change WER. Validate quality on your workload before enabling.
       decode_streaming: false

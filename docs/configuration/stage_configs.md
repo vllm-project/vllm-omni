@@ -932,6 +932,12 @@ Keep `decode_batch_max_size` consistent with the intended maximum too; the
 stateful graph path currently groups according to the captured buckets, while
 the stateless path also uses the explicit maximum.
 
+With `decode_streaming`, a voice-clone reference that doesn't fill the decoder's
+72-frame window is decoded in power-of-two pieces. Their graphs are captured at
+startup, so a new reference length doesn't capture graphs while a request waits.
+A group larger than the largest captured batch bucket is decoded whole, without
+graphs.
+
 B4 remains experimental. First-packet latency alone does not establish
 uninterrupted playback. Validate inter-chunk arrival times, buffering, WER and
 speaker similarity before adopting either batching preset for a production

@@ -76,6 +76,7 @@ def test_icl_graph_matches_eager_across_reordered_chunks():
         decoder, num_slots=2, max_batch_size=2, batch_sizes=[1, 2], frame_sizes=[1, 25], capture=False
     )
     eager.graphs = {frames: eager.decoder for frames in graphed.graphs}
+    eager.prefix_pieces = {frames: eager.decoder for frames in graphed.prefix_pieces}
     torch.manual_seed(23)
     prefix_frames = 12
     lengths = (1, 25, 25, 25, 25)
@@ -143,3 +144,49 @@ def test_initial_full_window_matches_split_priming_and_continuation():
     torch.testing.assert_close(
         whole(codes[:, 72:], slots, pos + 72), split(codes[:, 72:], slots, pos + 72), rtol=0.02, atol=0.02
     )
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@pytest.mark.parametrize("prefix_frames", [1, 12, 53, 71])
+@torch.inference_mode()
+def test_short_reference_pieces_match_whole_priming(monkeypatch, prefix_frames):
+    decoder = _make_decoder().to(device="cuda", dtype=torch.bfloat16)
+    decoder.config.head_dim = decoder.config.hidden_size // decoder.config.num_attention_heads
+    for module in decoder.modules():
+        if hasattr(module, "embedding_sum") and hasattr(module, "cluster_usage"):
+            module.embedding_sum.uniform_(-1, 1)
+            module.cluster_usage.fill_(1)
+    decoder.config.sliding_window = 72
+    backend = StreamingCode2Wav(
+        decoder, num_slots=2, max_batch_size=2, batch_sizes=[1, 2], frame_sizes=[1, 25], capture=True
+    )
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda *_args, **_kwargs: pytest.fail("captured during a request"))
+    oracle = StreamingCodecDecoder(decoder, 2)
+    control = StreamingCodecDecoder(decoder, 2)
+    slots = torch.arange(2, device="cuda", dtype=torch.int32)
+    codes = torch.randint(0, decoder.config.codebook_size, (2, oracle.nq, prefix_frames + 26), device="cuda")
+    reference = codes[:, :, :prefix_frames].transpose(1, 2).contiguous()
+    wrong_reference = (reference + 1) % decoder.config.codebook_size
+    oracle(reference, slots, torch.zeros_like(slots), initial=True)
+    control(wrong_reference, slots, torch.zeros_like(slots), initial=True)
+    cursor = prefix_frames
+    for ordinal, length in enumerate((1, 25)):
+        chunk = codes[:, :, 0 if ordinal == 0 else cursor : cursor + length]
+        actual = backend.decode(
+            chunk,
+            [chunk.shape[-1]] * 2,
+            request_ids=["0", "1"],
+            caches=[{"prefix_frames": prefix_frames}] * 2,
+            terminal=[False, False],
+            legacy_decoder=decoder,
+            chunk_size=300,
+            left_context_size=25,
+        )
+        suffix = codes[:, :, cursor : cursor + length].transpose(1, 2).contiguous()
+        expected = oracle(suffix, slots, torch.full_like(slots, cursor))
+        wrong = control(suffix, slots, torch.full_like(slots, cursor))
+        scale = expected.abs().max()
+        assert scale > 0
+        assert (torch.cat(actual) - expected).abs().max() / scale < 0.05
+        assert (wrong - expected).abs().max() / scale > 0.25
+        cursor += length
