@@ -1199,7 +1199,7 @@ class BooguImageTransformer2DModel(nn.Module):
         "BooguImageContextRefinerTransformerBlock",
         "BooguImageSingleStreamTransformerBlock",
     ]
-    _layerwise_offload_blocks_attrs = ["single_stream_layers", "double_stream_layers"]
+    _layerwise_offload_blocks_attrs = ["double_stream_layers", "single_stream_layers"]
     # Boundary outputs are hidden states, masks, and RoPE; each triplet is in
     # image/reference/context order so tensors sharing a sequence reuse metadata.
     # Twelve entries: 3 hidden states (dim=3), 3 masks (dim=2), then the

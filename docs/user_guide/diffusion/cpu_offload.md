@@ -49,6 +49,7 @@ higher-priority strategy is selected.
 
 | Architecture | Example models | DiT class | Model-level | Layerwise | Distributed layerwise | Layerwise block attributes |
 | --- | --- | --- | :---: | :---: | :---: | --- |
+| BooguImagePipeline | `Boogu/Boogu-Image-0.1-Base` | `BooguImageTransformer2DModel` | yes | yes | rank-local | `double_stream_layers`, `single_stream_layers` |
 | Flux2Pipeline | `black-forest-labs/FLUX.2-dev` | `Flux2Transformer2DModel` | yes | yes | — | `transformer_blocks`, `single_transformer_blocks` |
 | LongCatImagePipeline | `meituan-longcat/LongCat-Image` | `LongCatImageTransformer2DModel` | — | yes | — | `transformer_blocks`, `single_transformer_blocks` |
 | NextStep11Pipeline | `stepfun-ai/NextStep-1.1` | `NextStepModel` | — | yes | — | `layers` |

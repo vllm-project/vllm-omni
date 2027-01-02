@@ -36,6 +36,18 @@ packed by the same path on its first offload; a module whose host copies are
 already pinned is left alone. Persistent module-residency stagers use the same
 packing for their immutable pinned masters.
 
+For selected components in `OffloadPlan.immutable_component_paths`, the
+sequential backend prepares pinned CPU masters before rebinding any module.
+For encoders in `mutable_buffer_paths`, buffers move separately to preserve
+updates made during forward.
+If pinning fails, the pipeline falls back to regular pageable swaps.
+
+Compatible CUDA hooks can retain a bounded subset of immutable storages across
+swaps. The stager selects whole physical storages largest first and counts
+aliases once. Uncached storages still load from the CPU master on demand. On a
+load OOM, the stager releases its cached weights and retries once without
+retention. Fixed-address staging for decode graphs uses a separate policy.
+
 Before forward returns control to the model, the hook synchronizes the active
 platform so compute cannot race the transfer. XPU uses blocking device-to-host
 copies because its allocator cannot safely evict storage while an asynchronous

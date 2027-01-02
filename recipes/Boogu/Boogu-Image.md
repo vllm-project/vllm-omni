@@ -113,8 +113,9 @@ curl -s http://localhost:8091/v1/chat/completions \
   active whenever `guidance_scale > 1.0`.
 - **Recommended settings:** `num_inference_steps=28`-`50`, `guidance_scale=4.0`.
   The model's maximum native resolution is 2K.
-- **Known limitations (not yet supported):** CPU offload
-  (`--enable-cpu-offload` / `--enable-layerwise-offload`), Cache-DiT
+- **CUDA memory:** Use `--enable-cpu-offload` for model-level offload or
+  `--enable-layerwise-offload` to stream the DiT blocks in forward order.
+- **Known limitations (not yet supported):** Cache-DiT
   (`--cache-backend cache_dit`), and TP / SP / HSDP multi-GPU parallelism.
 
 ### 2 x H100 (CFG parallel, Base T2I)
