@@ -738,6 +738,35 @@ class MiniMaxH3MLP(nn.Module):
         )
 
 
+def adaln_layer_stays_unquantized(
+    quant_config: QuantizationConfig | None,
+    out_features: int,
+    prefix: str,
+) -> bool:
+    """Return True when an AdaLN linear will stay unquantized BF16 under ``quant_config``."""
+    if quant_config is None:
+        return True
+    from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+
+    match_mode = getattr(quant_config, "ignored_layers_match_mode", "exact")
+    skip_kwargs = {"match_mode": match_mode} if match_mode != "exact" else {}
+    if is_layer_skipped(
+        prefix=prefix,
+        ignored_layers=getattr(quant_config, "ignored_layers", None) or [],
+        fused_mapping=getattr(quant_config, "packed_modules_mapping", None) or {},
+        **skip_kwargs,
+    ):
+        return True
+    if current_omni_platform.is_npu() and quant_config.get_name() == "int8":
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        from vllm_omni.quantization.int8_config import NPU_QUANT_MATMUL_MAX_OUT_FEATURES
+
+        tp_size = max(get_tensor_model_parallel_world_size(), 1)
+        return (out_features // tp_size) > NPU_QUANT_MATMUL_MAX_OUT_FEATURES
+    return False
+
+
 class _SharedAdalnWeightStager:
     """Stage one AdaLN projection at a time using a cache-owned device buffer."""
 
@@ -821,10 +850,12 @@ class MiniMaxH3AdalnProj(nn.Module):
         self._adaln_cache = adaln_cache
         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
-        self._weight_stager: _SharedAdalnWeightStager | None = None
-        if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
-            raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
+        self._weight_stager: _SharedAdalnWeightStager | None = None
+        if self._online_checkpoint and quant_config is not None:
+            raise ValueError("MiniMax H3 online AdaLN requires unquantized BF16 weights")
+        if self._offload_weights and not adaln_layer_stays_unquantized(quant_config, out_features, self._cache_name):
+            self._offload_weights = False
         self.expand_ratio = expand_ratio
         self.modality_num = modality_num
         self.hidden_size = arch.hidden_size
@@ -844,6 +875,13 @@ class MiniMaxH3AdalnProj(nn.Module):
                     quant_config=quant_config,
                     prefix=f"{prefix}.linear",
                 )
+            quant_method = getattr(self.linear, "quant_method", None)
+            if (
+                self._offload_weights
+                and quant_method is not None
+                and not isinstance(quant_method, UnquantizedLinearMethod)
+            ):
+                raise ValueError(f"MiniMax H3 AdaLN offload requires unquantized BF16 weights for {self._cache_name}")
 
     def _apply(self, fn, recurse=True):
         self._weight_stager = None

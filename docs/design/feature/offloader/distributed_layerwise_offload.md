@@ -222,9 +222,10 @@ weights. Registered parameter names remain intact for checkpoint loading.
 Independent roots must contain materialized CPU weights and must not overlap
 or alias another owner, including through shared storage. Their enclosing DiT
 must have a streamable block stack. A root cannot overlap a stackless
-on-demand component whose lifecycle DLO does not control. Unsupported topology,
-AllGather, HSDP, and loader-owned host plans fail before placement. Startup
-failure still releases any host lease already owned by the backend.
+on-demand component whose lifecycle DLO does not control. Both rank-local and
+AllGather DLO honor the inventory; non-DLO strategies, HSDP, and loader-owned
+host plans fail before placement. Startup failure still releases any host lease
+already owned by the backend.
 
 Native MiniMax-H3-Image uses this boundary to compose its existing exact AdaLN
 cache with rank-local CUDA TP1 or TP2 DLO. AdaLN projection masters stay on CPU
