@@ -9,6 +9,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from tests.model_executor.models.qwen3_tts.test_qwen3_tts_incremental_decode import _make_small_decoder
 from vllm_omni.data_entry_keys import to_dict
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import PRECOMPUTED_TEXT_IDS_KEY
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_code2wav import (
@@ -28,6 +29,7 @@ class _FakeDecoder(nn.Module):
     def __init__(self, total_upsample: int = _TOTAL_UPSAMPLE):
         super().__init__()
         self.total_upsample = total_upsample
+        self.precompute_codebook_embeddings = Mock()
         self.decode_calls: list[dict[str, object]] = []
         self.batched_decode_calls: list[dict[str, object]] = []
         self.batched_decode_codes: list[torch.Tensor] = []
@@ -774,6 +776,7 @@ def test_streaming_codec_is_built_by_the_warmup_hook(monkeypatch):
 
     _load_weights_noop(model)
     assert built == []
+    model.decoder.precompute_codebook_embeddings.assert_not_called()
 
     model.capture_auxiliary_graphs()
     model.capture_auxiliary_graphs()
@@ -1280,6 +1283,60 @@ def test_load_weights_uses_model_dtype_before_precomputing_caches(dtype):
     assert _load_weights_noop(model) == {"decoder.fake_weight"}
     assert model.decoder.weight.dtype is dtype
     assert cache_dtypes == [dtype]
+
+
+@torch.inference_mode()
+def test_codebook_embeddings_reused_and_refreshed_on_reload():
+    model = _make_model(device=torch.device("cuda"), async_chunk=True)
+    decoder = model.decoder = _make_small_decoder().bfloat16()
+    books = (decoder.quantizer.rvq_first, decoder.quantizer.rvq_rest)
+    for i, rvq in enumerate(books):
+        book = rvq.vq.layers[0]._codebook
+        book.embedding_sum.fill_((i + 1) * 0.01)
+        book.cluster_usage[:4] = torch.tensor([0, 1e-6, 0.5, 3])
+    codes = torch.tensor([[[0, 2, 2], [3, 1, 0]], [[3, 1, 0], [1, 2, 3]]])
+    expected = decoder.quantizer.decode(codes)
+    keys = set(decoder.state_dict())
+
+    with (
+        patch("vllm_omni.platforms.current_omni_platform.is_cuda", return_value=True),
+        patch.object(decoder, "to", return_value=decoder),
+    ):
+        _load_weights_noop(model)
+        with patch.object(nn.functional, "embedding", wraps=nn.functional.embedding) as lookup:
+            for _ in range(2):
+                torch.testing.assert_close(decoder.quantizer.decode(codes), expected, rtol=0, atol=0)
+        weights = [call.args[1] for call in lookup.call_args_list]
+        assert len(weights) == 4
+        assert weights[0] is weights[2] and weights[1] is weights[3]
+        assert set(decoder.state_dict()) == keys
+
+        for rvq in books:
+            rvq.vq.layers[0]._codebook.embedding_sum.zero_()
+        _load_weights_noop(model)
+        assert torch.count_nonzero(decoder.quantizer.decode(codes)) == 0
+
+
+@torch.no_grad()
+def test_codebook_cache_invalidated_on_cast_and_state_dict_load():
+    decoder = _make_small_decoder()
+    book = decoder.quantizer.rvq_first.vq.layers[0]._codebook
+    codes = torch.tensor([[0, 1]])
+    book.embedding_sum.fill_(0.9)
+    book.cluster_usage.fill_(3.0)
+    decoder.precompute_codebook_embeddings()
+    decoder.bfloat16()
+    expected = book.embedding_sum[:2] / book.cluster_usage[:2, None]
+    torch.testing.assert_close(book.decode(codes)[0], expected, rtol=0, atol=0)
+
+    decoder.precompute_codebook_embeddings()
+    with torch.enable_grad():
+        assert book.decode(codes).requires_grad
+
+    state = book.state_dict()
+    state["embedding_sum"] = torch.zeros_like(book.embedding_sum)
+    book.load_state_dict(state)
+    assert torch.count_nonzero(book.decode(codes)) == 0
 
 
 @pytest.mark.parametrize("capture_fails", [False, True])

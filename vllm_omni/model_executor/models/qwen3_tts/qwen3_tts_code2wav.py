@@ -1139,12 +1139,14 @@ class Qwen3TTSCode2Wav(nn.Module):
             decode_cudnn_benchmark = False
             decode_time_major_conv = False
 
-        if decode_streaming:
-            from vllm_omni.platforms import current_omni_platform
+        from vllm_omni.platforms import current_omni_platform
 
+        if decode_streaming:
             if not self._async_chunk or device.type != "cuda" or not current_omni_platform.is_cuda():
                 raise ValueError("Qwen3-TTS decode_streaming requires async_chunk and a CUDA Code2Wav stage")
             # The streaming backend supplies graphs for both xvec and ICL.
+        elif device.type == "cuda" and current_omni_platform.is_cuda():
+            self.decoder.precompute_codebook_embeddings()
 
         if decode_enable_tf32 and device.type == "cuda":
             # PyTorch exposes TF32 controls as process-wide CUDA backend
