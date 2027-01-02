@@ -12,6 +12,7 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -890,6 +891,17 @@ def _rgb_frames_command(path: str, frame_count: int, indices: list[int] | None =
     return [*command, "-vsync", "0", "-frames:v", str(frame_count), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
 
+def _decode_rgb_frames(command: list[str], decode: Callable[[list[str]], np.ndarray]) -> np.ndarray:
+    try:
+        return decode(command)
+    except subprocess.CalledProcessError as exc:
+        # FFmpeg 9 removed -vsync. Older releases do not understand -fps_mode.
+        if b"Unrecognized option 'vsync'" not in (exc.stderr or b""):
+            raise
+    sync = command.index("-vsync", command.index("-map"))
+    return decode([*command[:sync], "-fps_mode", "passthrough", *command[sync + 2 :]])
+
+
 def _decode_resized_video_frames_ffmpeg(
     path: str, *, frame_count: int, width: int, height: int, size: tuple[int, int]
 ) -> np.ndarray:
@@ -903,27 +915,33 @@ def _decode_resized_video_frames_ffmpeg(
     resized = np.empty((frame_count, size[1], size[0], 3), dtype=np.uint8)
     source = np.empty((height, width, 3), dtype=np.uint8)
     view = memoryview(source).cast("B")
-    command = _rgb_frames_command(path, frame_count)
-    decoded = 0
-    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as process:
-        try:
-            for index in range(frame_count):
-                filled = 0
-                while filled < len(view) and (read := process.stdout.readinto(view[filled:])):
-                    filled += read
-                decoded += filled
-                if filled != len(view):
-                    break
-                resized[index] = _resize_reference_frame(source, size)
-            decoded += len(process.stdout.read())
-        except BaseException:
-            process.kill()
-            raise
-    if process.returncode:
-        raise subprocess.CalledProcessError(process.returncode, command)
-    if decoded != frame_count * len(view):
-        raise OmniClientError(f"decoded {decoded} bytes from {path}, expected {frame_count * len(view)}")
-    return resized
+
+    def decode(command: list[str]) -> np.ndarray:
+        decoded = 0
+        # Drain errors independently of stdout so a full stderr pipe cannot stall the stream.
+        with tempfile.TemporaryFile() as errors:
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors) as process:
+                try:
+                    for index in range(frame_count):
+                        filled = 0
+                        while filled < len(view) and (read := process.stdout.readinto(view[filled:])):
+                            filled += read
+                        decoded += filled
+                        if filled != len(view):
+                            break
+                        resized[index] = _resize_reference_frame(source, size)
+                    decoded += len(process.stdout.read())
+                except BaseException:
+                    process.kill()
+                    raise
+            if process.returncode:
+                errors.seek(0)
+                raise subprocess.CalledProcessError(process.returncode, command, stderr=errors.read())
+        if decoded != frame_count * len(view):
+            raise OmniClientError(f"decoded {decoded} bytes from {path}, expected {frame_count * len(view)}")
+        return resized
+
+    return _decode_rgb_frames(_rgb_frames_command(path, frame_count), decode)
 
 
 def _check_decode_request(path: str, frame_count: int, width: int, height: int) -> None:
@@ -950,23 +968,26 @@ def _decode_video_frames_ffmpeg(
         raise OmniClientError(f"invalid frame indices for {path}: {indices}")
 
     output_frame_count = frame_count if indices is None else len(indices)
-    command = _rgb_frames_command(path, output_frame_count, indices)
-    result = subprocess.run(
-        command,
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-    )
-    frame_size = width * height * 3
-    expected_size = output_frame_count * frame_size
-    if len(result.stdout) != expected_size:
-        raise OmniClientError(f"decoded {len(result.stdout)} bytes from {path}, expected {expected_size}")
-    return np.frombuffer(result.stdout, dtype=np.uint8).reshape(
-        output_frame_count,
-        height,
-        width,
-        3,
-    )
+
+    def decode(command: list[str]) -> np.ndarray:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+        )
+        frame_size = width * height * 3
+        expected_size = output_frame_count * frame_size
+        if len(result.stdout) != expected_size:
+            raise OmniClientError(f"decoded {len(result.stdout)} bytes from {path}, expected {expected_size}")
+        return np.frombuffer(result.stdout, dtype=np.uint8).reshape(
+            output_frame_count,
+            height,
+            width,
+            3,
+        )
+
+    return _decode_rgb_frames(_rgb_frames_command(path, output_frame_count, indices), decode)
 
 
 def sample_reference_video_frames(

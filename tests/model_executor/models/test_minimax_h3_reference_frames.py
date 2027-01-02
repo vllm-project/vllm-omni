@@ -380,6 +380,84 @@ def test_a_resized_decord_load_reads_at_most_four_frames_at_a_time(monkeypatch):
     assert np.array_equal(resized, _lanczos(frames, (4, 3)))
 
 
+def test_ffmpeg_reader_preserves_selected_frames(tmp_path):
+    # This reader is also used on releases outside the direct decode allowlist.
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg is required")
+    path = str(tmp_path / "frames.nut")
+    _ffmpeg(*_testsrc("64x48", 24), "-frames:v", 6, "-c:v", "rawvideo", path)
+    frames = reference_video._decode_video_frames_ffmpeg(path, frame_count=6, width=64, height=48)
+    resized = reference_video._decode_resized_video_frames_ffmpeg(
+        path, frame_count=6, width=64, height=48, size=(32, 24)
+    )
+    np.testing.assert_array_equal(resized, _lanczos(frames, (32, 24)))
+    selected = reference_video._decode_video_frames_ffmpeg(path, frame_count=6, width=64, height=48, indices=[1, 4])
+    np.testing.assert_array_equal(selected, frames[[1, 4]])
+
+
+@pytest.mark.parametrize("unsupported", [True, False])
+def test_ffmpeg_reader_retries_only_removed_vsync(monkeypatch, unsupported):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            error = b"Unrecognized option 'vsync'.\n" if unsupported else b"Invalid data found when processing input"
+            raise subprocess.CalledProcessError(1, command, stderr=error)
+        return subprocess.CompletedProcess(command, 0, stdout=bytes(24))
+
+    monkeypatch.setattr(reference_video.subprocess, "run", run)
+    if unsupported:
+        frames = reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=6, width=2, height=2, indices=[1, 4])
+        assert frames.shape == (2, 2, 2, 3)
+        first, retry = calls
+        index = first.index("-vsync")
+        assert retry == [*first[:index], "-fps_mode", "passthrough", *first[index + 2 :]]
+        assert retry[retry.index("-vf") + 1] == r"select=eq(n\,1)+eq(n\,4)"
+        assert retry[retry.index("-frames:v") + 1] == "2"
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            reference_video._decode_video_frames_ffmpeg("a.mp4", frame_count=1, width=2, height=2)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("unsupported", [True, False])
+def test_resized_ffmpeg_reader_retries_only_removed_vsync(monkeypatch, unsupported):
+    calls = []
+
+    class Process:
+        def __init__(self, command, *, stderr, **kwargs):
+            calls.append(command)
+            self.returncode = int(len(calls) == 1)
+            self.stdout = io.BytesIO(b"" if self.returncode else bytes(12))
+            if self.returncode:
+                stderr.write(b"Unrecognized option 'vsync'." if unsupported else b"Invalid input")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            pass
+
+    monkeypatch.setattr(reference_video.subprocess, "Popen", Process)
+
+    def read():
+        return reference_video._decode_resized_video_frames_ffmpeg(
+            "clip.mp4", frame_count=1, width=2, height=2, size=(1, 1)
+        )
+
+    if unsupported:
+        assert read().shape == (1, 1, 1, 3)
+        first, retry = calls
+        index = first.index("-vsync")
+        assert retry == [*first[:index], "-fps_mode", "passthrough", *first[index + 2 :]]
+    else:
+        with pytest.raises(subprocess.CalledProcessError) as error:
+            read()
+        assert error.value.stderr == b"Invalid input"
+        assert len(calls) == 1
+
+
 def test_a_resized_ffmpeg_decode_refuses_a_short_stream(monkeypatch):
     class Process:
         def __init__(self, command, **kwargs):
