@@ -27,8 +27,9 @@ descriptor closes. After publication the key is the only name. The
 reader that unlinks the key consumes the open
 file. Use this mode only for unique, single-consumer chunk keys. Cleanup
 remains keyed by the original request and chunk IDs. Cancellation and reads
-compete to unlink the same key. A failed decode is logged and returns
-`None` without counting a successful read. The claimed chunk cannot be retried.
+compete to unlink the same key. The Python backend logs a failed decode and
+returns `None` without counting a successful read. The claimed chunk cannot
+be retried.
 
 Each connector holds a shared lock on its chunk directory for its lifetime.
 Closing the last peer or starting a different deployment can retire that
@@ -36,6 +37,60 @@ directory only after acquiring an exclusive lock. This also reclaims
 published but unread chunks left by a killed sender. The cleanup scans
 only this user's locked scopes and leaves live peers and older unguarded
 directories alone.
+
+### Optional Rust backend
+
+On Linux, [build the extension](https://github.com/vllm-project/vllm-omni/blob/main/rust/README.md#shared-memory-connector)
+for the worker interpreter and add `shm_backend: rust` to the existing
+connector's `extra` options.
+
+```yaml
+connectors:
+  connector_of_shared_memory:
+    name: SharedMemoryConnector
+    extra:
+      shm_backend: rust
+```
+
+The default `python` backend needs no extension. Build `_omni_connector`
+from the same checkout as the workers. An explicit `rust` selection fails
+at startup without the standard Linux connector and the matching ABI 2
+entry points. To switch back, set `shm_backend: python` or remove the option.
+
+The two backends can exchange the same serialized payloads. Keep the layout
+and deployment scope the same at both ends. Python retains peer discovery,
+wakeups and cleanup. In the default locked layout, Python
+holds the file lock and manages `multiprocessing.shared_memory` creation,
+replacement, close and unlink. Rust reopens the segment by name for byte I/O.
+With `atomic_chunk_shm`, Rust publishes and claims files in the existing
+scoped directory.
+
+For worker-to-worker payloads, MRv2 uses Rust tensor hooks with the existing
+MessagePack format. Torch prepares dense CPU tensors for packing. Restored
+tensors have independent, writable storage. Direct connector callers and
+synchronous diffusion receivers using the KV manager keep their existing
+serializer. An autoregressive worker commits merged fields only after the
+Rust merge succeeds. A merge failure leaves the previous fields intact
+and reports a permanent error for that request.
+
+In either layout, a Rust read before the segment is available returns
+`None`. Once the reader has unlinked the payload, a read or decode failure
+raises `PermanentTransferError`. The worker sends the failure to the
+scheduler for that request. A synchronous diffusion receiver still
+broadcasts the missing payload and checks for the required inline fields.
+A wakeup failure after successful Rust publication leaves the payload
+available for polling.
+
+If a locked Rust write fails, the connector removes the payload segment
+but keeps the lock path so retries synchronize on the same file. Without
+a retry, one empty lock file per failed key can remain after `close()`.
+Once all users of the key have stopped, `cleanup(key)` can remove it.
+
+Use a unique key per transfer and one consumer. Keep the producer alive
+until consumption. Reusing a key while a previous read or cleanup can
+still run can remove the new payload. In the locked layout, use processes
+sharing a multiprocessing resource tracker. Independently started Python
+processes can have separate trackers that unlink a segment on process exit.
 
 ## Notes
 
@@ -92,10 +147,10 @@ It is not intended to provide cross-node transfer, RDMA, or raw tensor zero-copy
 
 #### 4.1 Serialization Model
 
-`SharedMemoryConnector` always starts from a Python object and serializes it through the shared Omni serializer:
+`SharedMemoryConnector.put` uses the serializer bound to that instance.
 
 ```python
-payload = self.serialize_obj(data)
+size = self._serde.serialize_into(data, buffer)
 ```
 
 This keeps the connector behavior consistent with the rest of the connector stack:

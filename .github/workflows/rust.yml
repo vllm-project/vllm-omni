@@ -1,0 +1,83 @@
+name: Rust
+
+on:
+  pull_request:
+    branches: [main, "release/v*"]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  push:
+    branches: [main, "release/v*"]
+    paths:
+      - "rust/**"
+      - ".github/workflows/rust.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-and-test:
+    name: Rust on Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and test the default workspace
+        run: |
+          rustc -vV
+          cargo build --workspace --locked
+          cargo test --workspace --locked
+
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: "3.12"
+
+      - name: Build and test with Python hooks
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          cargo build --workspace --locked --features rust-frontend/python-hooks
+          cargo test --workspace --locked --features rust-frontend/python-hooks
+
+      - name: Test the shared-memory connector and import its Python extension
+        env:
+          PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          cargo test --locked -p rust-omni --features connectors
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/connector"
+          PYO3_BUILD_EXTENSION_MODULE=1 cargo rustc --locked -p rust-omni \
+            --lib --features connectors --crate-type cdylib
+          cd "$CARGO_TARGET_DIR/debug"
+          cp librust_omni.so _omni_connector.so
+          "$PYO3_PYTHON" -IS - <<'PY'
+          import sys
+          sys.path.insert(0, ".")
+          import _omni_connector as shm
+          assert "torch" not in sys.modules
+          assert shm.ABI_VERSION == 2
+          assert issubclass(shm.ClaimedError, OSError)
+          for name in ("locked_write", "locked_read", "publish_atomic", "consume_atomic",
+                       "encode_tensor", "decode_tensor", "merge_payload"):
+              assert callable(getattr(shm, name))
+          PY
+          PYTHONPATH="$PWD" "$PYO3_PYTHON" -PS "$GITHUB_WORKSPACE/rust/check_shm_interop.py"

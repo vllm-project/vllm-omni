@@ -4,27 +4,48 @@
 import fcntl
 import glob
 import hashlib
+import importlib
 import os
 import select
 import stat
+import sys
 import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import suppress
 from multiprocessing import shared_memory as shm_pkg
+from types import ModuleType
 from typing import Any
 
-from vllm_omni.entrypoints.stage_utils import shm_read_bytes, shm_write_bytes
+from vllm_omni.entrypoints.stage_utils import _create_shm_segment, shm_read_bytes, shm_write_bytes
 
 from ..utils.logging import get_connector_logger
-from ..utils.serialization import OmniSerde
-from .base import OmniConnectorBase
+from ..utils.serialization import OmniMsgpackDecoder, OmniMsgpackEncoder, OmniSerde
+from .base import OmniConnectorBase, PermanentTransferError
 
 logger = get_connector_logger(__name__)
 
 
 def _wakeup_enabled() -> bool:
     return os.environ.get("VLLM_OMNI_SHM_WAKEUP", "1") == "1"
+
+
+def _check_segment_name(name: str) -> None:
+    if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\x00" in name:
+        raise ValueError("Rust SHM requires a nonempty segment name without path components")
+
+
+class _RustPayloadSerde(OmniSerde):
+    def __init__(self, native: ModuleType):
+        class Encoder(OmniMsgpackEncoder):
+            _encode_tensor = staticmethod(native.encode_tensor)
+
+        class Decoder(OmniMsgpackDecoder):
+            _decode_tensor = staticmethod(native.decode_tensor)
+
+        self.encoder = Encoder()
+        self.decoder = Decoder()
 
 
 class SharedMemoryConnector(OmniConnectorBase):
@@ -44,11 +65,50 @@ class SharedMemoryConnector(OmniConnectorBase):
     """
 
     shm_directory = "/dev/shm"
+    _rust: ModuleType | None
+    worker_payload_codec: ModuleType | None = None
+
+    @classmethod
+    def _load_shm_backend(cls, config: dict[str, Any]) -> ModuleType | None:
+        """Validate a backend without joining a scope or advertising an endpoint."""
+        backend = config.get("shm_backend", "python")
+        if backend == "python":
+            return None
+        if backend != "rust":
+            raise ValueError(f"Invalid shm_backend {backend!r}, expected 'python' or 'rust'")
+        if sys.platform != "linux" or cls is not SharedMemoryConnector or cls.shm_directory != "/dev/shm":
+            raise ValueError("shm_backend='rust' requires the standard Linux SharedMemoryConnector")
+        try:
+            module = importlib.import_module("_omni_connector")
+        except ImportError as exc:
+            raise RuntimeError("shm_backend='rust' requires the _omni_connector extension") from exc
+        version = getattr(module, "ABI_VERSION", None)
+        claimed = getattr(module, "ClaimedError", None)
+        methods = (
+            "locked_write",
+            "locked_read",
+            "publish_atomic",
+            "consume_atomic",
+            "encode_tensor",
+            "decode_tensor",
+            "merge_payload",
+        )
+        if (
+            type(version) is not int
+            or version != 2
+            or not isinstance(claimed, type)
+            or not issubclass(claimed, OSError)
+            or not all(callable(getattr(module, name, None)) for name in methods)
+        ):
+            raise RuntimeError("shm_backend='rust' requires _omni_connector ABI 2")
+        return module
 
     def _shm_name(self, key: str) -> str:
         """Map a logical key to an OS segment name."""
         if self._atomic_dir:
             return os.path.basename(self._atomic_dir) + "/" + hashlib.sha256(key.encode()).hexdigest()
+        if self._rust is not None:
+            _check_segment_name(key)
         return key
 
     def _shm_exists(self, key: str) -> bool:
@@ -67,11 +127,27 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _write_bytes(self, payload: bytes | bytearray | memoryview, name: str) -> dict[str, Any]:
         """Publish payload bytes while the caller holds the segment lock."""
-        return shm_write_bytes(payload, name=name)
+        if self._rust is None:
+            return shm_write_bytes(payload, name=name)
+        segment = _create_shm_segment(len(payload), name)
+        try:
+            self._rust.locked_write(segment.name, bytes(payload))
+            return {"name": segment.name, "size": len(payload)}
+        except BaseException:
+            segment.unlink()
+            raise
+        finally:
+            segment.close()
 
     def _read_bytes(self, metadata: dict[str, Any]) -> bytes:
         """Read logical payload bytes and unlink under the segment lock."""
-        return shm_read_bytes(metadata)
+        if self._rust is None:
+            return shm_read_bytes(metadata)
+        name = metadata["name"]
+        data = self._rust.locked_read(name, metadata.get("size"))
+        with suppress(FileNotFoundError):
+            self._unlink_segment(name)
+        return data
 
     def _unlink_segment(self, name: str) -> None:
         """Unlink a segment by its OS name; raise FileNotFoundError if absent."""
@@ -118,9 +194,10 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._wake_closed = False
         self._visibility_path: str | None = None
         self._visibility_error: str | None = None
-        self._publish_visibility()
         self._atomic_dir: str | None = None
         self._scope_fd: int | None = None
+        self._rust = self._load_shm_backend(config)
+        self._publish_visibility()
         if config.get("atomic_chunk_shm") and type(self) is SharedMemoryConnector:
             self._atomic_dir = self._visibility_directory() + "_locked_chunks"
             self._scope_fd = self._join_chunk_scope(self._atomic_dir)
@@ -129,6 +206,12 @@ class SharedMemoryConnector(OmniConnectorBase):
                 if path != self._atomic_dir:
                     self._retire_chunk_scope(path)
             logger.info("Atomic SHM chunks enabled for stage %s", self.stage_id)
+
+    def enable_worker_payloads(self) -> None:
+        if self._rust is None:
+            raise RuntimeError("Rust worker payloads require shm_backend='rust'")
+        self._serde = _RustPayloadSerde(self._rust)
+        self.worker_payload_codec = self._rust
 
     @staticmethod
     def _join_chunk_scope(path: str) -> int:
@@ -355,6 +438,9 @@ class SharedMemoryConnector(OmniConnectorBase):
                     pass
 
     def _publish_atomic(self, name: str, payload: memoryview) -> None:
+        if self._rust is not None:
+            self._rust.publish_atomic(self._atomic_dir, os.path.basename(name), bytes(payload))
+            return
         path = f"{self.shm_directory}/{name}"
         fd = os.open(self.shm_directory, os.O_TMPFILE | os.O_WRONLY, 0o600)
         try:
@@ -369,22 +455,34 @@ class SharedMemoryConnector(OmniConnectorBase):
 
     def _consume_atomic(self, key: str) -> tuple[Any, int] | None:
         path = f"{self.shm_directory}/{self._shm_name(key)}"
+        consumed = False
         try:
+            if self._rust is not None:
+                raw = self._rust.consume_atomic(self._atomic_dir, os.path.basename(path))
+                consumed = True
+                self._forget_key(key)
+                return self._serde.deserialize(raw), len(raw)
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 os.unlink(path)
-                with self._pending_keys_lock:
-                    self._pending_keys.pop(key, None)
+                self._forget_key(key)
                 with os.fdopen(fd, "rb", closefd=False) as src:
                     raw = src.read()
             finally:
                 os.close(fd)
             return self._serde.deserialize(raw), len(raw)
-        except FileNotFoundError:
-            return None
         except Exception as exc:
-            logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
+            if self._rust is not None and (consumed or isinstance(exc, self._rust.ClaimedError)):
+                if not consumed:
+                    self._forget_key(key)
+                raise PermanentTransferError(f"Cannot read claimed SHM payload {key}: {exc}") from exc
+            if not isinstance(exc, FileNotFoundError):
+                logger.error("SharedMemoryConnector atomic get failed for %s: %s", key, exc)
             return None
+
+    def _forget_key(self, key: str) -> None:
+        with self._pending_keys_lock:
+            self._pending_keys.pop(key, None)
 
     def put(
         self,
@@ -423,7 +521,12 @@ class SharedMemoryConnector(OmniConnectorBase):
             metadata = {"shm": meta, "size": size}
             with self._pending_keys_lock:
                 self._pending_keys[put_key] = None
-            self._wake_receiver(to_stage)
+            try:
+                self._wake_receiver(to_stage)
+            except Exception as exc:
+                if self._rust is None:
+                    raise
+                logger.warning("SHM wakeup failed after publishing %s: %s", put_key, exc)
 
             self._metrics["puts"] += 1
             self._metrics["bytes_transferred"] += size
@@ -434,7 +537,8 @@ class SharedMemoryConnector(OmniConnectorBase):
             logger.error(f"SharedMemoryConnector put failed for req {put_key}: {e}")
             return False, 0, None
 
-    def _get_data_with_lock(self, lock_file: str, shm_handle: dict[str, Any]) -> tuple[Any, int] | None:
+    def _get_data_with_lock(self, key: str, shm_handle: dict[str, Any]) -> tuple[Any, int] | None:
+        lock_file = self._lock_file(shm_handle["name"])
         consumed = False
         try:
             with open(lock_file, "rb+") as lockf:
@@ -445,10 +549,13 @@ class SharedMemoryConnector(OmniConnectorBase):
             obj = self._serde.deserialize(data_bytes)
             result = (obj, len(data_bytes))
             return result
-        except (BlockingIOError, FileNotFoundError):
-            return None
-        except Exception as e:
-            logger.error(f"SharedMemoryConnector shm get failed for req : {e}")
+        except Exception as exc:
+            if self._rust is not None and (consumed or isinstance(exc, self._rust.ClaimedError)):
+                consumed = True
+                self._forget_key(key)
+                raise PermanentTransferError(f"Cannot read claimed SHM payload {key}: {exc}") from exc
+            if not isinstance(exc, (BlockingIOError, FileNotFoundError)):
+                logger.error("SharedMemoryConnector shm get failed for %s: %s", key, exc)
             return None
         finally:
             if consumed:
@@ -456,17 +563,10 @@ class SharedMemoryConnector(OmniConnectorBase):
                     os.remove(lock_file)
                 except FileNotFoundError:
                     pass
-
-    def _get_by_key(self, get_key: str) -> tuple[Any, int] | None:
-        """Read a SHM segment addressed purely by *get_key*."""
-        # Take the publication lock before opening a possibly unsized segment.
-        name = self._shm_name(get_key)
-        lock_file = self._lock_file(name)
-        result = self._get_data_with_lock(lock_file, {"name": name})
-        if result is not None:
-            with self._pending_keys_lock:
-                self._pending_keys.pop(get_key, None)
-        return result
+                except OSError as exc:
+                    if self._rust is None:
+                        raise
+                    logger.warning("Failed to remove SHM lock for %s: %s", key, exc)
 
     def get(
         self,
@@ -477,22 +577,20 @@ class SharedMemoryConnector(OmniConnectorBase):
     ) -> tuple[Any, int] | None:
         if self._atomic_dir:
             result = self._consume_atomic(get_key)
-        elif metadata is not None:
+        else:
             if isinstance(metadata, dict) and get_key in metadata:
                 metadata = metadata.get(get_key)
 
             if isinstance(metadata, dict) and "shm" in metadata:
                 shm_handle = metadata["shm"]
-                lock_file = self._lock_file(shm_handle["name"])
-                result = self._get_data_with_lock(lock_file, shm_handle)
-                if result is not None:
-                    with self._pending_keys_lock:
-                        self._pending_keys.pop(get_key, None)
+                if self._rust is not None:
+                    _check_segment_name(get_key)
+                    _check_segment_name(shm_handle["name"])
             else:
-                # Missing or non-SHM metadata falls back to key-based lookup.
-                result = self._get_by_key(get_key)
-        else:
-            result = self._get_by_key(get_key)
+                shm_handle = {"name": self._shm_name(get_key)}
+            result = self._get_data_with_lock(get_key, shm_handle)
+            if result is not None:
+                self._forget_key(get_key)
 
         if result is not None:
             self._metrics["gets"] += 1
