@@ -82,6 +82,7 @@ the local URL printed in the terminal.
 | [ACE-Music-V1-Flash](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACE-Music/ACE-Music-V1-Flash-CUDA.md) | Streaming text-to-music | 1x 96 GB-class NVIDIA GPU (configuration target) |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
 | [`Amazon-FAR/Ora-AMD.md`](./Amazon-FAR/Ora-AMD.md) | Offline single-step bimanual actions from three cameras, state and an instruction | 1x AMD Instinct MI325X 256 GiB |
+| [`Amazon-FAR/Ora-A40.md`](./Amazon-FAR/Ora-A40.md) | Offline multi-step robot sessions: one observation appended per control step, no eviction | 1x NVIDIA A40 48 GB |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
 | [`Baidu/ERNIE-Image.md`](./Baidu/ERNIE-Image.md) | Text-to-image online serving (ERNIE-Image 8B) | 1x or 2x RTX 4090 24GB |
 | [`Bagel/BAGEL-7B-MoT.md`](./Bagel/BAGEL-7B-MoT.md) | Text-to-image with shared online/offline examples | 1x A100 80GB / 2x CUDA GPUs |

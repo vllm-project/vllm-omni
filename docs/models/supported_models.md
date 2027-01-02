@@ -35,6 +35,7 @@ th {
 | `Alpamayo2EdgePolicy` + `Alpamayo2EdgePipeline` | Alpamayo 2 Edge | `nvidia/Alpamayo2-Edge` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/NVIDIA/Alpamayo2-Edge-H100.md) |
 | `Alpamayo2SuperPolicy` + `Alpamayo2SuperPipeline` | Alpamayo 2 Super | `nvidia/Alpamayo2-Super` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/NVIDIA/Alpamayo2-Super-H200.md) |
 | `Qwen3_5ForConditionalGeneration` + `OraPolicyIO` | Ora (single-step actions) | `Amazon-FAR/Ora-BF16` | | ✅︎ (MI325X offline) | | | [AMD](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Amazon-FAR/Ora-AMD.md) |
+| `Qwen3_5ForConditionalGeneration` + `OraSession` | Ora (multi-step sessions, no eviction) | `Amazon-FAR/Ora-BF16` | ✅︎ (A40 offline) | | | | [A40](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Amazon-FAR/Ora-A40.md) |
 | `Gr00tN1d7Pipeline` | GR00T N1.7 | `nvidia/GR00T-N1.7-3B` | ✅︎ | | | ✅︎ | — |
 | `HYV3SpeechForCausalLM` | [Hy-SimulMT](hy_simulmt.md) (speech translation) | `tencent/Hy-SimulMT-30B-A3B` | BF16 serving verified on an H200-class GPU. [Exact match on 1 of 4 clips](https://github.com/vllm-project/vllm-omni/pull/12827#issuecomment-8147038553) | | | | [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-SimulMT.md) |
 | `HunyuanImage3ForCausalMM` | HunyuanImage3.0 (DiT-only) | `tencent/HunyuanImage-3.0`, `tencent/HunyuanImage-3.0-Instruct` | ✅︎ | ✅︎ | ✅︎ | ✅︎ | — |
