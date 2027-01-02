@@ -2623,6 +2623,9 @@ async def test_unsupported_reference_rejected_before_media_budget_or_decode(mock
 
     monkeypatch.setitem(STRUCTURED_HANDLER_REGISTRY["HeliosPipeline"], "reference", SimpleNamespace(max_images=None))
     assert handler._within_control_message_budget(raw, msg)
+    inflated_raw = " " * (128 * 1024 + 64) + raw
+    assert len(inflated_raw) <= 4 * 1024 * 1024
+    assert handler._within_control_message_budget(inflated_raw, msg)
     assert handler._max_reference_interaction_images() is None
 
 

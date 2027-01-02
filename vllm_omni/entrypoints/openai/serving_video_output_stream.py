@@ -645,11 +645,7 @@ class OmniStreamingVideoOutputHandler:
         control_msg = {**msg, "interaction": interaction}
         control_bytes = len(json.dumps(control_msg, ensure_ascii=False).encode("utf-8"))
         media_bytes = len(json.dumps(image_refs, ensure_ascii=False).encode("utf-8"))
-        return (
-            control_bytes <= _MAX_CONTROL_MESSAGE_SIZE
-            and media_bytes <= _MAX_START_MESSAGE_SIZE
-            and raw_bytes - media_bytes <= _MAX_CONTROL_MESSAGE_SIZE
-        )
+        return control_bytes <= _MAX_CONTROL_MESSAGE_SIZE and media_bytes <= _MAX_START_MESSAGE_SIZE
 
     def _resolve_local_media_path(self, value: object) -> str:
         root = self._local_media_root
