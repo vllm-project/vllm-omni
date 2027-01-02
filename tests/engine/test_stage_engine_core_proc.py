@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import builtins
 import multiprocessing
 import os
 import queue
@@ -14,7 +15,7 @@ from unittest.mock import patch
 import msgspec
 import pytest
 from pytest_mock import MockerFixture
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine import EngineCoreRequestType, FinishReason
 from vllm.v1.engine.core import EngineCoreProc
@@ -93,6 +94,59 @@ def test_shutdown_survives_repeated_termination_signal(
             except FileNotFoundError:
                 pass
         process.close()
+
+
+def test_breeze_default_config_resolves_before_stage_engine_init(tmp_path, monkeypatch):
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    from vllm_omni.engine import stage_engine_core_proc as module
+    from vllm_omni.model_executor.models.breeze_tts_2.configuration_breeze import BreezeConfig
+
+    (tmp_path / "config.json").write_text('{"model_type":"breeze"}')
+    config_entries = CONFIG_MAPPING._extra_content.copy()
+    config_entries.pop("breeze", None)
+    monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", config_entries)
+    monkeypatch.setitem(_CONFIG_REGISTRY, "breeze", BreezeConfig)
+    del _CONFIG_REGISTRY["breeze"]
+
+    class ConstructionReachedError(Exception):
+        pass
+
+    def construct(self, *, vllm_config, **_kwargs):
+        config = AutoConfig.from_pretrained(vllm_config.model_config.model)
+        assert isinstance(config, BreezeConfig)
+        assert _CONFIG_REGISTRY["breeze"] is BreezeConfig
+        raise ConstructionReachedError
+
+    real_import = builtins.__import__
+
+    def import_without_alpamayo(name, *args, **kwargs):
+        if name == "vllm_omni.model_executor.models.alpamayo2_edge.configuration_alpamayo2_edge":
+            raise ImportError("Unrelated optional config is unavailable")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", import_without_alpamayo)
+    monkeypatch.setattr(module, "maybe_register_config_serialize_by_value", lambda: None)
+    monkeypatch.setattr(module, "set_death_signal", lambda *_: None)
+    monkeypatch.setattr(module, "set_process_title", lambda *_: None)
+    monkeypatch.setattr(module, "decorate_logs", lambda: None)
+    monkeypatch.setattr(module, "maybe_apply_cfg_scheduler_patches", lambda *_: None)
+    monkeypatch.setattr(module.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(module._vllm_engine_core_module, "EngineCoreRequest", module.OmniEngineCoreRequest)
+    monkeypatch.delenv("FLASHINFER_DISABLE_VERSION_CHECK", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_REPLICA_ID", raising=False)
+    monkeypatch.setattr(StageEngineCoreProc, "__init__", construct)
+
+    model_config = object.__new__(ModelConfig)
+    model_config.model = str(tmp_path)
+    model_config.hf_config = BreezeConfig()
+    vllm_config = object.__new__(VllmConfig)
+    vllm_config.model_config = model_config
+    vllm_config.logging_config = None
+    with pytest.raises(ConstructionReachedError):
+        StageEngineCoreProc.run_stage_core(vllm_config=vllm_config)
 
 
 def test_ordered_abort_supports_scheduler_without_overflow_fences(mocker):

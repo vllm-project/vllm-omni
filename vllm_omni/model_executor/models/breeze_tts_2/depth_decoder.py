@@ -7,13 +7,21 @@ frame overwrites its causal cache before reading it. Captured workspaces
 belong to their graphs; generated frames and RNG state belong to requests.
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 from vllm.platforms import current_platform
 
+from vllm_omni.model_executor.models.breeze_tts_2.compile_utils import compile_breeze
 from vllm_omni.platforms import current_omni_platform
+
+if TYPE_CHECKING:
+    from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
 
 def _depth_layer_compile_options() -> dict[str, bool]:
@@ -157,8 +165,13 @@ class BreezeDepthLayer(nn.Module):
 
 
 class BreezeDepthDecoder(nn.Module):
-    def __init__(self, config: PretrainedConfig) -> None:
+    def __init__(self, config: PretrainedConfig, *, enable_npu_greedy_graph: bool = False) -> None:
         super().__init__()
+        self._enable_npu_greedy_graph = enable_npu_greedy_graph
+        self._npu_depth_runner: NPUExactGraphRunner | None = None
+        self._npu_depth_failed = False
+        self._npu_depth_cache: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+        self._npu_depth_signature: tuple[torch.Size, torch.device] | None = None
         self.config = config
         self.num_codebooks = config.num_codebooks
         self.vocab_size = config.vocab_size
@@ -199,6 +212,57 @@ class BreezeDepthDecoder(nn.Module):
         # Initialize them to finite values so zero probabilities cannot meet NaN.
         return [(hidden.new_zeros(shape), hidden.new_zeros(shape)) for _ in self.layers]
 
+    def _ensure_capture_is_healthy(self) -> None:
+        if self._npu_depth_failed:
+            raise RuntimeError(
+                "Breeze cannot continue after NPUGraph execution failure; restart the stage "
+                "with VLLM_OMNI_BREEZE_NPU_GREEDY_GRAPH unset."
+            )
+
+    def _can_use_npu_greedy_graph(
+        self, hidden: torch.Tensor, first: torch.Tensor, temperature: float, guidance_scale: float
+    ) -> bool:
+        return (
+            self._enable_npu_greedy_graph
+            and temperature == 0
+            and guidance_scale == 1.0
+            and hidden.shape[0] == 1
+            and hidden.dtype == torch.bfloat16
+            and hidden.device.type == "npu"
+            and first.device == hidden.device
+            and first.dtype == torch.long
+            and self._npu_depth_signature in (None, (hidden.shape, hidden.device))
+        )
+
+    def _generate_npu_greedy_frame(
+        self, hidden: torch.Tensor, first: torch.Tensor, generator: torch.Generator
+    ) -> torch.Tensor:
+        if self._npu_depth_runner is None:
+            from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+            self._npu_depth_runner = NPUExactGraphRunner(
+                max_graphs=1,
+                component_name="Breeze Ascend greedy depth",
+                disable_config_hint="unset VLLM_OMNI_BREEZE_NPU_GREEDY_GRAPH",
+                use_shared_pool=False,
+            )
+            self._npu_depth_cache = self._allocate_cache(hidden)
+            self._npu_depth_signature = (hidden.shape, hidden.device)
+
+        def compute(static_hidden: torch.Tensor, static_first: torch.Tensor) -> tuple[torch.Tensor]:
+            assert self._npu_depth_cache is not None
+            return (
+                self._generate_frame(
+                    static_hidden, static_first, self._npu_depth_cache, 0.0, 0, 1.0, generator, greedy=True
+                ),
+            )
+
+        try:
+            return self._npu_depth_runner.run("greedy_frame", (hidden, first), (), compute)[0]
+        except RuntimeError:
+            self._npu_depth_failed = True
+            raise
+
     def generate_frame(
         self,
         hidden: torch.Tensor,
@@ -209,6 +273,7 @@ class BreezeDepthDecoder(nn.Module):
         top_p: float,
         generator: torch.Generator,
     ) -> torch.Tensor:
+        self._ensure_capture_is_healthy()
         return self._generate_frame(hidden, first, self._allocate_cache(hidden), temperature, top_k, top_p, generator)
 
     def _generate_frame(
@@ -238,7 +303,7 @@ class BreezeDepthDecoder(nn.Module):
             sin = self.rope_sin[start:end].to(x.dtype)[None, None]
             for layer, cache in zip(self.layers, caches, strict=True):
                 args = (x, self.positions[start:end], cache, self.causal_mask[start:end][None, None], cos, sin)
-                if noise is None and not greedy:
+                if self._compiled_layer is None or (noise is None and not greedy):
                     x = layer(*args)
                 else:
                     x = self._compiled_layer(layer, *args)
@@ -269,6 +334,7 @@ class BreezeDepthDecoder(nn.Module):
         generators: list[torch.Generator],
         guidance_scale: float = 1.0,
     ) -> torch.Tensor:
+        self._ensure_capture_is_healthy()
         batch = hidden.shape[0]
         branches = 2 if guidance_scale != 1.0 else 1
         requests = first.shape[0]
@@ -276,6 +342,8 @@ class BreezeDepthDecoder(nn.Module):
             raise ValueError("Depth generation requires one token and generator per request and aligned CFG branches")
         if requests == 0:
             return first.new_empty((0, self.num_codebooks))
+        if self._can_use_npu_greedy_graph(hidden, first, temperature, guidance_scale):
+            return self._generate_npu_greedy_frame(hidden, first, generators[0])
         # Buckets bound captured workspace shapes as live requests arrive and
         # finish. Compiled layers share code across those batch dimensions.
         request_bucket = 1 << (requests - 1).bit_length()
@@ -287,13 +355,13 @@ class BreezeDepthDecoder(nn.Module):
         entry = self._graphs.get(key)
         if entry is None:
             if self._compiled_layer is None:
-                self._compiled_layer = torch.compile(
+                self._compiled_layer = compile_breeze(
                     BreezeDepthLayer.forward,
                     fullgraph=True,
                     dynamic=True,
                     options=_depth_layer_compile_options(),
                 )
-                self._compiled_sampler = torch.compile(sample_graph_logits, fullgraph=True, dynamic=False)
+                self._compiled_sampler = compile_breeze(sample_graph_logits, fullgraph=True, dynamic=False)
             entry = BreezeDepthGraph(
                 self,
                 hidden.new_empty((batch_bucket, hidden.shape[-1])),

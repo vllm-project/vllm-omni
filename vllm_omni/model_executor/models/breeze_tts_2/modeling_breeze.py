@@ -23,11 +23,13 @@ from vllm_omni.model_executor.models.breeze_tts_2.depth_decoder import BreezeDep
 from vllm_omni.model_executor.models.breeze_tts_2.first_code_sampler import BreezeFirstCodeSampler
 from vllm_omni.model_executor.models.breeze_tts_2.prompt import CFG_UNCOND_SUFFIX
 from vllm_omni.model_executor.models.breeze_tts_2.reference_encoder import BreezeReferenceEncoder
+from vllm_omni.model_executor.models.breeze_tts_2.runtime_config import resolve_npu_greedy_graph
 from vllm_omni.model_executor.models.breeze_tts_2.text_encoder_graph import (
     BreezeTextEncoderCompiled,
     BreezeTextEncoderGraph,
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.warmup import is_warmup_request
 
 
@@ -86,7 +88,13 @@ class BreezeForConditionalGeneration(nn.Module):
         self.text_encoder_proj = nn.Linear(text_config.hidden_size, self.hidden_size, bias=False)
         self._long_text_encoder = BreezeTextEncoderCompiled(self.text_encoder, self.text_encoder_proj)
         self.reference_encoder = BreezeReferenceEncoder(vllm_config)
-        self.depth_decoder = BreezeDepthDecoder(self.config.depth_decoder_config)
+        self.depth_decoder = BreezeDepthDecoder(
+            self.config.depth_decoder_config,
+            enable_npu_greedy_graph=resolve_npu_greedy_graph(
+                is_npu=current_omni_platform.is_npu(),
+                enforce_eager=vllm_config.model_config.enforce_eager,
+            ),
+        )
         self._first_code_sampler = BreezeFirstCodeSampler()
         self.lm_head = nn.Linear(self.hidden_size, self.config.vocab_size, bias=False, dtype=torch.float32)
         self.register_buffer(
