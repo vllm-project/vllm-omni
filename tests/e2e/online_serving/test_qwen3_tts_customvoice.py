@@ -289,6 +289,8 @@ def test_tts_audio_watermarking(
             "voice": "vivian",
             "stream": stream,
             "watermarking": watermarking,
+            # Skip whisper, since we just want to check that wm runs & updates metrics here
+            "transcript_expected_text": None,
         }
     )
     if stream:
