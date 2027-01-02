@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import Future, wait
 from fractions import Fraction
 from typing import Any, NamedTuple, cast
 
@@ -701,6 +702,22 @@ def mux_video_audio_ffmpeg_bytes(
             return output.read()
 
 
+def _wait_for_audio(audio: Future[None], *, cancel_pending: bool) -> None:
+    interrupted: BaseException | None = None
+    while True:
+        try:
+            # An interrupted start may still launch the worker. Cancel before it claims the codec.
+            if cancel_pending and audio.cancel():
+                break
+            if audio.done():
+                break
+            wait([audio], timeout=0.1)
+        except BaseException as exc:
+            interrupted = interrupted or exc
+    if interrupted is not None:
+        raise interrupted
+
+
 def mux_av_video_audio_bytes(
     video_frames: Iterable[av.VideoFrame],
     width: int,
@@ -714,8 +731,21 @@ def mux_av_video_audio_bytes(
     crf: str = "18",
     video_codec_options: dict[str, str] | None = None,
     encode_audio_first: bool = False,
+    parallel_audio: bool = False,
 ) -> bytes:
-    """Mux MP4 bytes, optionally encoding ready audio before waiting for video."""
+    """Mux MP4 bytes, optionally encoding audio before or alongside video.
+
+    ``encode_audio_first`` encodes ready audio before waiting for the first
+    video frame. ``parallel_audio`` encodes the audio track on a worker thread
+    while this thread encodes video, and takes precedence over
+    ``encode_audio_first`` when both are set.
+
+    Only the codec runs off-thread: the container header is written and every
+    ``mux`` call is made on the calling thread, because the muxer itself is not
+    thread-safe. Audio packets are still muxed after the video packets, and the
+    muxer interleaves by timestamp, so the output is byte-identical to the
+    serial path.
+    """
     buf = io.BytesIO()
     with cast(Any, av.open(buf, mode="w", format="mp4")) as container:
         v_stream = cast(
@@ -746,7 +776,9 @@ def mux_av_video_audio_bytes(
             a_stream = cast(av.AudioStream, container.add_stream(audio_codec, rate=effective_audio_sample_rate))
             a_stream.layout = layout
 
-        def encode_audio() -> None:
+        audio_packets: list[av.Packet] = []
+
+        def encode_audio(*, collect_only: bool = False) -> None:
             if a_stream is not None and audio_waveform is not None:
                 if samples is None or layout is None:
                     raise ValueError("Audio samples were not prepared for muxing.")
@@ -758,20 +790,51 @@ def mux_av_video_audio_bytes(
                 audio_frame.pts = 0
                 audio_frame.time_base = Fraction(1, effective_audio_sample_rate)
                 for packet in a_stream.encode(audio_frame):
-                    container.mux(packet)
+                    if collect_only:
+                        audio_packets.append(packet)
+                    else:
+                        container.mux(packet)
                 for packet in a_stream.encode():
+                    if collect_only:
+                        audio_packets.append(packet)
+                    else:
+                        container.mux(packet)
+
+        def encode_audio_worker(audio: Future[None]) -> None:
+            if not audio.set_running_or_notify_cancel():
+                return
+            try:
+                encode_audio(collect_only=True)
+            except BaseException as exc:
+                audio.set_exception(exc)
+            else:
+                audio.set_result(None)
+
+        audio: Future[None] | None = None
+        started = False
+        try:
+            if parallel_audio and a_stream is not None and audio_waveform is not None:
+                container.start_encoding()
+                audio = Future()
+                threading.Thread(target=encode_audio_worker, args=(audio,), name="vllm-omni-aac", daemon=True).start()
+                started = True
+            elif encode_audio_first:
+                encode_audio()
+
+            for frame in video_frames:
+                for packet in v_stream.encode(frame):
                     container.mux(packet)
-
-        if encode_audio_first:
-            encode_audio()
-
-        for frame in video_frames:
-            for packet in v_stream.encode(frame):
+            for packet in v_stream.encode():
                 container.mux(packet)
-        for packet in v_stream.encode():
-            container.mux(packet)
+        finally:
+            if audio is not None:
+                _wait_for_audio(audio, cancel_pending=not started)
 
-        if not encode_audio_first:
+        if audio is not None:
+            audio.result()
+            for packet in audio_packets:
+                container.mux(packet)
+        elif not encode_audio_first:
             encode_audio()
 
     return buf.getvalue()

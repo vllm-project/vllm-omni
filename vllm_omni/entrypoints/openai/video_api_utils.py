@@ -1019,6 +1019,7 @@ def _encode_video_bytes(
             fps=float(fps),
             audio_sample_rate=effective_audio_sample_rate,
             video_codec_options=video_codec_options,
+            parallel_audio=True,
         )
     fallback_reason = _direct_planar_fallback_reason(
         frames,
@@ -1071,6 +1072,7 @@ def _encode_video_bytes(
             fps=float(fps),
             audio_sample_rate=effective_audio_sample_rate,
             video_codec_options=video_codec_options,
+            parallel_audio=True,
         )
     finally:
         video_frames.close()
