@@ -700,6 +700,20 @@ class LingBotWorldCausalDMDPipeline(
             OffloadStrategy.LAYER_WISE,
         )
 
+        subfolders = ["tokenizer", "text_encoder", "vae"]
+        if not local_files_only and od_config.revision is not None:
+            model = prefetch_subfolders(
+                model,
+                [*subfolders, "transformer", "scheduler"],
+                revision=od_config.revision,
+                include_root_metadata=False,
+                required=True,
+            )
+            assert model is not None
+            local_files_only = True
+        else:
+            prefetch_subfolders(model, subfolders, local_files_only=local_files_only)
+
         # Standard components use from_pretrained; the custom transformer uses the loader.
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
@@ -711,8 +725,6 @@ class LingBotWorldCausalDMDPipeline(
             )
         ]
 
-        subfolders = ["tokenizer", "text_encoder", "vae"]
-        prefetch_subfolders(model, subfolders, local_files_only=local_files_only)
         self.tokenizer = from_pretrained_with_prefetch(
             AutoTokenizer.from_pretrained,
             model,

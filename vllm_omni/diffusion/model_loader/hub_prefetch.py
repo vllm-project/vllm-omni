@@ -51,7 +51,7 @@ calls never observe a half-written shard set. For a warm cache the snapshot
 call is a near-noop (it only stat()s the files), so this is also cheap on
 ``origin/main`` should we ever backport it there.
 
-The helper is intentionally best-effort: prefetch failures (offline, gated
+The helper is best-effort by default: prefetch failures (offline, gated
 repos, transient 5xx, missing flock support) are logged and swallowed so the
 subsequent ``from_pretrained`` call can surface the real, specific error to
 the user rather than being masked here.
@@ -270,7 +270,8 @@ def prefetch_subfolders(
     local_files_only: bool | None = None,
     revision: str | None = None,
     include_root_metadata: bool = True,
-) -> None:
+    required: bool = False,
+) -> str | None:
     """Materialise ``model``'s ``subfolders`` in the HF cache before loading.
 
     Args:
@@ -286,12 +287,14 @@ def prefetch_subfolders(
         include_root_metadata: When True, also pull ``*.json`` at the repo
             root so ``model_index.json`` / ``config.json`` resolution during
             ``from_pretrained`` also hits a warm cache.
+        required: Return the downloaded snapshot path and propagate failures
+            instead of leaving the download to ``from_pretrained``.
     """
     if local_files_only is None:
         local_files_only = os.path.isdir(model)
 
     if local_files_only or not model or os.path.isdir(model):
-        return
+        return None
 
     # Materialise ``subfolders`` up-front: it may be a one-shot generator and
     # we reference it again in the retry / logging paths below.
@@ -302,8 +305,10 @@ def prefetch_subfolders(
     try:
         from vllm_omni.transformers_utils.repo_utils import hf_api
     except ImportError:  # pragma: no cover - huggingface_hub is a hard dep
+        if required:
+            raise
         logger.debug("huggingface_hub unavailable; skipping prefetch of %s", model)
-        return
+        return None
 
     allow_patterns: list[str] = []
     for sub in subfolders:
@@ -319,7 +324,7 @@ def prefetch_subfolders(
         allow_patterns.extend(["*.json", "*.txt"])
 
     if not allow_patterns:
-        return
+        return None
 
     # Wrap the download in a node-wide ``fcntl`` flock keyed on the repo
     # id. The first concurrent entrant fully populates the cache; every
@@ -337,19 +342,21 @@ def prefetch_subfolders(
     for attempt in range(1, _PREFETCH_MAX_ATTEMPTS + 1):
         try:
             with _repo_prefetch_lock(model):
-                hf_api().snapshot_download(
+                snapshot = hf_api().snapshot_download(
                     repo_id=model,
                     revision=revision,
                     allow_patterns=allow_patterns,
                 )
             logger.info("Prefetch complete for %s", model)
-            return
+            return snapshot if required else None
         except Exception as exc:
             # Auth / gating never heals on retry - escalate immediately with
             # an explicit hint so readers of CI logs don't have to correlate
             # the generic "OSError: <repo> does not appear to have a file
             # named ..." that ``from_pretrained`` would otherwise emit later.
             if _looks_like_auth_error(exc):
+                if required:
+                    raise
                 logger.error(
                     "Hub prefetch for '%s' failed with an authentication / gated "
                     "repository error (%s: %s). The CI HF_TOKEN must (1) be set "
@@ -360,7 +367,7 @@ def prefetch_subfolders(
                     type(exc).__name__,
                     exc,
                 )
-                return
+                return None
 
             if attempt < _PREFETCH_MAX_ATTEMPTS:
                 backoff = _PREFETCH_BACKOFF_BASE_S * attempt
@@ -377,6 +384,9 @@ def prefetch_subfolders(
                 time.sleep(backoff)
                 continue
 
+            if required:
+                raise
+
             # Exhausted retries. Stay best-effort: propagate only via logging
             # so the subsequent ``from_pretrained`` call surfaces the real,
             # call-site-specific error (and ``from_pretrained_with_prefetch``
@@ -390,6 +400,7 @@ def prefetch_subfolders(
                 type(exc).__name__,
                 exc,
             )
+    return None
 
 
 def _looks_like_auth_error(exc: BaseException) -> bool:
