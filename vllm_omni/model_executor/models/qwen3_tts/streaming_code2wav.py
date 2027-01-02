@@ -222,8 +222,12 @@ class StreamingCode2Wav:
                         pieces.append(value)
                     values = torch.cat(pieces, dim=0)
                 else:
-                    selected = index_to_device(part, codes.device)
-                    values = codes.index_select(0, selected)[:, :, :frames]
+                    if len(part) == 1:
+                        row = part[0]
+                        values = codes[row : row + 1, :, :frames]
+                    else:
+                        selected = index_to_device(part, codes.device)
+                        values = codes.index_select(0, selected)[:, :, :frames]
                     if values.shape[-1] < frames:
                         values = torch.nn.functional.pad(values, (0, frames - values.shape[-1]))
                 pcm = self._run_batch(
