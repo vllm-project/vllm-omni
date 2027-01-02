@@ -16,6 +16,7 @@ import torch_npu
 
 from vllm_omni.platforms.npu import is_a5
 
+from ...swiglu7_npu import fused_swiglu7_enabled
 from ..native.mh_moe import (
     Magi2MultiHeadMoE as NativeMagi2MultiHeadMoE,
 )
@@ -28,6 +29,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _GMM_GROUPS_PER_CALL = 1024
+MOE_TOKEN_CHUNK = 16384
 
 
 def _group_tokens(
@@ -61,11 +63,14 @@ def npu_mh_moe_forward(
     w_gate: torch.Tensor,
     w_up: torch.Tensor | None,
     w_down: torch.Tensor,
+    *,
+    token_chunk: int = MOE_TOKEN_CHUNK,
 ) -> torch.Tensor:
     """Run the local experts for independently routed MAGI-2 heads.
 
-    Weights use [expert, in, out] layout. Preview passes separate gate and
-    up weights. MAGI-2 passes packed [gate | up] in w_gate with w_up=None.
+    Weights use [expert, in, out] layout. Pass packed [gate | up] in w_gate
+    with w_up=None. Preview bounds routed activations by token_chunk.
+    MAGI-2 sets it to zero because routed_experts already chunks the rows.
     """
 
     if x.ndim != 3:
@@ -90,7 +95,34 @@ def npu_mh_moe_forward(
     if w_up is None and w_gate.shape[-1] != 2 * w_down.shape[1]:
         raise ValueError("packed gate/up width must be twice the down projection input width")
 
-    if num_flat_experts <= _GMM_GROUPS_PER_CALL:
+    if sequence == 0:
+        return torch.empty_like(x)
+    if w_up is not None:
+        w_gate, w_up = w_gate.contiguous(), w_up.contiguous()
+
+    if not 0 < token_chunk < sequence:
+        return _gmm_head_batches(x, topk_probs, topk_indices, num_experts, w_gate, w_up, w_down)
+
+    out = torch.empty_like(x)
+    for start in range(0, sequence, token_chunk):
+        rows = slice(start, start + token_chunk)
+        out[rows] = _gmm_head_batches(
+            x[rows], topk_probs[:, rows], topk_indices[:, rows], num_experts, w_gate, w_up, w_down
+        )
+    return out
+
+
+def _gmm_head_batches(
+    x: torch.Tensor,
+    topk_probs: torch.Tensor,
+    topk_indices: torch.Tensor,
+    num_experts: int,
+    w_gate: torch.Tensor,
+    w_up: torch.Tensor | None,
+    w_down: torch.Tensor,
+) -> torch.Tensor:
+    heads = x.shape[1]
+    if heads * num_experts <= _GMM_GROUPS_PER_CALL:
         return _gmm_heads(x, topk_probs, topk_indices, num_experts, w_gate, w_up, w_down)
 
     # Each head has independent routing IDs. Slice its weight bank in the same
@@ -154,23 +186,52 @@ def _gmm_heads(
 class Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
     """Checkpoint-compatible MAGI-2 MoE with Ascend fused local kernels."""
 
+    def _packed_weights(self) -> torch.Tensor | None:
+        """Reuse a resident bank or pack the current offload views for this call."""
+
+        gate, up = self.W_gate, self.W_up
+        if (
+            not fused_swiglu7_enabled()
+            or not self.has_real_moe_heads
+            or gate.device.type != "npu"
+            or gate.dtype != torch.bfloat16
+        ):
+            return None
+        experts, width, intermediate = gate.shape
+        stride = (width * 2 * intermediate, 2 * intermediate, 1)
+        if (
+            gate.stride() == up.stride() == stride
+            and up.storage_offset() == gate.storage_offset() + intermediate
+            and gate.untyped_storage().data_ptr() == up.untyped_storage().data_ptr()
+        ):
+            return gate.as_strided((experts, width, 2 * intermediate), stride)
+        return torch.cat((gate, up), dim=-1)
+
+    @torch.no_grad()
+    def prepare_bf16_weights(self) -> None:
+        """Bind resident parameters at load time, before any offload hooks run."""
+
+        bank = self._packed_weights()
+        if bank is not None:
+            self.W_gate.data, self.W_up.data = bank.chunk(2, dim=-1)
+
     def _local_forward(self, x_heads: torch.Tensor) -> torch.Tensor:
         if x_heads.device.type != "npu":
             return super()._local_forward(x_heads)
         probabilities, indices = self._route(x_heads)
+        bank = self._packed_weights() if not torch.is_grad_enabled() else None
         return npu_mh_moe_forward(
             x_heads,
             probabilities,
             indices,
             self.num_experts,
-            self.W_gate,
-            self.W_up,
-            self.W_down,
+            w_gate=bank if bank is not None else self.W_gate,
+            w_up=None if bank is not None else self.W_up,
+            w_down=self.W_down,
         )
 
 
 def _swiglu7(gate_up: torch.Tensor) -> torch.Tensor:
-    # MAGI-2 packs the two projections as [gate | up]. Preview stores separate weights.
     return torch_npu.npu_clipped_swiglu(gate_up, alpha=1.702, limit=7.0, bias=1.0, interleaved=False)
 
 
@@ -205,6 +266,7 @@ def _routed_experts_chunk(moe: ReleasedMultiHeadMoE, x: torch.Tensor) -> torch.T
         w_gate=moe.W_gate_up.transpose(1, 2),
         w_up=None,
         w_down=moe.W_down.transpose(1, 2),
+        token_chunk=0,
     )
 
 

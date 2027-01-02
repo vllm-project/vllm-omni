@@ -31,6 +31,7 @@ steps:
             tests/platforms/npu/test_code2wav_graph_wrapper.py
             tests/diffusion/test_vllm_config.py
             tests/diffusion/models/magi2/test_npu_mhc.py
+            tests/diffusion/models/magi2/test_npu_moe.py
             -m 'core_model and cpu'
             --run-level 'core_model'
           - >-
@@ -88,6 +89,10 @@ steps:
             tests/platforms/npu/test_minimax_h3_image_kernels.py
             tests/platforms/npu/test_minimax_h3_tile_graph_lifetime.py
             tests/diffusion/models/vidu_s3/test_kernels.py
+            tests/diffusion/models/magi2/test_npu_moe.py
+            tests/diffusion/models/magi2/test_npu_swiglu7.py
+            tests/diffusion/models/magi2/test_magi2_npu.py::test_base_packed_experts_use_current_dlo_weights
+            tests/diffusion/models/magi2/test_magi2_npu.py::test_routed_experts_chunking
             -m 'core_model and npu and A2'
             --run-level 'core_model'
 
