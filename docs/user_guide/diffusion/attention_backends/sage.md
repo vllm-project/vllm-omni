@@ -112,6 +112,17 @@ of the cross-attention fallback. Qwen-Image-2.1 does this for its decode steps.
 Use `hybrid` for Qwen-Image-2.1. The prefill step keeps `FLASH_ATTN`, while
 decode uses the cached-prefix path.
 
+### XPU: Wan2.2 fused Q/K norm + RoPE ring feed
+
+Wan2.2 T2V/I2V/S2V self-attention layers whose ring attention runs the DeepSymm
+ring at `SAGE_ATTN_PRECISION=mxfp4` (Xe3P, Ring SP with Ulysses degree 1, not in
+`SAGE_ATTN_FORCE_SDPA_BLOCKS`) normalize and rotate Q/K in one DeepKLOX
+`fused_norm_rope_quant(..., ring_precision="bf16")` pass over the packed QKV
+projection; the ring then quantizes the BF16 Q/K/V as before. It needs a DeepKLOX
+build with that kernel and is on by default; `--no-xpu-deepsymm-fused-qk-norm-rope` (or
+`xpu_deepsymm_fused_qk_norm_rope: false`) keeps the separate norm and RoPE. Every other layer,
+device and configuration is unchanged.
+
 ### XPU: forced-layer MXFP8 fallback
 
 On Intel XPU (Xe3P), `SAGE_ATTN_3` uses DeepKLOX V3 Hybrid by default

@@ -35,11 +35,16 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
+from vllm_omni.diffusion.layers.fused_qk_norm_rope_deepsymm import (
+    RING_BF16,
+    fused_qk_norm_rope_bf16,
+    fused_qk_norm_rope_route,
+)
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingS2VGrid
 from vllm_omni.diffusion.models.wan2_2.rope import RotaryEmbeddingWanS2V, WanS2VRotaryPosEmbed
 from vllm_omni.platforms import current_omni_platform
 
-from .wan2_2_transformer import DistributedRMSNorm, WanFeedForward
+from .wan2_2_transformer import DistributedRMSNorm, WanFeedForward, fused_qk_norm_rope_enabled
 
 logger = init_logger(__name__)
 
@@ -149,12 +154,49 @@ class WanS2VSelfAttention(nn.Module):
         )
 
         self.rotary_embedding = RotaryEmbeddingWanS2V()
+        self.fused_qk_norm_rope_route: str | None = None
+
+    def _try_fused_qk_norm_rope_attention(self, qkv: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor | None:
+        """Self-attention on Q/K normed and rotated in one kernel (XPU DeepSymm MXFP4 ring), or None.
+
+        Same feed as WanSelfAttention's: the complex S2V freqs are the cos/sin half-dim tables
+        RotaryEmbeddingWanS2V applies, cast to the activation dtype as it does, so the fused kernel rotates
+        identically.
+        """
+        if (
+            self.fused_qk_norm_rope_route != RING_BF16
+            or not isinstance(self.norm_q, DistributedRMSNorm)
+            or not isinstance(self.norm_k, DistributedRMSNorm)
+            or get_tensor_model_parallel_world_size() != 1
+            or self.head_dim != 128
+            or self.num_kv_heads != self.num_heads
+            or qkv.dim() != 3
+            or qkv.shape[0] != 1
+            or qkv.dtype != torch.bfloat16
+            or self.norm_q.weight.dtype != torch.bfloat16
+            or not torch.is_complex(freqs)
+        ):
+            return None
+        freqs = freqs[:, : qkv.shape[1]]
+        query, key, value = fused_qk_norm_rope_bf16(
+            qkv,
+            self.num_heads,
+            self.norm_q.weight,
+            self.norm_k.weight,
+            self.norm_q.eps,
+            freqs.real.to(qkv.dtype),
+            freqs.imag.to(qkv.dtype),
+        )
+        return self.attn(query, key, value)
 
     def forward(self, x, seq_lens, grid_sizes, freqs):
         b, s = x.shape[:2]
 
         # Fused QKV
         qkv, _ = self.to_qkv(x)
+        fused_out = self._try_fused_qk_norm_rope_attention(qkv, freqs)
+        if fused_out is not None:
+            return self.to_out(fused_out.flatten(2, 3))
         q_size = self.num_heads * self.head_dim
         kv_size = self.num_kv_heads * self.head_dim
         query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
@@ -1596,6 +1638,17 @@ class WanS2VTransformer3DModel(nn.Module):
             ]
         return x, seq_lens, rope_embs, mask_input
 
+    def resolve_fused_qk_norm_rope_routes(self) -> None:
+        """Pin each self-attention's fused Q/K norm + RoPE route once, outside the compiled blocks."""
+        if getattr(self, "_fused_qk_norm_rope_resolved", False):
+            return
+        enabled = fused_qk_norm_rope_enabled()
+        for block in self.blocks:
+            self_attn = getattr(block, "self_attn", None)
+            if isinstance(self_attn, WanS2VSelfAttention):
+                self_attn.fused_qk_norm_rope_route = fused_qk_norm_rope_route(self_attn.attn, enabled)
+        self._fused_qk_norm_rope_resolved = True
+
     def _is_sp_active(self) -> bool:
         from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 
@@ -1603,36 +1656,60 @@ class WanS2VTransformer3DModel(nn.Module):
             return False
         return get_forward_context().sp_active
 
+    def _inject_audio_frames(self, audio_attn_id, frame_hidden_states, frame_start, num_frames):
+        """Audio residual for whole or partial frames ``[frame_start, frame_start + num_frames)``.
+
+        ``frame_hidden_states`` is ``[b, num_frames * tokens, c]``; with ``num_frames == 1`` the frame may be partial.
+        Every op is per token (norms, cross-attention to the token's own frame's audio tokens), so any frame-aligned
+        split of the noisy tokens gives the same result as processing all frames at once.
+        """
+        frames = slice(frame_start, frame_start + num_frames)
+        injector = self.audio_injector
+        if self.enable_adain and self.adain_mode == "attn_norm":
+            norm = injector.injector_adain_layers[audio_attn_id]
+            temb = rearrange(self.audio_emb_global[:, frames], "b t n c -> (b t) n c")[:, 0]
+        else:
+            norm, temb = injector.injector_pre_norm_feat[audio_attn_id], None
+        audio_emb = rearrange(self.merged_audio_emb[:, frames], "b t n c -> (b t) n c")
+        return self.audio_inject_layer(
+            frame_hidden_states, audio_emb, norm, injector.injector[audio_attn_id], temb, num_frames
+        )
+
     def after_transformer_block(self, block_idx, hidden_states):
-        if block_idx in self.audio_injector.injected_block_id.keys():
-            sp_active = self._is_sp_active()
-            if sp_active:
-                from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
+        """Add the audio residual to this rank's noisy tokens after an audio-inject block.
 
-                hidden_states = sp_gather(hidden_states, dim=1, validate=False)
+        Under SP each rank holds the contiguous chunk ``[rank * chunk, (rank + 1) * chunk)`` of the padded sequence
+        (``blocks_prepare``). The injection is per token, so each rank injects its own noisy tokens in place, split
+        into frame-aligned segments (a leading partial frame, a run of whole frames, a trailing partial frame).
+        """
+        if block_idx not in self.audio_injector.injected_block_id:
+            return hidden_states
+        audio_attn_id = self.audio_injector.injected_block_id[block_idx]
+        num_frames = self.merged_audio_emb.shape[1]
+        frame_len, rem = divmod(self.original_seq_len, num_frames)
+        if rem:
+            raise ValueError(f"{self.original_seq_len} noisy tokens do not split into {num_frames} audio frames")
 
-            audio_attn_id = self.audio_injector.injected_block_id[block_idx]
-            audio_emb = self.merged_audio_emb
-            num_frames = audio_emb.shape[1]
+        chunk = hidden_states.shape[1]
+        global_start = 0
+        if self._is_sp_active():
+            from vllm_omni.diffusion.distributed.parallel_state import get_sequence_parallel_rank
 
-            if self.enable_adain and self.adain_mode == "attn_norm":
-                norm = self.audio_injector.injector_adain_layers[audio_attn_id]
-                temb = rearrange(self.audio_emb_global, "b t n c -> (b t) n c")[:, 0]
+            global_start = get_sequence_parallel_rank() * chunk
+        pos, end = global_start, min(global_start + chunk, self.original_seq_len)
+        while pos < end:
+            frame = pos // frame_len
+            if pos % frame_len == 0 and end - pos >= frame_len:
+                count = (end - pos) // frame_len
+                seg_end = pos + count * frame_len
             else:
-                norm, temb = self.audio_injector.injector_pre_norm_feat[audio_attn_id], None
-            residual_out = self.audio_inject_layer(
-                hidden_states[:, : self.original_seq_len],
-                rearrange(audio_emb, "b t n c -> (b t) n c"),
-                norm,
-                self.audio_injector.injector[audio_attn_id],
-                temb,
-                num_frames,
+                count = 1
+                seg_end = min((frame + 1) * frame_len, end)
+            local = slice(pos - global_start, seg_end - global_start)
+            hidden_states[:, local].add_(
+                self._inject_audio_frames(audio_attn_id, hidden_states[:, local], frame, count)
             )
-            hidden_states[:, : self.original_seq_len].add_(residual_out)
-
-            if sp_active:
-                hidden_states = sp_shard(hidden_states, dim=1, validate=False)
-
+            pos = seg_end
         return hidden_states
 
     # ------------------------------------------------------------------
@@ -1817,6 +1894,7 @@ class WanS2VTransformer3DModel(nn.Module):
             context_lens=context_lens,
         )
 
+        self.resolve_fused_qk_norm_rope_routes()
         for idx, block in enumerate(self.blocks):
             x = block(x, **kwargs)
             x = self.after_transformer_block(idx, x)
