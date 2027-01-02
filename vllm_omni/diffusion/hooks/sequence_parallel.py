@@ -54,7 +54,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutputType,
     SequenceParallelPartialInput,
 )
-from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard
+from vllm_omni.diffusion.distributed.sp_sharding import sp_gather, sp_shard, sp_shard_sizes
 from vllm_omni.diffusion.hooks.base import HookRegistry, ModelHook
 from vllm_omni.platforms import current_omni_platform
 
@@ -156,6 +156,25 @@ def _unwrap_module(module: nn.Module) -> nn.Module:
     return module
 
 
+@dataclass
+class _SplitBoundary:
+    """Only plain splits with a common global length have a predictable layout."""
+
+    sharded: bool = False
+    all_padded: bool = True
+    plain_seq_len: int | None = None
+
+    def record(self, tensor: torch.Tensor, spec: SequenceParallelInput | SequenceParallelPartialInput) -> None:
+        padded = isinstance(spec, SequenceParallelInput) and spec.auto_pad
+        self.all_padded &= padded
+        length = tensor.size(spec.split_dim) if isinstance(spec, SequenceParallelInput) and not padded else None
+        if not self.sharded:
+            self.plain_seq_len = length
+        elif self.plain_seq_len != length:
+            self.plain_seq_len = None
+        self.sharded = True
+
+
 class SequenceParallelSplitHook(ModelHook):
     """Hook for splitting inputs before a module's forward pass.
 
@@ -200,87 +219,96 @@ class SequenceParallelSplitHook(ModelHook):
         from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 
         args_list = list(args)
-        actually_sharded = False
-        equal_rank_seq_lens = True
+        boundary = _SplitBoundary()
         # Clear text length cache for this forward pass
         self._text_len_cache.clear()
-        if self._shard_groups and is_forward_context_available():
-            ctx = get_forward_context()
+        ctx = get_forward_context() if is_forward_context_available() else None
+        if self._shard_groups and ctx is not None:
             for shard_group in self._shard_groups:
                 ctx.sp_shard_metadata.pop(shard_group, None)
+        prev_padding = (ctx.sp_original_seq_len, ctx.sp_padding_size) if ctx is not None else None
+        if ctx is not None:
+            ctx.sp_original_seq_len = None
+            ctx.sp_padding_size = 0
 
-        for name, spm in self.metadata.items():
-            # Skip if this is a split_output entry (handled in post_forward)
-            if isinstance(spm, (SequenceParallelInput, SequenceParallelPartialInput)) and spm.split_output:
-                continue
+        try:
+            for name, spm in self.metadata.items():
+                # Skip if this is a split_output entry (handled in post_forward)
+                if isinstance(spm, (SequenceParallelInput, SequenceParallelPartialInput)) and spm.split_output:
+                    continue
 
-            # Get the parameter value
-            if self.module_forward_metadata is None:
-                raise RuntimeError("SequenceParallelSplitHook.initialize_hook must run before forward")
-            input_val, is_kwarg, index = self.module_forward_metadata._get_parameter_from_args_kwargs(
-                name, args_list, kwargs
-            )
+                # Get the parameter value
+                if self.module_forward_metadata is None:
+                    raise RuntimeError("SequenceParallelSplitHook.initialize_hook must run before forward")
+                input_val, is_kwarg, index = self.module_forward_metadata._get_parameter_from_args_kwargs(
+                    name, args_list, kwargs
+                )
 
-            if input_val is None:
-                continue
+                if input_val is None:
+                    continue
 
-            # Shard the input
-            if isinstance(input_val, torch.Tensor):
-                if not isinstance(spm, (SequenceParallelInput, SequenceParallelPartialInput)):
-                    raise ValueError(
-                        f"Expected SequenceParallelInput for tensor parameter '{name}', got {type(spm).__name__}"
-                    )
-                original = input_val
-                input_val = self._prepare_sp_input(input_val, spm, args_list, kwargs)
-                if input_val is not original:
-                    actually_sharded = True
-                    equal_rank_seq_lens &= isinstance(spm, SequenceParallelInput) and spm.auto_pad
-            elif isinstance(input_val, (list, tuple)):
-                # Handle list/tuple of tensors with per-element config
-                if not isinstance(spm, (list, tuple)):
-                    raise ValueError(
-                        f"Expected list/tuple of SequenceParallelInput for parameter '{name}' "
-                        f"which is a list/tuple, but got {type(spm).__name__}"
-                    )
-                if len(input_val) != len(spm):
-                    raise ValueError(f"Expected {len(spm)} elements for parameter '{name}', got {len(input_val)}")
-                sharded_input_val = []
-                for i, x in enumerate(input_val):
-                    input_spec = spm[i]
-                    if torch.is_tensor(x) and not input_spec.split_output:
-                        original = x
-                        x = self._prepare_sp_input(x, input_spec, args_list, kwargs)
-                        if x is not original:
-                            actually_sharded = True
-                            equal_rank_seq_lens &= isinstance(input_spec, SequenceParallelInput) and input_spec.auto_pad
-                    sharded_input_val.append(x)
-                input_val = type(input_val)(sharded_input_val)
+                # Shard the input
+                if isinstance(input_val, torch.Tensor):
+                    if not isinstance(spm, (SequenceParallelInput, SequenceParallelPartialInput)):
+                        raise ValueError(
+                            f"Expected SequenceParallelInput for tensor parameter '{name}', got {type(spm).__name__}"
+                        )
+                    original = input_val
+                    input_val = self._prepare_sp_input(input_val, spm, args_list, kwargs)
+                    if input_val is not original:
+                        boundary.record(original, spm)
+                elif isinstance(input_val, (list, tuple)):
+                    # Handle list/tuple of tensors with per-element config
+                    if not isinstance(spm, (list, tuple)):
+                        raise ValueError(
+                            f"Expected list/tuple of SequenceParallelInput for parameter '{name}' "
+                            f"which is a list/tuple, but got {type(spm).__name__}"
+                        )
+                    if len(input_val) != len(spm):
+                        raise ValueError(f"Expected {len(spm)} elements for parameter '{name}', got {len(input_val)}")
+                    sharded_input_val = []
+                    for i, x in enumerate(input_val):
+                        input_spec = spm[i]
+                        if torch.is_tensor(x) and not input_spec.split_output:
+                            original = x
+                            x = self._prepare_sp_input(x, input_spec, args_list, kwargs)
+                            if x is not original:
+                                boundary.record(original, input_spec)
+                        sharded_input_val.append(x)
+                    input_val = type(input_val)(sharded_input_val)
+                else:
+                    raise ValueError(f"Unsupported input type for sharding: {type(input_val).__name__}")
+
+                # Update args or kwargs
+                if is_kwarg:
+                    if not isinstance(name, str):
+                        raise TypeError(f"Keyword parameter name must be str, got {type(name).__name__}")
+                    kwargs[name] = input_val
+                elif index is not None and index < len(args_list):
+                    args_list[index] = input_val
+                else:
+                    raise ValueError(f"Failed to update parameter '{name}' after sharding.")
+
+            # Output splitting only needs integer text lengths. Saving args/kwargs
+            # here would keep full hidden-state inputs alive after output sharding,
+            # including when the module raises before post_forward can run.
+            for spm in self.metadata.values():
+                if isinstance(spm, SequenceParallelPartialInput) and spm.split_output:
+                    self._resolve_text_len(spm, args_list, kwargs)
+
+        except BaseException:
+            if ctx is not None and prev_padding is not None:
+                ctx.sp_original_seq_len, ctx.sp_padding_size = prev_padding
+            raise
+
+        if ctx is not None and prev_padding is not None:
+            if boundary.sharded:
+                ctx._sp_shard_depth += 1
+                ctx._sp_equal_pad_stack.append(boundary.all_padded)
+                ctx._sp_plain_seq_len_stack.append(boundary.plain_seq_len)
+                ctx._sp_padding_stack.append(prev_padding)
             else:
-                raise ValueError(f"Unsupported input type for sharding: {type(input_val).__name__}")
-
-            # Update args or kwargs
-            if is_kwarg:
-                if not isinstance(name, str):
-                    raise TypeError(f"Keyword parameter name must be str, got {type(name).__name__}")
-                kwargs[name] = input_val
-            elif index is not None and index < len(args_list):
-                args_list[index] = input_val
-            else:
-                raise ValueError(f"Failed to update parameter '{name}' after sharding.")
-
-        # Output splitting only needs integer text lengths. Saving args/kwargs
-        # here would keep full hidden-state inputs alive after output sharding,
-        # including when the module raises before post_forward can run.
-        for spm in self.metadata.values():
-            if isinstance(spm, SequenceParallelPartialInput) and spm.split_output:
-                self._resolve_text_len(spm, args_list, kwargs)
-
-        # Attention inside this module already consumes sharded inputs.
-        # Enter one scope for the boundary, regardless of its tensor count.
-        if actually_sharded and is_forward_context_available():
-            ctx = get_forward_context()
-            ctx._sp_shard_depth += 1
-            ctx._sp_equal_pad_stack.append(equal_rank_seq_lens)
+                ctx.sp_original_seq_len, ctx.sp_padding_size = prev_padding
 
         return tuple(args_list), kwargs
 
@@ -297,28 +325,40 @@ class SequenceParallelSplitHook(ModelHook):
             return output
 
         output_list = [output] if is_tensor else list(output)
-        actually_sharded = False
-        equal_rank_seq_lens = True
+        boundary = _SplitBoundary()
+        ctx = get_forward_context() if is_forward_context_available() else None
+        prev_padding = (ctx.sp_original_seq_len, ctx.sp_padding_size) if ctx is not None else None
+        if ctx is not None:
+            ctx.sp_original_seq_len = None
+            ctx.sp_padding_size = 0
 
-        for index, spm in self.metadata.items():
-            if not isinstance(index, int):
-                continue
-            if not isinstance(spm, (SequenceParallelInput, SequenceParallelPartialInput)) or not spm.split_output:
-                continue
-            if index >= len(output_list):
-                raise ValueError(f"Index {index} out of bounds for output of length {len(output_list)}.")
+        try:
+            for index, spm in self.metadata.items():
+                if not isinstance(index, int):
+                    continue
+                if not isinstance(spm, (SequenceParallelInput, SequenceParallelPartialInput)) or not spm.split_output:
+                    continue
+                if index >= len(output_list):
+                    raise ValueError(f"Index {index} out of bounds for output of length {len(output_list)}.")
 
-            original = output_list[index]
-            output_list[index] = self._prepare_sp_input(original, spm)
-            if output_list[index] is not original:
-                actually_sharded = True
-                equal_rank_seq_lens &= isinstance(spm, SequenceParallelInput) and spm.auto_pad
+                original = output_list[index]
+                output_list[index] = self._prepare_sp_input(original, spm)
+                if output_list[index] is not original:
+                    boundary.record(original, spm)
 
-        # Mark SP as active only if at least one tensor was actually sharded
-        if actually_sharded and is_forward_context_available():
-            ctx = get_forward_context()
-            ctx._sp_shard_depth += 1
-            ctx._sp_equal_pad_stack.append(equal_rank_seq_lens)
+        except BaseException:
+            if ctx is not None and prev_padding is not None:
+                ctx.sp_original_seq_len, ctx.sp_padding_size = prev_padding
+            raise
+
+        if ctx is not None and prev_padding is not None:
+            if boundary.sharded:
+                ctx._sp_shard_depth += 1
+                ctx._sp_equal_pad_stack.append(boundary.all_padded)
+                ctx._sp_plain_seq_len_stack.append(boundary.plain_seq_len)
+                ctx._sp_padding_stack.append(prev_padding)
+            else:
+                ctx.sp_original_seq_len, ctx.sp_padding_size = prev_padding
 
         return output_list[0] if is_tensor else type(output)(output_list)
 
@@ -580,7 +620,11 @@ class SequenceParallelGatherHook(ModelHook):
 
     def post_forward(self, module: nn.Module, output: Any) -> Any:
         """Gather outputs after forward and remove padding if applied."""
-        from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+        from vllm_omni.diffusion.forward_context import (
+            get_forward_context,
+            get_ulysses_mode,
+            is_forward_context_available,
+        )
 
         is_tensor = isinstance(output, torch.Tensor)
 
@@ -593,6 +637,16 @@ class SequenceParallelGatherHook(ModelHook):
 
         if len(output) != len(self.metadata):
             raise ValueError(f"Expected {len(self.metadata)} outputs, got {len(output)}.")
+
+        ctx = get_forward_context() if is_forward_context_available() else None
+        equal_lengths = get_ulysses_mode(default="strict") == "strict" or (
+            ctx is not None and bool(ctx._sp_equal_pad_stack) and ctx._sp_equal_pad_stack[-1]
+        )
+        shard_sizes = None
+        if not equal_lengths and ctx is not None and ctx._sp_plain_seq_len_stack:
+            seq_len = ctx._sp_plain_seq_len_stack[-1]
+            if seq_len is not None:
+                shard_sizes = sp_shard_sizes(seq_len)
 
         actually_gathered = False
 
@@ -608,12 +662,14 @@ class SequenceParallelGatherHook(ModelHook):
                 continue
 
             # Gather from all ranks
-            gathered = sp_gather(x, spm.gather_dim, validate=False)
+            if shard_sizes is None:
+                gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths)
+            else:
+                gathered = sp_gather(x, spm.gather_dim, validate=equal_lengths, shard_sizes=shard_sizes)
 
             # Remove padding if it was applied
             original_seq_len = None
-            if is_forward_context_available():
-                ctx = get_forward_context()
+            if ctx is not None:
                 if spm.shard_group is None:
                     original_seq_len = ctx.sp_original_seq_len
                 else:
@@ -628,11 +684,14 @@ class SequenceParallelGatherHook(ModelHook):
             actually_gathered = True
 
         # Mark SP as inactive only if at least one tensor was actually gathered
-        if actually_gathered and is_forward_context_available():
-            ctx = get_forward_context()
+        if actually_gathered and ctx is not None:
             ctx._sp_shard_depth = max(0, ctx._sp_shard_depth - 1)
             if ctx._sp_equal_pad_stack:
                 ctx._sp_equal_pad_stack.pop()
+            if ctx._sp_plain_seq_len_stack:
+                ctx._sp_plain_seq_len_stack.pop()
+            if ctx._sp_padding_stack:
+                ctx.sp_original_seq_len, ctx.sp_padding_size = ctx._sp_padding_stack.pop()
             for spm in self.metadata:
                 if spm is not None and spm.shard_group is not None:
                     ctx.sp_shard_metadata.pop(spm.shard_group, None)

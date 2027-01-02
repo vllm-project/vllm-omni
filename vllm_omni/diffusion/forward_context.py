@@ -124,6 +124,8 @@ class ForwardContext:
     # every rank's shard the same length and lets attention collectives skip a
     # runtime length all-gather. Pushed on split, popped on gather.
     _sp_equal_pad_stack: list[bool] = field(default_factory=list)
+    _sp_plain_seq_len_stack: list[int | None] = field(default_factory=list)
+    _sp_padding_stack: list[tuple[int | None, int]] = field(default_factory=list)
 
     # MixFusion packed-layout state (see MixFusionStep above). ``mixfusion_step``
     # is armed by the pipeline for exactly one packed transformer call; the
