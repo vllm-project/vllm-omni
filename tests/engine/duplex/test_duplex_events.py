@@ -519,6 +519,29 @@ def test_g711_stream_matches_unsplit_conversion(fmt, encode, initial_payload, en
     assert actual == encode(resample_pcm16_mono(samples.tobytes(), source_rate_hz=24_000, target_rate_hz=8_000))
 
 
+@pytest.mark.parametrize("fmt,encode", [("g711_ulaw", encode_g711_ulaw), ("g711_alaw", encode_g711_alaw)])
+@pytest.mark.parametrize("abort", [{"type": "audio.cancelled"}, {"type": "response.done", "status": "failed"}])
+def test_g711_aborted_stream_drops_pending_tail_and_rejects_late_audio(fmt, encode, abort):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults({"output_audio_format": fmt})
+    project_internal_event(state, {"type": "response.created", "response_id": "old"})
+    first = project_internal_event(state, _pcm16_delta("old", b"\x12\x34" * 300))
+    emitted_bytes = sum(len(e.audio) for e in first if isinstance(e, AudioDelta))
+    assert 0 < emitted_bytes < 100
+
+    ending = project_internal_event(state, {**abort, "response_id": "old"})
+    assert not any(isinstance(e, AudioDelta) for e in ending)
+    project_internal_event(state, {"type": "response.created", "response_id": "new"})
+    assert project_internal_event(state, _pcm16_delta("old", bytes(600))) == []
+
+    raw = b"\x00\x10" * 10
+    events = project_internal_event(state, _pcm16_delta("new", raw))
+    events.extend(project_internal_event(state, _pcm16_delta("new", b"", end_of_turn=True)))
+    [delta] = [e for e in events if isinstance(e, AudioDelta)]
+    assert delta.response_id == "new"
+    assert delta.audio == encode(resample_pcm16_mono(raw, source_rate_hz=24_000, target_rate_hz=8_000))
+
+
 def test_g711_stream_uses_wav_header_rates_and_drains_on_rate_change():
     state = RealtimeProjectionState(session_id="s")
     state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
