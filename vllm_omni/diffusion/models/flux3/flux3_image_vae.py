@@ -47,17 +47,22 @@ def swish(x: Tensor) -> Tensor:
 
 
 def group_norm_silu(x: Tensor, norm: nn.GroupNorm) -> Tensor:
-    """Use the fused Triton path on CUDA and the native path elsewhere."""
-    if not x.is_cuda:
-        return swish(norm(x))
-    return fused_group_norm_silu(
-        x,
-        norm.weight,
-        norm.bias,
-        num_groups=norm.num_groups,
-        eps=norm.eps,
-        autotune=False,
-    )
+    """Use the fused Triton path on CUDA, MindIE-SD on NPU, native elsewhere."""
+    if x.is_cuda:
+        return fused_group_norm_silu(
+            x,
+            norm.weight,
+            norm.bias,
+            num_groups=norm.num_groups,
+            eps=norm.eps,
+            autotune=False,
+        )
+    if x.device.type == "npu":
+        from vllm_omni.diffusion.models.flux3.flux3_npu_ops import can_fuse_group_norm_silu, group_norm_silu_npu
+
+        if can_fuse_group_norm_silu(x, norm.weight, norm.bias, norm.num_groups, eps=norm.eps):
+            return group_norm_silu_npu(x, norm.weight, norm.bias, norm.num_groups, norm.eps)
+    return swish(norm(x))
 
 
 class _UnfusedAttn(nn.Module):
