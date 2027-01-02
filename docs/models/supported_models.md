@@ -147,6 +147,7 @@ th {
 | `VibeVoiceForConditionalGeneration` | VibeVoice-1.5B (offline TTS unavailable with Model Runner V2) | `vibevoice/VibeVoice-1.5B-hf` | | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Microsoft/VibeVoice-1.5B-H100.md) |
 | `IndexTTS2TalkerForConditionalGeneration` | IndexTTS-2 | `IndexTeam/IndexTTS-2` | ✅︎ | | | | — |
 | `IndexTTS25TalkerForConditionalGeneration` | IndexTTS-2.5 | native `checkpoints/` bundle | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/IndexTeam/IndexTTS-2_5.md) |
+| `Zonos3TalkerForConditionalGeneration` | ZONOS3-Mini | `Zyphra/ZONOS3-Mini` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Zyphra/ZONOS3-Mini-L4.md) |
 | `NextStep11Pipeline` | NextStep-1.1 | `stepfun-ai/NextStep-1.1` | ✅︎ | ✅︎ | | ✅︎ | — |
 | `StepAudio2ForCausalLM` | Step-Audio R1.1 (single-turn speech streaming) | `stepfun-ai/Step-Audio-R1.1` | ✅︎ | | | | [Serving guide](https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/step_audio2#step-audio-r11-single-turn-streaming) |
 | `MiMoAudioModel` | MiMo-Audio-7B-Instruct | `XiaomiMiMo/MiMo-Audio-7B-Instruct` | ✅︎ | ✅︎ | | ✅︎ | — |

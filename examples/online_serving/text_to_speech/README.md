@@ -31,6 +31,7 @@ For the full list of supported architectures across all modalities, see
 | Qwen3-TTS | `Qwen/Qwen3-TTS-12Hz-1.7B-{CustomVoice,VoiceDesign,Base}` | ✓ (Base) | ✓ (PCM + WebSocket) | ✓ (presets + `/v1/audio/voices` upload) | ✓ (standard + FastRTC) |
 | VoxCPM2 | `openbmb/VoxCPM2` | ✓ | ✓ (AudioWorklet via gradio) | — | ✓ |
 | Voxtral TTS | `mistralai/Voxtral-4B-TTS-2603` | ✓ (gated upstream) | ✓ | ✓ (presets) | ✓ |
+| ZONOS3-Mini | `Zyphra/ZONOS3-Mini` | — | — | preset `voice` or 192-value `speaker_embedding` | — |
 
 For CosyVoice3, use the [speech client](cosyvoice3/speech_client.py) or follow the [single-device Ascend 950PR recipe](../../../recipes/FunAudioLLM/CosyVoice3-Ascend950PR.md) to verify WAV and streaming PCM output.
 
