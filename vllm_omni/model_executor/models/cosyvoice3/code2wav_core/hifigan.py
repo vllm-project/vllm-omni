@@ -1115,12 +1115,12 @@ class CausalHiFTGenerator(HiFTGenerator):
         from .hift_graph import HiFTDecodeGraphs
 
         self.enable_cached_istft()
-        self._decode_graphs = HiFTDecodeGraphs(self._decode_eager)
+        self._decode_graphs = HiFTDecodeGraphs()
 
     def decode(self, x: torch.Tensor, s: torch.Tensor = torch.zeros(1, 1, 0), finalize: bool = True) -> torch.Tensor:
         runner = getattr(self, "_decode_graphs", None)
         if runner is not None:
-            return runner.run(x, s, finalize)
+            return runner.run(self._decode_eager, x, s, finalize)
         return self._decode_eager(x, s, finalize=finalize)
 
     def _decode_eager(self, x: torch.Tensor, s: torch.Tensor, finalize: bool = True) -> torch.Tensor:
