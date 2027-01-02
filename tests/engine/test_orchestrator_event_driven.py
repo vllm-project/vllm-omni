@@ -231,7 +231,10 @@ async def test_reader_reconcile_picks_up_swapped_client(orchestrator_factory) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
-async def test_replacement_serves_after_old_client_queues_death(stage_type, orchestrator_factory, monkeypatch) -> None:
+@pytest.mark.parametrize("error_type", [EngineDeadError, RuntimeError])
+async def test_replacement_serves_after_old_client_queues_error(
+    stage_type, error_type, orchestrator_factory, monkeypatch
+) -> None:
     request_id = "after-replacement"
     output_type = "text" if stage_type == "llm" else "image"
     old = FakeStageClient(stage_type=stage_type, final_output=True, final_output_type=output_type)
@@ -242,7 +245,7 @@ async def test_replacement_serves_after_old_client_queues_death(stage_type, orch
 
     def fail_read():
         asyncio.get_running_loop().call_soon(lambda: pool.add_client("new", new, replica_id=0))
-        raise EngineDeadError("old replica died")
+        raise error_type("old reader failed")
 
     async def fail_llm_read():
         fail_read()
@@ -278,6 +281,17 @@ async def test_replacement_serves_after_old_client_queues_death(stage_type, orch
         assert new.shutdown_calls == 0
     finally:
         await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
+def test_current_reader_error_still_propagates(stage_type, orchestrator_factory, monkeypatch, mocker) -> None:
+    client = FakeStageClient(stage_type=stage_type, final_output=True)
+    error = RuntimeError("current reader failed")
+    monkeypatch.setattr(client, "get_output_async", mocker.AsyncMock(side_effect=error))
+    monkeypatch.setattr(client, "get_diffusion_output_nowait", mocker.Mock(side_effect=error))
+    fixture = orchestrator_factory([client])
+    with pytest.raises(RuntimeError, match="current reader failed"):
+        fixture.result_future.result(timeout=5)
 
 
 @pytest.mark.asyncio

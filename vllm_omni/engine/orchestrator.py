@@ -1734,8 +1734,10 @@ class OrchestratorBase:
                         client = pool.clients[replica_id]
                         try:
                             output = pool.poll_diffusion_output(replica_id)
-                        except EngineDeadError as e:
+                        except Exception as e:  # noqa: BLE001
                             await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
+                            if not isinstance(e, EngineDeadError):
+                                return
                             continue
                         if output is None:
                             continue
@@ -1885,17 +1887,18 @@ class OrchestratorBase:
 
                 if kind == "error":
                     error = payload
-                    # replica_id < 0 means the failure was raised by a poller
-                    # task itself rather than attributed to one replica, so
-                    # there is nothing to evict -- and evict_replica() rejects
-                    # an out-of-range id, which would turn a survivable death
-                    # into a ValueError out of the dispatcher.
-                    if isinstance(error, EngineDeadError) and replica_id >= 0:
+                    if replica_id >= 0 and source is not None and isinstance(error, Exception):
                         pool = self.stage_pools[stage_id]
-                        if source is not None and pool.clients[replica_id] is source:
+                        if pool.clients[replica_id] is not source:
+                            logger.debug(
+                                "Ignoring stale reader error for stage %s replica %s: %r", stage_id, replica_id, error
+                            )
+                            _reconcile_readers()
+                            continue
+                        if isinstance(error, EngineDeadError):
                             await self._handle_dead_replica(stage_id, replica_id, error)
-                        _reconcile_readers()
-                        continue
+                            _reconcile_readers()
+                            continue
                     if self._shutdown_event.is_set():
                         return
                     logger.error(
