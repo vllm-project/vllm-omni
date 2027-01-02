@@ -779,6 +779,53 @@ def test_async_token_producer_opts_into_full_token_history(plane, model_type, te
     assert snapshot.is_finished() is terminal
 
 
+@pytest.mark.parametrize("terminal_with_samples", [False, True])
+def test_ace_token_deltas_preserve_window_and_terminal_spans(plane, terminal_with_samples):
+    from vllm_omni.model_executor.models.ace_music_flash.constants import EOS_TOKEN_ID, MUSIC_TOKEN_START
+    from vllm_omni.model_executor.models.ace_music_flash.timeline import CONTEXT
+    from vllm_omni.model_executor.stage_input_processors.ace_music_flash import ar2acoustic_async_chunk
+
+    plane._custom_process_func = ar2acoustic_async_chunk
+    plane.request_payload = {}
+    request = _new_request()
+    request.resumable = False
+    request.additional_information = {"ace_condition_json": ['{"caption":"Piano"}']}
+    request.sampling_params = SamplingParams(stop_token_ids=[EOS_TOKEN_ID], seed=7, max_tokens=CONTEXT + 8)
+    plane.register_request(request)
+
+    def emit(ids, terminal=False):
+        plane.emit_chunks(
+            req_ids=[request.req_id],
+            inter_stage_outputs=None,
+            sampled_token_ids=[ids],
+            terminal_req_ids={request.req_id} if terminal else set(),
+        )
+        [(snapshot, model_output)] = plane.record.batches[-1]
+        assert snapshot.all_token_ids == []
+        return ar2acoustic_async_chunk(plane, model_output, snapshot)
+
+    first = MUSIC_TOKEN_START
+    assert emit([*range(first, first + CONTEXT - 1), 42]) is None
+    window = emit([first + CONTEXT - 1])
+    assert window.codes.audio.flatten().tolist() == list(range(CONTEXT))
+    assert window.meta.num_processed_tokens == 0
+    assert window.meta.ace_condition_json == '{"caption":"Piano"}'
+    assert window.meta.audio_seed == 7
+
+    if terminal_with_samples:
+        terminal = emit([first + CONTEXT, 42, EOS_TOKEN_ID, first + CONTEXT + 1], terminal=True)
+        assert terminal.codes.audio.flatten().tolist() == [CONTEXT]
+        assert terminal.meta.num_processed_tokens == CONTEXT
+        assert terminal.meta.codec_chunk_frames == 1
+    else:
+        terminal = emit([], terminal=True)
+        assert terminal.codes.audio.flatten().tolist() == [CONTEXT - 1]
+        assert terminal.meta.num_processed_tokens == CONTEXT - 1
+        assert terminal.meta.codec_chunk_frames == 0
+    assert terminal.meta.chunk_seq == 1
+    assert terminal.meta.last_chunk
+
+
 @pytest.mark.parametrize("model_type", ["audex", "step_audio2", "nemotron_voicechat"])
 def test_native_token_only_chunks_preserve_later_tokens_and_terminal_tail(plane, model_type):
     from vllm_omni.model_executor.stage_input_processors.audex import thinker2code2wav_async_chunk

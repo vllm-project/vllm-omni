@@ -58,6 +58,9 @@ def _forwarder_state(transfer_manager: Any, request_id: str) -> dict[str, Any]:
                 "sent_frames": 0,
                 "next_trigger": CONTEXT,
                 "terminal_sent": False,
+                "seen_tokens": 0,
+                "pending_codes": [],
+                "last_code": None,
             }
         }
         transfer_manager.request_payload[request_id] = req_state
@@ -72,8 +75,8 @@ def ar2acoustic_async_chunk(
 ) -> OmniPayloadStruct | None:
     """Stream music-token windows from Stage 0 (Looped LM) to Stage 1 (DiT + SpecDecoder).
 
-    Emits delta music-token spans as soon as the window trigger is reached (256 frames
-    for the first playable window, then every 512 frames), plus a final flush on EOS.
+    Emits delta music-token spans when the acoustic stage can render a window
+    (at 256 frames, then every 512 frames), plus a final flush on EOS.
     """
     del multimodal_output
     extra = getattr(getattr(request, "sampling_params", None), "extra_args", None) or {}
@@ -87,19 +90,26 @@ def ar2acoustic_async_chunk(
         return None
 
     first, last = _music_id_range(request)
-    output_ids = list(getattr(request, "output_token_ids", None) or ())
-    all_codes = _extract_raw_music_codes(output_ids, first, last)
-    total_frames = len(all_codes)
+    sampled_ids = getattr(request, "sampled_token_ids", None)
+    if sampled_ids is None:
+        output_ids = getattr(request, "output_token_ids", None) or ()
+        sampled_ids = output_ids[state["seen_tokens"] :]
+        state["seen_tokens"] = len(output_ids)
+    delta_codes = state["pending_codes"]
+    delta_codes.extend(_extract_raw_music_codes(sampled_ids, first, last))
     sent_frames = int(state["sent_frames"])
+    total_frames = sent_frames + len(delta_codes)
 
     should_emit = finished or (total_frames >= int(state["next_trigger"]))
     if not should_emit:
         return None
 
-    delta_codes = all_codes[sent_frames:]
     chunk_seq = int(state["chunk_seq"])
     state["chunk_seq"] = chunk_seq + 1
     state["sent_frames"] = total_frames
+    state["pending_codes"] = []
+    if delta_codes:
+        state["last_code"] = delta_codes[-1]
     if not finished:
         while total_frames >= int(state["next_trigger"]):
             state["next_trigger"] = int(state["next_trigger"]) + HOP
@@ -115,7 +125,7 @@ def ar2acoustic_async_chunk(
         # Repeat the last already-sent code with span_start=total_frames-1 so Stage 1's
         # scheduler still schedules a final forward() pass to flush Timeline.pending/tail;
         # acoustic.py deduplicates via num_processed_tokens without appending duplicates.
-        payload_codes = [all_codes[-1]]
+        payload_codes = [state["last_code"]]
         num_processed = total_frames - 1
 
     finished_flag = torch.tensor(finished, dtype=torch.bool)
@@ -137,7 +147,7 @@ def ar2acoustic_async_chunk(
     return OmniPayloadStruct(codes=CodesStruct(audio=codes_tensor), meta=meta)
 
 
-ar2acoustic_async_chunk._requires_full_token_history = True  # type: ignore[attr-defined]
+ar2acoustic_async_chunk._requires_sampled_token_ids = True  # type: ignore[attr-defined]
 
 
 def ar2acoustic(

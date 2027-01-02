@@ -909,7 +909,8 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         entries: list[tuple[Any, Any | None]] = []
         finished_req_ids: list[str] = []
         builder = getattr(self, "_custom_process_func", None)
-        token_only_producer = bool(getattr(builder, "_requires_full_token_history", False))
+        requires_token_history = bool(getattr(builder, "_requires_full_token_history", False))
+        requires_sampled_tokens = self._async_chunk and bool(getattr(builder, "_requires_sampled_token_ids", False))
         defer = getattr(builder, "_defer_frame", None)
         for req_id in dict.fromkeys([*req_ids, *sorted(terminal_req_ids)]):
             state = self._native_requests.get(req_id)
@@ -968,17 +969,17 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 ):
                     continue
                 payload = unflatten_payload(payload)
-            if payload is None and not state.finished and not token_only_producer:
+            if payload is None and not state.finished and not (requires_token_history or requires_sampled_tokens):
                 continue
             include_token_history = bool(
-                token_only_producer
+                requires_token_history
                 or not self._async_chunk
                 or state.resumable
-                or self._put_req_chunk.get(state.external_req_id, 0) == 0
+                or (not requires_sampled_tokens and self._put_req_chunk.get(state.external_req_id, 0) == 0)
             )
             snapshot = state.snapshot(
                 include_token_history=include_token_history,
-                sampled_token_ids=sampled if not state.finished else None,
+                sampled_token_ids=sampled if requires_sampled_tokens or not state.finished else None,
                 perf_chunk=(perf_chunks or {}).get(req_id),
             )
             if req_id in getattr(self, "_uncommitted_payloads", ()):
