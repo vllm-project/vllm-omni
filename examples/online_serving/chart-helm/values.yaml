@@ -10,6 +10,8 @@ image:
   repository: "vllm/vllm-omni"
   # -- Image tag
   tag: "v0.16.0"
+  # -- Image pull policy
+  pullPolicy: "IfNotPresent"
   # -- Override the container command entirely. If empty, the chart constructs
   # -- it automatically from model + omniArgs.
   command: []
@@ -17,6 +19,16 @@ image:
   env: []
   # -- Security context override
   securityContext: {}
+
+# -- Secrets for pulling images from private container registries (e.g. Azure Container Registry, ECR, GAR)
+imagePullSecrets: []
+#  - name: acr-pull-secret
+
+# -- Kubernetes ServiceAccount name (e.g. for Azure Kubernetes Service Workload Identity, EKS IRSA, GKE Workload Identity)
+serviceAccountName: ""
+
+# -- Optional RuntimeClassName for pods (e.g. "nvidia"); leave empty for clusters without an nvidia RuntimeClass
+runtimeClassName: ""
 
 # -- Container port
 containerPort: 8000
@@ -195,3 +207,6 @@ tolerations: []
 # -- Labels applied to all resources
 labels:
   app: "vllm-omni"
+
+# -- Additional labels applied only to pods (not selector.matchLabels), e.g. azure.workload.identity/use: "true"
+podLabels: {}
