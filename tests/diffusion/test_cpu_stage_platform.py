@@ -66,13 +66,14 @@ def test_ensure_vllm_cpu_platform_only_acts_when_opted_in_and_unspecified(monkey
     from vllm_omni.platforms import ensure_vllm_cpu_platform
 
     monkeypatch.delenv(OMNI_PLATFORM_ENV, raising=False)
+    monkeypatch.delitem(vllm_platforms.__dict__, "current_platform", raising=False)
     monkeypatch.setattr(vllm_platforms, "_current_platform", UnspecifiedPlatform())
     assert ensure_vllm_cpu_platform() is False
-    assert vllm_platforms._current_platform.is_unspecified()
+    assert vllm_platforms.current_platform.is_unspecified()
 
     monkeypatch.setenv(OMNI_PLATFORM_ENV, "cpu")
     assert ensure_vllm_cpu_platform() is True
-    assert isinstance(vllm_platforms._current_platform, CpuPlatform)
+    assert isinstance(vllm_platforms.current_platform, CpuPlatform)
 
     # Must not override an already-resolved non-unspecified platform.
     assert ensure_vllm_cpu_platform() is False
