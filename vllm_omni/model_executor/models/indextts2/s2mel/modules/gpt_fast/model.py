@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # All rights reserved.
@@ -17,6 +17,12 @@ from torch.nn import functional as F
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.layer import Attention as DiffusionAttention
 from vllm_omni.diffusion.layers.norm import RMSNorm
+from vllm_omni.diffusion.layers.rope import RotaryEmbedding
+from vllm_omni.platforms import current_omni_platform
+
+
+def _use_full_dim_rope() -> bool:
+    return current_omni_platform.is_npu()
 
 
 def find_multiple(n: int, k: int) -> int:
@@ -81,9 +87,41 @@ class Transformer(nn.Module):
         self.norm = AdaptiveLayerNorm(config.dim, RMSNorm(config.dim, eps=config.norm_eps))
 
         self.freqs_cis: Tensor | None = None
+        self._freqs_cos_sin_source: Tensor | None = None
+        self._freqs_cos: Tensor | None = None
+        self._freqs_sin: Tensor | None = None
+        self._full_dim_rope: bool = _use_full_dim_rope()
         self.mask_cache: Tensor | None = None
         self.max_batch_size = -1
         self.max_seq_length = -1
+
+    def _get_rope_tables(self) -> tuple[Tensor, Tensor]:
+        assert self.freqs_cis is not None, "Caches must be initialized first"
+        if self._freqs_cos_sin_source is not self.freqs_cis:
+            cos = self.freqs_cis[..., 0]
+            sin = self.freqs_cis[..., 1]
+            if self._full_dim_rope:
+                cos = cos.repeat_interleave(2, dim=-1).unsqueeze(1).contiguous()
+                sin = sin.repeat_interleave(2, dim=-1).unsqueeze(1).contiguous()
+            else:
+                cos = cos.contiguous()
+                sin = sin.contiguous()
+            self._freqs_cos = cos
+            self._freqs_sin = sin
+            self._freqs_cos_sin_source = self.freqs_cis
+        assert self._freqs_cos is not None and self._freqs_sin is not None
+        return self._freqs_cos, self._freqs_sin
+
+    def _slice_rope_cos_sin(self, input_pos: Tensor | None) -> tuple[Tensor, Tensor]:
+        assert input_pos is not None, "input_pos must be provided"
+        if input_pos.dim() == 0:
+            input_pos = input_pos.unsqueeze(0)
+        freqs_cos, freqs_sin = self._get_rope_tables()
+        cos = freqs_cos[input_pos]
+        sin = freqs_sin[input_pos]
+        if self._full_dim_rope:
+            return cos.unsqueeze(0), sin.unsqueeze(0)
+        return cos, sin
 
     def setup_caches(self, max_batch_size, max_seq_length, use_kv_cache=False):
         if self.max_seq_length >= max_seq_length and self.max_batch_size >= max_batch_size:
@@ -97,6 +135,7 @@ class Transformer(nn.Module):
         self.freqs_cis = precompute_freqs_cis(
             self.config.block_size, self.config.head_dim, self.config.rope_base, dtype
         ).to(device)
+        self._get_rope_tables()
         self.causal_mask = torch.tril(torch.ones(self.max_seq_length, self.max_seq_length, dtype=torch.bool)).to(device)
         self.use_kv_cache = use_kv_cache
         self.uvit_skip_connection = self.config.uvit_skip_connection
@@ -125,11 +164,8 @@ class Transformer(nn.Module):
             else:
                 mask = self.causal_mask[None, None, input_pos]
                 mask = mask[..., input_pos]
-        freqs_cis = self.freqs_cis[input_pos]
-        if context is not None:
-            context_freqs_cis = self.freqs_cis[context_input_pos]
-        else:
-            context_freqs_cis = None
+        freqs_cis = self._slice_rope_cos_sin(input_pos)
+        context_freqs_cis = self._slice_rope_cos_sin(context_input_pos) if context is not None else None
         skip_in_x_list = []
         for i, layer in enumerate(self.layers):
             if self.uvit_skip_connection and i in self.layers_receive_skip:
@@ -175,10 +211,10 @@ class TransformerBlock(nn.Module):
         x: Tensor,
         c: Tensor,
         input_pos: Tensor,
-        freqs_cis: Tensor,
+        freqs_cis: Tensor | tuple[Tensor, Tensor],
         mask: Tensor,
         context: Tensor | None = None,
-        context_freqs_cis: Tensor | None = None,
+        context_freqs_cis: Tensor | tuple[Tensor, Tensor] | None = None,
         cross_attention_mask: Tensor | None = None,
         skip_in_x: Tensor | None = None,
         unpad_data: tuple[Tensor, Tensor] | None = None,
@@ -216,6 +252,10 @@ class Attention(nn.Module):
         self.head_dim = config.head_dim
         self.n_local_heads = config.n_local_heads
         self.dim = config.dim
+        self.rotary_emb = RotaryEmbedding(
+            is_neox_style=False,
+            half_head_dim=not _use_full_dim_rope(),
+        )
 
         # vLLM-Omni diffusion attention backend.
         # Auto-selects FlashAttention / SageAttention / SDPA based on
@@ -229,14 +269,22 @@ class Attention(nn.Module):
             role="cross" if is_cross_attention else "self",
         )
 
+    def _apply_rotary(self, x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+        if torch.compiler.is_compiling():
+            if cos.dim() == 4:
+                cos = cos[0, :, 0]
+                sin = sin[0, :, 0]
+            return self.rotary_emb.forward_native(x, cos, sin)
+        return self.rotary_emb(x, cos, sin)
+
     def forward(
         self,
         x: Tensor,
-        freqs_cis: Tensor,
+        freqs_cis: Tensor | tuple[Tensor, Tensor],
         mask: Tensor,
         input_pos: Tensor | None = None,
         context: Tensor | None = None,
-        context_freqs_cis: Tensor | None = None,
+        context_freqs_cis: Tensor | tuple[Tensor, Tensor] | None = None,
         unpad_data: tuple[Tensor, Tensor] | None = None,
     ) -> Tensor:
         bsz, seqlen, _ = x.shape
@@ -254,8 +302,25 @@ class Attention(nn.Module):
         k = k.view(bsz, context_seqlen, self.n_local_heads, self.head_dim)
         v = v.view(bsz, context_seqlen, self.n_local_heads, self.head_dim)
 
-        q = apply_rotary_emb(q, freqs_cis)
-        k = apply_rotary_emb(k, context_freqs_cis if context_freqs_cis is not None else freqs_cis)
+        rotary_emb = getattr(self, "rotary_emb", None)
+        if rotary_emb is not None and isinstance(freqs_cis, tuple):
+            cos_q = freqs_cis[0].to(q.dtype)
+            sin_q = freqs_cis[1].to(q.dtype)
+            q = self._apply_rotary(q, cos_q, sin_q)
+        else:
+            cos_q = sin_q = None
+            q = apply_rotary_emb(q, freqs_cis)
+
+        k_freqs = freqs_cis if context_freqs_cis is None else context_freqs_cis
+        if rotary_emb is not None and isinstance(k_freqs, tuple):
+            if context_freqs_cis is None and cos_q is not None and sin_q is not None and k.dtype == q.dtype:
+                cos_k, sin_k = cos_q, sin_q
+            else:
+                cos_k = k_freqs[0].to(k.dtype)
+                sin_k = k_freqs[1].to(k.dtype)
+            k = self._apply_rotary(k, cos_k, sin_k)
+        else:
+            k = apply_rotary_emb(k, k_freqs)
 
         # vLLM-Omni diffusion attention backend.
         # Expects (B, S, H, D) layout — skip the transpose.
