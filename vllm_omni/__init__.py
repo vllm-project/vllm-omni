@@ -21,17 +21,6 @@ Architecture:
 # throw in patch if the versions differ.
 from .version import __version__, __version_tuple__  # isort:skip # noqa: F401
 
-import os as _os
-
-if _os.environ.get("VLLM_OMNI_PLATFORM", "").strip().lower() == "cpu":
-    try:
-        from vllm_omni.platforms import ensure_vllm_cpu_platform as _ensure_vllm_cpu_platform
-
-        _ensure_vllm_cpu_platform()
-    except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
-        if exc.name != "vllm":
-            raise
-
 try:
     from . import patch  # noqa: F401
 except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency

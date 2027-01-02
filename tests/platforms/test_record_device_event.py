@@ -51,7 +51,7 @@ class TestCudaOmniPlatformRecordDeviceEvent:
     @pytest.mark.cpu
     def test_records_event_successfully(self, mocker):
         # vLLM's CUDA platform imports libcuda-backed modules that fail on GPU-less hosts.
-        pytest.importorskip("vllm.platforms.cuda")
+        pytest.importorskip("vllm.platforms.cuda", exc_type=ImportError)
 
         from vllm_omni.platforms.cuda.platform import CudaOmniPlatform
 

@@ -536,10 +536,10 @@ class AttentionImpl(ABC, Generic[T]):
             return self.forward_xpu(query, key, value, attn_metadata)
         elif current_omni_platform.is_musa():
             return self.forward_musa(query, key, value, attn_metadata)
-        elif current_omni_platform.is_cpu():
-            return self.forward_cpu(query, key, value, attn_metadata)
         elif current_omni_platform.is_out_of_tree():
             return self.forward_oot(query, key, value, attn_metadata)
+        elif current_omni_platform.is_cpu():
+            return self.forward_cpu(query, key, value, attn_metadata)
         else:
             raise NotImplementedError(f"No forward implementation for platform: {current_omni_platform}")
 

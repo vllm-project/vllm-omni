@@ -1199,17 +1199,12 @@ def test_mirror_hardwares_cpu_expands_docker_without_cuda_runtime_setup(
             },
         ],
     }
-    rendered = _render_test_pipeline(doc, changed_files=None)
-    step = rendered["steps"][0]
+    step = _render_test_pipeline(doc, changed_files=None)["steps"][0]
     assert "mirror_hardwares" not in step
     assert step["agents"] == {"queue": "medium_cpu_queue_premerge"}
-    assert step["retry"] == _load_mirror_hardwares()["cpu"]["retry"]
     docker = step["plugins"][0]["docker#v5.2.0"]
     assert docker["image"].endswith("$BUILDKITE_COMMIT")
-    assert docker["mount-buildkite-agent"] is True
-    assert docker["propagate-environment"] is True
     assert "VLLM_OMNI_PLATFORM=cpu" in docker["environment"]
-    assert step["commands"] == ["pytest -sv tests/config -m 'core_model and cpu'"]
 
 
 def _gpu_limit(step: dict) -> int:

@@ -32,6 +32,8 @@ def test_cpu_platform_device_ops_are_noops():
     assert platform.device_name == "cpu"
     assert platform.get_device_name() == "cpu"
     assert platform.get_current_memory_usage() == 0.0
+    platform.reset_peak_memory_stats()
+    assert platform.max_memory_reserved() == 0
     assert platform.supports_torch_inductor() is False
     assert platform.get_omni_ar_worker_cls() == "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
     assert platform.get_omni_generation_worker_cls() == "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker"
@@ -71,6 +73,9 @@ def test_ensure_vllm_cpu_platform_only_acts_when_opted_in_and_unspecified(monkey
     monkeypatch.setenv(OMNI_PLATFORM_ENV, "cpu")
     assert ensure_vllm_cpu_platform() is True
     assert isinstance(vllm_platforms._current_platform, CpuPlatform)
+
+    # Must not override an already-resolved non-unspecified platform.
+    assert ensure_vllm_cpu_platform() is False
 
 
 @pytest.mark.parametrize("previous", [None, "xpu"])

@@ -166,13 +166,7 @@ OMNI_PLATFORM_ENV = "VLLM_OMNI_PLATFORM"
 
 
 def ensure_vllm_cpu_platform() -> bool:
-    """Bind upstream ``vllm.platforms`` to ``CpuPlatform`` on GPU-less opt-in CPU runs.
-
-    Only acts when ``VLLM_OMNI_PLATFORM=cpu`` is explicitly set and upstream
-    vLLM would otherwise fall back to ``UnspecifiedPlatform`` (for example, a
-    Linux CUDA wheel running on a CPU-only host). Leaves real accelerator
-    detection and production fail-fast behavior untouched when unset.
-    """
+    """Bind upstream ``vllm.platforms`` to ``CpuPlatform`` on opt-in CPU runs."""
     if os.environ.get(OMNI_PLATFORM_ENV, "").strip().lower() != "cpu":
         return False
     try:
@@ -180,13 +174,7 @@ def ensure_vllm_cpu_platform() -> bool:
         from vllm.platforms.cpu import CpuPlatform
     except ModuleNotFoundError:
         return False
-
-    current = getattr(vllm_platforms, "_current_platform", None)
-    if current is not None and not current.is_unspecified():
-        return False
-    if current is None and vllm_platforms.resolve_current_platform_cls_qualname() != (
-        "vllm.platforms.interface.UnspecifiedPlatform"
-    ):
+    if not vllm_platforms.current_platform.is_unspecified():
         return False
     vllm_platforms._current_platform = CpuPlatform()
     return True

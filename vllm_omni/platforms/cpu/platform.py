@@ -53,6 +53,15 @@ class CPUOmniPlatform(UnspecifiedOmniPlatform):
         return 0.0
 
     @classmethod
+    def reset_peak_memory_stats(cls, device: torch.device | int | None = None) -> None:
+        del device
+
+    @classmethod
+    def max_memory_reserved(cls, device: torch.device | int | None = None) -> int:
+        del device
+        return 0
+
+    @classmethod
     def supports_torch_inductor(cls) -> bool:
         return False
 
