@@ -27,7 +27,8 @@ was started with `--api-key`, send the key as usual.
     ```
 
 3. Repeat step 1 until the replica reports `"safe_to_remove": true`, then stop
-   its worker. Set your own time limit: draining never aborts a request. If
+   its worker. Don't act on the drain response alone: a request that was being
+   assigned at that moment may show only in a later read. Set your own time limit: draining never aborts a request. If
    clients use `POST /v1/run`, see [Limits](#limits) first.
 
 To keep the replica instead, send the same body to
@@ -68,7 +69,8 @@ with HTTP 409.
   caller, but the next stage may still fetch KV from the replica that produced
   it. Let such chains finish before you stop the worker.
 - The last replica of a stage that takes new requests can't be drained (HTTP 409).
-  If that replica goes down later, new requests fail until you undrain another one.
+  If that replica goes down later, new requests fail until you undrain another one or
+  a replacement attaches.
 - A diffusion session stays bound until the replica is removed or the binding is
   evicted, even after the client closes the session. A replica that has served
   sessions may therefore never report `safe_to_remove`. If you know its sessions

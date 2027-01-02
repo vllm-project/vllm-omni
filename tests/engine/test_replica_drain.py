@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import queue
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -88,8 +89,8 @@ def test_drain_moves_new_requests_and_keeps_assigned_ones(distributed):
 @pytest.mark.parametrize("distributed", [False, True])
 def test_replica_is_safe_to_remove_only_once_its_work_is_released(distributed):
     pool = _pool(distributed=distributed, stage_type="diffusion")
+    running = next(f"r{i}" for i in range(2) if _route(pool, f"r{i}") == 1)
     pool.reserve_requested_replica("queued", 1)
-    pool.bind_requested_replica("running", 1)
     pool.bind_session_replica("session", 1)
     assert not _status(pool, 1).safe_to_remove
     pool.set_replica_draining(1, True)
@@ -97,7 +98,7 @@ def test_replica_is_safe_to_remove_only_once_its_work_is_released(distributed):
     status = _status(pool, 1)
     assert (status.in_flight_requests, status.bound_sessions, status.safe_to_remove) == (2, 1, False)
 
-    pool.release_bindings(["queued", "running"])
+    pool.release_bindings(["queued", running])
     assert not _status(pool, 1).safe_to_remove
     pool.release_session("session")
     assert _status(pool, 1).safe_to_remove
@@ -158,6 +159,22 @@ def test_new_work_fails_at_once_when_only_draining_replicas_are_up():
     with pytest.raises(StageUnavailableError, match="is draining"):
         _route(pool, "new")
     assert _route(pool, "running") == 1
+
+
+def test_replica_that_comes_up_during_routing_takes_the_request(monkeypatch):
+    pool = _pool(distributed=True, replicas=1)
+    replica = pool._hub.replicas[0]
+    replica.status = ReplicaStatus.DOWN
+    read = pool._hub.get_replicas_for_stage
+
+    def come_up_after_read(stage_id: int) -> ReplicaList:
+        snapshot = ReplicaList(replicas=[replace(replica)], timestamp=0.0)
+        replica.status = ReplicaStatus.UP
+        return snapshot
+
+    monkeypatch.setattr(pool._hub, "get_replicas_for_stage", come_up_after_read)
+    assert _route(pool, "new") == 0
+    assert read(0).replicas[0].status is ReplicaStatus.UP
 
 
 def test_a_down_peer_does_not_count_as_accepting():

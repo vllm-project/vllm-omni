@@ -653,7 +653,8 @@ class StagePool:
         task = task or Task(request_id=request_id)
         deadline = _time.monotonic() + self.DISPATCH_WAIT_TIMEOUT_S
         while True:
-            candidates = self._collect_serviceable_replicas()
+            serviceable = self._collect_serviceable_replicas(include_draining=True)
+            candidates = [(rep, rid) for rep, rid in serviceable if rid not in self._draining_replicas]
             if candidates:
                 preferred = self._select_talker_replica([rid for _, rid in candidates])
                 lb_idx = (
@@ -667,7 +668,7 @@ class StagePool:
                     self._bind_session(session_id, replica_id)
                 return replica_id
 
-            if self._collect_serviceable_replicas(include_draining=True):
+            if serviceable:
                 raise StageUnavailableError(f"every UP replica of stage {self.stage_id} is draining")
 
             now = _time.monotonic()
@@ -1132,15 +1133,9 @@ class StagePool:
         """Report the work still routed to each attached replica.
 
         A request counts until the whole pipeline is done with it, because a
-        later stage may still read what this replica produced. The ledgers are
-        copied because stage-0 preprocessing binds from the caller's thread.
+        later stage may still read what this replica produced.
         """
-        routes = {
-            **self._requested_replica_ids.copy(),
-            **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.copy().items()},
-            **self._request_bindings.copy(),
-        }
-        requests = Counter(routes.values())
+        requests = self._replica_load()
         sessions = Counter(self._session_bindings.copy().values())
         return [
             ReplicaDrainStatus(
@@ -1287,9 +1282,9 @@ class StagePool:
         # The same turn can appear in several routing ledgers.
         return Counter(
             {
-                **self._requested_replica_ids,
-                **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.items()},
-                **self._request_bindings,
+                **self._requested_replica_ids.copy(),
+                **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.copy().items()},
+                **self._request_bindings.copy(),
             }.values()
         )
 
