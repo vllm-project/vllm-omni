@@ -997,7 +997,7 @@ class ModelChannel:
         )
 
     def stage_metrics_snapshot(
-        self, stage_id: int, metrics: object, output: object
+        self, stage_id: int, metrics: object, output: object, *, record: bool = True
     ) -> dict[str, dict[str, object]] | None:
         if not isinstance(metrics, StageRequestStats):
             return None
@@ -1008,7 +1008,8 @@ class ModelChannel:
             final_output_type = getattr(output, "final_output_type", None)
             if isinstance(final_output_type, str):
                 event = replace(event, final_output_type=final_output_type)
-        self._ctx.session.observe_stage_request_stats(stage_id, event)
+        if record:
+            self._ctx.session.observe_stage_request_stats(stage_id, event)
         try:
             merged = OrchestratorAggregator._merge_stage_metric_event(None, event)
         except Exception:
@@ -1055,7 +1056,7 @@ class ModelChannel:
         engine_output.stage_id = item.stage_id
         if self._ctx.plugin.projects_intermediate_outputs and item.stage_id < item.context.final_stage_id:
             engine_output.finished = False
-        snapshot = self.stage_metrics_snapshot(item.stage_id, item.metrics, output)
+        snapshot = self.stage_metrics_snapshot(item.stage_id, item.metrics, output, record=not item.stats_recorded)
         if snapshot is not None:
             existing = engine_output.metrics if isinstance(engine_output.metrics, dict) else {}
             existing_stage_metrics = existing.get("stage_metrics")
