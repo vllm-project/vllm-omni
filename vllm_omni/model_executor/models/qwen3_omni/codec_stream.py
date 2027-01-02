@@ -8,16 +8,147 @@ model's loaded weights and activations. History tables and graph inputs stay
 on device.
 """
 
+from __future__ import annotations
+
+import weakref
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import apply_rotary_pos_emb
+from vllm import envs
 from vllm.logger import init_logger
+from vllm.triton_utils import HAS_TRITON, triton
+
+if TYPE_CHECKING:
+    from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import StreamingCodecDecoder
 
 logger = init_logger(__name__)
+
+_CONV_KERNEL_SIZE = 7
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
+
+
+def _default_rope_theta(cfg) -> float | None:
+    theta: float | None = None
+    for attr in ("rope_parameters", "rope_scaling"):
+        params = getattr(cfg, attr, None)
+        if params is None:
+            continue
+        if not isinstance(params, dict):
+            return None
+        rope_type = params.get("rope_type", params.get("type", "default"))
+        if rope_type not in (None, "default"):
+            return None
+        if "rope_theta" in params and theta is None:
+            theta = float(params["rope_theta"])
+    if theta is None:
+        legacy = getattr(cfg, "rope_theta", None)
+        theta = float(legacy) if legacy is not None else 10000.0
+    return theta
+
+
+def _supports_time_major_stream(model) -> bool:
+    if not HAS_TRITON or envs.VLLM_BATCH_INVARIANT or getattr(model, "_time_major_stack", None) is None:
+        return False
+    if model.code_offset.device.type != "cuda" or model.code_embedding.weight.dtype not in (
+        torch.float32,
+        torch.bfloat16,
+        torch.float16,
+    ):
+        return False
+    cfg = model.config
+    transformer = model.pre_transformer
+    if (
+        cfg.num_attention_heads != cfg.num_key_value_heads
+        or cfg.attention_bias
+        or cfg.hidden_act != "silu"
+        or getattr(cfg, "rms_norm_eps", None) is None
+        or getattr(model, "total_upsample", None) is None
+        or _default_rope_theta(cfg) is None
+        or not _is_power_of_two(int(cfg.hidden_size))
+        or int(transformer.window_size) <= 0
+        or getattr(getattr(transformer, "norm", None), "weight", None) is None
+    ):
+        return False
+    if not transformer.layers:
+        return False
+    for layer in transformer.layers:
+        attn = getattr(layer, "self_attn", None)
+        mlp = getattr(layer, "mlp", None)
+        attn_scale = getattr(getattr(layer, "self_attn_layer_scale", None), "scale", None)
+        mlp_scale = getattr(getattr(layer, "mlp_layer_scale", None), "scale", None)
+        if (
+            attn is None
+            or mlp is None
+            or getattr(getattr(layer, "input_layernorm", None), "weight", None) is None
+            or getattr(getattr(layer, "post_attention_layernorm", None), "weight", None) is None
+            or attn_scale is None
+            or attn_scale.ndim != 1
+            or mlp_scale is None
+            or mlp_scale.ndim != 1
+            or not all(hasattr(attn, proj) for proj in ("q_proj", "k_proj", "v_proj", "o_proj"))
+            or not all(hasattr(mlp, proj) for proj in ("gate_proj", "up_proj", "down_proj"))
+        ):
+            return False
+    head_dim = int(getattr(cfg, "head_dim", None) or transformer.layers[0].self_attn.head_dim)
+    if not _is_power_of_two(head_dim) or head_dim < 2:
+        return False
+    for trans, block in model.upsample:
+        tconv = trans.conv
+        dw = block.dwconv.conv
+        if (
+            tconv.kernel_size[0] != tconv.stride[0]
+            or trans.left_pad != 0
+            or trans.right_pad != 0
+            or dw.kernel_size[0] != _CONV_KERNEL_SIZE
+            or dw.dilation[0] != 1
+            or dw.stride[0] != 1
+            or dw.groups != tconv.out_channels
+            or not _is_power_of_two(tconv.out_channels)
+        ):
+            return False
+    dec = model.decoder
+    if len(dec) < 3:
+        return False
+    cin, cout = dec[0].conv, dec[-1].conv
+    if (
+        cin.kernel_size[0] != _CONV_KERNEL_SIZE
+        or cin.stride[0] != 1
+        or cin.dilation[0] != 1
+        or cin.groups != 1
+        or cout.kernel_size[0] != _CONV_KERNEL_SIZE
+        or cout.stride[0] != 1
+        or cout.dilation[0] != 1
+        or cout.groups != 1
+        or cout.out_channels != 1
+    ):
+        return False
+    for blk in dec[1:-2]:
+        _snake, trans, *units = blk.block
+        tconv = trans.conv
+        r = tconv.stride[0]
+        if tconv.kernel_size[0] != 2 * r or trans.right_pad != r or not 0 <= trans.left_pad <= r:
+            return False
+        for u in units:
+            c1, c2 = u.conv1.conv, u.conv2.conv
+            if (
+                c1.kernel_size[0] != _CONV_KERNEL_SIZE
+                or c1.stride[0] != 1
+                or c1.groups != 1
+                or c2.kernel_size[0] != 1
+                or c2.stride[0] != 1
+                or c2.dilation[0] != 1
+                or c2.groups != 1
+            ):
+                return False
+    return True
 
 
 @dataclass
@@ -41,6 +172,8 @@ class CodecStream:
         self.batches = [1]
         self.calls = 0
         self.first_rows = self.continuation_rows = self.fallback_rows = 0
+        self._tm_decoder: StreamingCodecDecoder | None = None
+        self._tm_stack_ref: weakref.ReferenceType[object] | None = None
 
     def release_requests(self, request_ids):
         for rid in request_ids:
@@ -98,7 +231,52 @@ class CodecStream:
                 x = x + self._conv(unit.conv2, unit.act2(hidden), slots, cold)
         return self._conv(model.decoder[-1], model.decoder[-2](x), slots, cold).clamp(-1, 1)
 
+    def _clear_time_major_decoder(self) -> None:
+        self._tm_decoder = None
+        self._tm_stack_ref = None
+
+    def _get_time_major_decoder(self, model, codes: torch.Tensor, cold: bool) -> StreamingCodecDecoder | None:
+        if not codes.is_cuda or not _supports_time_major_stream(model):
+            self._clear_time_major_decoder()
+            return None
+        stack = model._time_major_stack
+        max_frames = max(self.first, self.steady, int(codes.shape[-1]))
+        needs_rebuild = (
+            self._tm_decoder is None
+            or self._tm_stack_ref is None
+            or self._tm_stack_ref() is not stack
+            or self._tm_decoder.device != codes.device
+            or self._tm_decoder.dtype != model.code_embedding.weight.dtype
+            or (cold and not self.owners and max_frames > self._tm_decoder.max_frames)
+        )
+        if needs_rebuild:
+            from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import (
+                StreamingCodecDecoder,
+            )
+
+            window = int(model.pre_transformer.window_size)
+            ring = max(StreamingCodecDecoder.RING, triton.next_power_of_2(window + max(1, max_frames)))
+            theta = _default_rope_theta(model.config)
+            self._tm_decoder = StreamingCodecDecoder(
+                model,
+                self.capacity,
+                dtype=model.code_embedding.weight.dtype,
+                has_rvq=False,
+                ring_size=ring,
+                extra_scratch_slot=False,
+                rope_theta=theta,
+            )
+            self._tm_stack_ref = weakref.ref(stack)
+        return self._tm_decoder
+
     def decode(self, model, codes, slots, starts, cold):
+        """Decode ``codes`` ``[B, NQ, T]`` for ``slots`` at ``starts``; ``cold=True`` expects ``starts == 0``."""
+        tm = self._get_time_major_decoder(model, codes, cold)
+        if tm is not None:
+            embedded = model.code_embedding(codes + model.code_offset)
+            x_in = embedded.mean(1).to(embedded.dtype)
+            wav = tm.forward_hidden(x_in, slots, starts, cold_trim=cold, initial=cold, per_request_igemm=True)
+            return wav.to(tm.dtype).unsqueeze(1)
         embedded = model.code_embedding(codes + model.code_offset)
         x = embedded.mean(1).to(embedded.dtype)
         transformer = model.pre_transformer
@@ -140,6 +318,7 @@ class CodecStream:
     def reset(self) -> None:
         self.graphs.clear()
         self.tables.clear()
+        self._clear_time_major_decoder()
         self.release_requests(tuple(self.owners))
 
     @torch.inference_mode()
@@ -173,7 +352,12 @@ class CodecStream:
                 with torch.cuda.graph(graph, pool=pool):
                     out = self.decode(model, codes, slots, starts, cold)
                 self.graphs[cold, n] = Replay(graph, codes, slots, starts, out)
-        logger.info("Code2Wav incremental codec ready: %d slots, %d graphs", self.capacity, len(self.graphs))
+        logger.info(
+            "Code2Wav incremental codec ready: %d slots, %d graphs%s",
+            self.capacity,
+            len(self.graphs),
+            " (time-major)" if self._tm_decoder is not None else "",
+        )
 
     def run(self, model, codes, lengths, contexts, request_ids, chunk_seqs, segment_starts):
         output = [None] * len(lengths)
