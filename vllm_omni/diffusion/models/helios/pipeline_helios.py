@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers import AutoencoderKLWan
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from transformers import AutoConfig, AutoTokenizer, UMT5EncoderModel
@@ -24,6 +23,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.math_utils import round_down
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -52,6 +52,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 DEFAULT_NUM_LATENT_FRAMES_PER_CHUNK = 9
 REQUEST_RESOLUTION_ALIGNMENT = 16
+
+# ``model_config["vae_dtype"]``: the VAE runs in float32 unless bfloat16 is requested.
+_VAE_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+
+
+def _resolve_vae_dtype(model_config: Mapping[str, Any] | None) -> torch.dtype:
+    vae_dtype = (model_config or {}).get("vae_dtype", "float32")
+    if vae_dtype not in _VAE_DTYPES:
+        raise ValueError(f"Helios vae_dtype must be one of {sorted(_VAE_DTYPES)}, got {vae_dtype!r}")
+    return _VAE_DTYPES[vae_dtype]
+
+
+def _append_decoded_video_chunk(
+    history_video: torch.Tensor | None,
+    current_video: torch.Tensor | None,
+) -> torch.Tensor | None:
+    """Append a 5-D [B, C, T, H, W] chunk on the owning rank; preserve non-owner placeholders."""
+    if current_video is None or current_video.dim() != 5:
+        return current_video if history_video is None else history_video
+    if history_video is None or history_video.dim() != 5:
+        return current_video
+    return torch.cat([history_video, current_video], dim=2)
 
 
 def resolve_history_sizes(history_sizes: list[int], keep_first_frame: bool) -> int:
@@ -370,8 +392,9 @@ class HeliosPipeline(
             local_files_only=local_files_only,
             use_kernels=False,
         ).to(self.device)
-        self.vae = AutoencoderKLWan.from_pretrained(
-            model, subfolder="vae", torch_dtype=torch.float32, local_files_only=local_files_only
+        vae_torch_dtype = _resolve_vae_dtype(od_config.model_config)
+        self.vae = DistributedAutoencoderKLWan.from_pretrained(
+            model, subfolder="vae", torch_dtype=vae_torch_dtype, local_files_only=local_files_only
         ).to(self.device)
 
         transformer_config = load_transformer_config(model, "transformer", local_files_only)
@@ -1058,10 +1081,7 @@ class HeliosPipeline(
             + extra["latents_mean"]
         )
         current_video = self.vae.decode(current_latents, return_dict=False)[0]
-        if extra["history_video"] is None:
-            extra["history_video"] = current_video
-        else:
-            extra["history_video"] = torch.cat([extra["history_video"], current_video], dim=2)
+        extra["history_video"] = _append_decoded_video_chunk(extra["history_video"], current_video)
 
         output = current_latents if extra["output_type"] == "latent" else current_video
         completed_chunk_index = state.chunk_index
@@ -1467,10 +1487,7 @@ class HeliosPipeline(
             current_latents = real_history_latents[index_slice].to(vae_dtype) / latents_std + latents_mean
             current_video = self.vae.decode(current_latents, return_dict=False)[0]
 
-            if history_video is None:
-                history_video = current_video
-            else:
-                history_video = torch.cat([history_video, current_video], dim=2)
+            history_video = _append_decoded_video_chunk(history_video, current_video)
 
         if current_omni_platform.is_available():
             current_omni_platform.empty_cache()
