@@ -262,6 +262,30 @@ def _parse_serve_args(argv: list[str]) -> TrackingNamespace:
     return parser.parse_args(argv)
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--enable-sleep-mode"],
+        ["--idle-sleep-timeout", "10"],
+        ["--dtype", "float16"],
+        ["--quantization", "awq"],
+        ["--max-num-seqs", "33"],
+        ["--api-server-count", "2"],
+    ],
+)
+def test_sensevoice_rejects_incompatible_engine_options(options):
+    args = _parse_serve_args(["serve", "local-checkpoint", "--omni", "--model-class-name", "SenseVoiceSmall", *options])
+    with pytest.raises(ValueError, match="SenseVoiceSmall"):
+        OmniServeCommand().validate(args)
+
+
+def test_sensevoice_allows_local_model_and_bounded_batches():
+    args = _parse_serve_args(
+        ["serve", "local-checkpoint", "--omni", "--model-class-name", "SenseVoiceSmall", "--max-num-seqs", "8"]
+    )
+    OmniServeCommand().validate(args)
+
+
 def test_serve_parser_exposes_parallel_stage_init() -> None:
     argv = ["serve", "fake-model", "--omni"]
     assert _parse_serve_args(argv).parallel_stage_init is False

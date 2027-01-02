@@ -377,6 +377,19 @@ class OmniServeCommand(CLISubcommand):
         if omni_heartbeat_timeout is not None and omni_heartbeat_timeout <= 0:
             raise ValueError(f"--omni-heartbeat-timeout must be > 0, got {omni_heartbeat_timeout}")
 
+        if getattr(args, "model_class_name", None) == "SenseVoiceSmall":
+            if args.enable_sleep_mode or idle_timeout is not None or args.deploy_config or args.stage_overrides:
+                raise ValueError("SenseVoiceSmall does not support sleep mode or stage configuration")
+            if args.dtype not in ("auto", "float", "float32") or args.quantization is not None:
+                raise ValueError("SenseVoiceSmall uses unquantized FP32")
+            if args.headless or args.stage_id is not None or (api_server_count or 1) != 1:
+                raise ValueError("SenseVoiceSmall requires one local API server")
+            if args.tensor_parallel_size != 1 or args.pipeline_parallel_size != 1 or args.data_parallel_size != 1:
+                raise ValueError("SenseVoiceSmall requires a single device")
+            if args.max_num_seqs is not None and not 1 <= args.max_num_seqs <= 32:
+                raise ValueError("SenseVoiceSmall requires --max-num-seqs between 1 and 32")
+            return
+
         # Skip validation for diffusion models as they have different requirements
         from vllm_omni.diffusion.utils.hf_utils import is_diffusion_model
 
@@ -694,7 +707,7 @@ class OmniServeCommand(CLISubcommand):
             dest="model_class_name",
             type=str,
             default=None,
-            help="Override the diffusion pipeline class name (e.g. LTX2Pipeline).",
+            help="Select SenseVoiceSmall for transcription or override the diffusion pipeline class name.",
         )
         omni_config_group.add_argument(
             "--diffusion-load-format",

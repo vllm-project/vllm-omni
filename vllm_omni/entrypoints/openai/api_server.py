@@ -424,6 +424,33 @@ def _limit_api_server_torch_threads() -> None:
         torch.set_num_threads(min(limit, torch.get_num_threads()))
 
 
+def _remove_tokenization_routes(app) -> None:
+    remove_route_from_app(app, "/tokenize", {"POST"})
+    remove_route_from_app(app, "/detokenize", {"POST"})
+    remove_route_from_app(app, "/tokenizer_info", {"GET"})
+
+
+async def _serve_omni_http(app, sock, args, **uvicorn_kwargs):
+    return await serve_http(
+        app,
+        sock=sock,
+        enable_ssl_refresh=args.enable_ssl_refresh,
+        host=args.host,
+        port=args.port,
+        log_level=args.uvicorn_log_level,
+        access_log=not args.disable_uvicorn_access_log,
+        timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
+        ssl_keyfile=args.ssl_keyfile,
+        ssl_certfile=args.ssl_certfile,
+        ssl_ca_certs=args.ssl_ca_certs,
+        ssl_cert_reqs=args.ssl_cert_reqs,
+        ssl_ciphers=args.ssl_ciphers,
+        h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
+        h11_max_header_count=args.h11_max_header_count,
+        **uvicorn_kwargs,
+    )
+
+
 async def omni_run_server_worker(
     listen_address: str,
     sock: socket.socket,
@@ -457,6 +484,33 @@ async def omni_run_server_worker(
         uvicorn_kwargs["log_config"] = log_config
     if getattr(args, "disable_websocket_compression", False):
         uvicorn_kwargs["ws_per_message_deflate"] = False
+
+    if getattr(args, "model_class_name", None) == "SenseVoiceSmall":
+        from vllm_omni.entrypoints.openai.serving_sensevoice import SenseVoiceServing
+        from vllm_omni.model_executor.models.sensevoice import SenseVoiceASR
+        from vllm_omni.platforms import current_omni_platform
+
+        app = build_openai_app(args, ("transcription",))
+        _remove_tokenization_routes(app)
+        remove_route_from_app(app, "/v1/audio/translations", {"POST"})
+        names = args.served_model_name or [args.model]
+        app.state.engine_client = None
+        app.state.log_stats = False
+        app.state.openai_serving_models = openai_models_serving.SessionServingModels(
+            [BaseModelPath(name=name, model_path=args.model) for name in names]
+        )
+        app.state.openai_serving_translation = None
+        model = SenseVoiceASR.from_pretrained(
+            args.model, torch.device(current_omni_platform.device_type), args.revision
+        )
+        serving = SenseVoiceServing(model, names, args.max_num_seqs or 8)
+        app.state.openai_serving_transcription = serving
+        try:
+            shutdown_task = await _serve_omni_http(app, sock, args, **uvicorn_kwargs)
+            await shutdown_task
+        finally:
+            serving.shutdown()
+        return
 
     async with (
         build_async_omni(
@@ -540,9 +594,7 @@ async def omni_run_server_worker(
         # The inherited routes assume a tokenization handler. Pure diffusion
         # has none; omit those capabilities instead of dereferencing None.
         if getattr(app.state, "serving_tokenization", None) is None:
-            remove_route_from_app(app, "/tokenize", {"POST"})
-            remove_route_from_app(app, "/detokenize", {"POST"})
-            remove_route_from_app(app, "/tokenizer_info", {"GET"})
+            _remove_tokenization_routes(app)
 
         # After initializing the app state, shut down any endpoints that are model specific
         if hasattr(engine_client, "endpoint_restrictions"):
@@ -702,26 +754,7 @@ async def omni_run_server_worker(
         if isinstance(engine_client, DuplexOmni):
             uvicorn_kwargs.setdefault("ws_per_message_deflate", False)
 
-        shutdown_task = await serve_http(
-            _TimestampMiddleware(app),
-            sock=sock,
-            enable_ssl_refresh=args.enable_ssl_refresh,
-            host=args.host,
-            port=args.port,
-            log_level=args.uvicorn_log_level,
-            # NOTE: When the 'disable_uvicorn_access_log' value is True,
-            # no access log will be output.
-            access_log=not args.disable_uvicorn_access_log,
-            timeout_keep_alive=envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE,
-            ssl_keyfile=args.ssl_keyfile,
-            ssl_certfile=args.ssl_certfile,
-            ssl_ca_certs=args.ssl_ca_certs,
-            ssl_cert_reqs=args.ssl_cert_reqs,
-            ssl_ciphers=args.ssl_ciphers,
-            h11_max_incomplete_event_size=args.h11_max_incomplete_event_size,
-            h11_max_header_count=args.h11_max_header_count,
-            **uvicorn_kwargs,
-        )
+        shutdown_task = await _serve_omni_http(_TimestampMiddleware(app), sock, args, **uvicorn_kwargs)
 
         try:
             await shutdown_task

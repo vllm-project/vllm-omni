@@ -78,6 +78,7 @@ the local URL printed in the terminal.
 
 | Recipe | Task | Hardware |
 | -------- | ------ | ---------- |
+| [FunAudioLLM/SenseVoiceSmall](./FunAudioLLM/SenseVoiceSmall-H20.md) | Short-form transcription | 1x NVIDIA H20 |
 | [`Skywork/Matrix-Game-4.0.md`](./Skywork/Matrix-Game-4.0.md) | Experimental Castle, Egypt and Racing geometry-to-video with serial chunk requests | Single CUDA GPU; measured on 1x RTX PRO 5000 72GB |
 | [ACE-Music-V1-Flash](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACE-Music/ACE-Music-V1-Flash-CUDA.md) | Streaming text-to-music | 1x 96 GB-class NVIDIA GPU (configuration target) |
 | [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
