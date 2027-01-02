@@ -19,12 +19,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from .quantization import install_merged_fake_quant
-
-EULER_DEFAULT_STEPS = 29
-EULER_MAX_STEPS = 64
 SGF_STEPS = 4
-SAMPLERS = ("euler", "sgf")
 
 
 @dataclass(frozen=True)
@@ -36,24 +31,15 @@ class StageSpec:
     writer: bool
     trained_history: str
 
-    @property
-    def fresh_noise(self) -> bool:
-        return self.sampler == "sgf"
-
     def describe(self) -> str:
-        return (
-            f"stage {self.stage}: {self.sampler} sampler, {self.steps} steps, "
-            f"{'final' if self.final else 'course'} stage" + (", SGF+ writer" if self.writer else "")
+        return f"stage {self.stage}: {self.sampler} sampler, {self.steps} steps" + (
+            ", SGF+ writer" if self.writer else ""
         )
 
 
 STAGES = {
-    "2": StageSpec("2", "euler", EULER_DEFAULT_STEPS, final=False, writer=False, trained_history="gt"),
-    "3": StageSpec("3", "euler", EULER_DEFAULT_STEPS, final=False, writer=False, trained_history="gt"),
-    "4": StageSpec("4", "sgf", SGF_STEPS, final=False, writer=False, trained_history="gt"),
     "5": StageSpec("5", "sgf", SGF_STEPS, final=True, writer=False, trained_history="self"),
     "6": StageSpec("6", "sgf", SGF_STEPS, final=True, writer=True, trained_history="self"),
-    "1r": StageSpec("1r", "sgf", SGF_STEPS, final=True, writer=False, trained_history="self"),
 }
 
 
@@ -61,13 +47,9 @@ def from_adapter(adapter: Any, *, has_writer: bool = False) -> StageSpec:
     if adapter is None:
         return STAGES["6"] if has_writer else STAGES["5"]
     kind = getattr(adapter, "kind", None)
-    if kind == "stage4":
-        return STAGES["4"]
     if kind == "stage2":
         return STAGES["6"] if (getattr(adapter, "sgf_plus", None) is not None or has_writer) else STAGES["5"]
-    if kind == "stage1r":
-        return STAGES["1r"]
-    raise ValueError(f"unknown SparkStreamer checkpoint kind {kind!r}")
+    raise ValueError(f"unsupported SparkStreamer checkpoint kind {kind!r}; expected stage2 (SGF/SGF+)")
 
 
 def _check_adapter(spec: StageSpec, adapter: Any, *, has_writer: bool = False) -> None:
@@ -79,23 +61,9 @@ def _check_adapter(spec: StageSpec, adapter: Any, *, has_writer: bool = False) -
             "a pre-merged transformer is stage 5 only (or stage 6 with sparkstreamer_sgf_plus_writer)"
         )
     kind = getattr(adapter, "kind", None)
-    rola = getattr(adapter, "rola_contract", None) is not None
-    sgf_plus = getattr(adapter, "sgf_plus", None) is not None
-    if spec.stage in ("2", "3", "1r"):
-        if kind != "stage1r":
-            raise ValueError(
-                f"sparkstreamer_stage={spec.stage} needs a teacher-forcing segmented checkpoint, got {kind}"
-            )
-    elif spec.stage == "4":
-        if kind != "stage4":
-            raise ValueError(f"sparkstreamer_stage=4 needs a causal-consistency checkpoint, got {kind}")
-    else:
-        if kind != "stage2":
-            raise ValueError(f"sparkstreamer_stage={spec.stage} needs an SGF checkpoint, got {kind}")
-    if spec.stage == "2" and rola:
-        raise ValueError("sparkstreamer_stage=2 is the dense stage; this checkpoint trained RoLA (stage 3 or Stage1-R)")
-    if spec.stage in ("3", "4") and not rola:
-        raise ValueError(f"sparkstreamer_stage={spec.stage} trained RoLA; this checkpoint has no RoLA tensors")
+    sgf_plus = getattr(adapter, "sgf_plus", None) is not None or has_writer
+    if kind != "stage2":
+        raise ValueError(f"sparkstreamer_stage={spec.stage} needs an SGF checkpoint, got {kind}")
     if spec.stage == "6" and not sgf_plus:
         raise ValueError("sparkstreamer_stage=6 needs a checkpoint that carries its writer (model.sgf_plus)")
     if spec.stage == "5" and sgf_plus:
@@ -105,14 +73,10 @@ def _check_adapter(spec: StageSpec, adapter: Any, *, has_writer: bool = False) -
 def _steps(steps: int, spec: StageSpec) -> int:
     if isinstance(steps, bool) or not isinstance(steps, int):
         raise ValueError(f"SparkStreamer steps must be an integer, got {steps!r}")
-    if spec.sampler == "sgf":
-        if steps != SGF_STEPS:
-            raise ValueError(
-                f"stage {spec.stage} samples with the four-step SGF sampler it was trained for; steps must be 4"
-            )
-        return steps
-    if not 2 <= steps <= EULER_MAX_STEPS:
-        raise ValueError(f"an Euler stage takes 2-{EULER_MAX_STEPS} steps per chunk, got {steps}")
+    if steps != SGF_STEPS:
+        raise ValueError(
+            f"stage {spec.stage} samples with the four-step SGF sampler it was trained for; steps must be 4"
+        )
     return steps
 
 
@@ -202,15 +166,11 @@ def install_writer_correction(
     transformer: nn.Module,
     tensors: Mapping[str, torch.Tensor],
     manifest: Mapping[str, Any],
-    *,
-    host_blocks: int = 0,
 ) -> int:
     rank = int(manifest["rank"])
     alpha = int(manifest.get("alpha", rank))
     scale = alpha / rank
     modules = dict(transformer.named_modules())
-    total_blocks = len(getattr(transformer, "blocks", ()))
-    host_prefixes = tuple(f"blocks.{index}." for index in range(max(0, total_blocks - host_blocks), total_blocks))
     pending: dict[str, list[tuple[str, torch.Tensor, torch.Tensor]]] = {}
     for prefix, count in BLOCK_COUNTS:
         for index in range(count):
@@ -255,11 +215,11 @@ def install_writer_correction(
         rows, cols = getattr(module, "_packed_weight_shape", None) or weight.shape
         if sum(B.shape[0] for _, B in sharded) != rows or any(A.shape[1] != cols for A, _ in sharded):
             raise ValueError(f"SGF+ writer correction does not match logical shape {(rows, cols)} at {name}")
-        device = torch.device("cpu") if host_blocks > 0 and name.startswith(host_prefixes) else weight.device
-        installations.append((module, sharded, device, reduce_partial))
-    for module, factors, device, reduce_partial in installations:
+        installations.append((module, sharded, weight.device, reduce_partial))
+    for module, sharded_factors, device, reduce_partial in installations:
         module.add_module(
-            "sparkstreamer_writer", _StaticLoRASidecar(factors, scale, device=device, reduce_partial=reduce_partial)
+            "sparkstreamer_writer",
+            _StaticLoRASidecar(sharded_factors, scale, device=device, reduce_partial=reduce_partial),
         )
         module.register_forward_hook(_writer_hook)
     return len(installations)
@@ -290,25 +250,10 @@ CHECKPOINT_KINDS = {
         {**_COMMON_CONTRACT, "stage": "stage2", "causal_mode": "self_gradient_forcing"},
         {**_COMMON_EXTRAS, "target_latents": 47},
     ),
-    "stage1r": (
-        {**_COMMON_CONTRACT, "stage": "stage1", "causal_mode": "teacher_forcing"},
-        {**_COMMON_EXTRAS, "target_latents": 45, "stage1_attention": "segmented"},
-    ),
-    "stage4": (
-        {
-            **_COMMON_CONTRACT,
-            "stage": "stage1",
-            "causal_mode": "teacher_forcing",
-            "objective": "causal_cd",
-        },
-        {**_COMMON_EXTRAS, "target_latents": 45, "stage1_attention": "segmented"},
-    ),
 }
 
 CHECKPOINT_KIND_NAMES = {
     "stage2": "Stage2 SGF",
-    "stage1r": "Stage1-R",
-    "stage4": "Stage4 causal-consistency",
 }
 
 
@@ -467,7 +412,7 @@ def load_stage2_adapter(root: str | Path, *, expected_step: int | None = None, w
 
 
 def load_sparkar_adapter(root: str | Path, *, expected_step: int | None = None, weights: str = "ema") -> Stage2Adapter:
-    return _load_adapter(root, expected_step=expected_step, kinds=("stage2", "stage1r", "stage4"), weights=weights)
+    return load_stage2_adapter(root, expected_step=expected_step, weights=weights)
 
 
 def _load_adapter(
@@ -690,32 +635,7 @@ def _sidecar_forward(module: nn.Module, inputs: tuple[Any, ...], output: Any) ->
     return (result, *output[1:]) if isinstance(output, tuple) else result
 
 
-def _install_writer_hooks(module: nn.Module) -> None:
-    module.register_forward_pre_hook(_stash_writer_input, prepend=True)
-    module.register_forward_hook(_writer_correction_forward, always_call=True)
-
-
-def _stash_writer_input(module: nn.Module, args: tuple[Any, ...]) -> None:
-    module.__dict__.pop("_sparkar_writer_input", None)
-    if is_writing():
-        module.__dict__["_sparkar_writer_input"] = args[0]
-
-
-def _writer_correction_forward(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
-    source = module.__dict__.pop("_sparkar_writer_input", None)
-    if source is None or output is None or not is_writing():
-        return output
-    base = output[0] if isinstance(output, tuple) else output
-    delta = module._modules["sparkstreamer_lora_writer"](source)
-    if delta.dtype != base.dtype:
-        delta = delta.to(base.dtype)
-    result = base + delta
-    return (result, *output[1:]) if isinstance(output, tuple) else result
-
-
-def install_static_adapter(
-    transformer: nn.Module, adapter: Stage2Adapter, *, quant: Any = None, pack: bool = False
-) -> dict[str, int]:
+def install_static_adapter(transformer: nn.Module, adapter: Stage2Adapter) -> dict[str, int]:
     installations = _sidecar_installations(transformer, adapter.tensors, adapter.rank, attribute="sparkstreamer_lora")
     writer = None
     if adapter.writer_tensors is not None:
@@ -725,36 +645,9 @@ def install_static_adapter(
         if [entry[0] for entry in writer] != [entry[0] for entry in installations]:
             raise ValueError("SGF+ writer adapter targets differ from the denoiser's")
     scale = adapter.alpha / adapter.rank
-    selected = []
-    for entry in installations:
-        targets = entry[4]
-        picks = {quant.selects(target) for target in targets} if quant is not None else {False}
-        if len(picks) != 1:
-            raise ValueError(f"quantization must select all or none of the fused projection's targets {targets}")
-        selected.append(picks.pop())
     summary: dict[str, int] = {"sidecar": 0}
-    for index, ((module, factors, device, reduce_partial, targets), quantize) in enumerate(
-        zip(installations, selected)
-    ):
+    for index, (module, factors, device, reduce_partial, _targets) in enumerate(installations):
         writer_factors = writer[index][1] if writer is not None else None
-        if quantize:
-            if writer_factors is not None:
-                correction = [
-                    (torch.cat((A_w, A_d), 0), torch.cat((B_w, -B_d), 1))
-                    for (A_w, B_w), (A_d, B_d) in zip(writer_factors, factors)
-                ]
-            label = install_merged_fake_quant(
-                module, list(targets), factors, quant, scale=scale, row_parallel=reduce_partial, pack=pack
-            )
-            summary[label] = summary.get(label, 0) + 1
-            if writer_factors is not None:
-                module.add_module(
-                    "sparkstreamer_lora_writer",
-                    _StaticLoRASidecar(correction, scale, device=device, reduce_partial=reduce_partial),
-                )
-                _install_writer_hooks(module)
-                summary["writer_correction"] = summary.get("writer_correction", 0) + 1
-            continue
         module.add_module(
             "sparkstreamer_lora", _StaticLoRASidecar(factors, scale, device=device, reduce_partial=reduce_partial)
         )

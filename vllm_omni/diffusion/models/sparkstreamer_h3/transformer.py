@@ -24,10 +24,8 @@ from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D, all_to_all_5D
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention, MiniMaxH3DiTModel
 
-from . import attention as fastpath
 from .attention import (
     SparkARAttentionContext,
-    av_current_attention,
     prepare_sparkar_rotaries,
     sparkar_rollout_attention,
 )
@@ -621,7 +619,7 @@ class SparkARAttention(MiniMaxH3Attention):
                 device=native.q_norm.weight.device,
                 dtype=native.q_norm.weight.dtype,
             )
-            if writer_rola and self.rola is not None
+            if writer_rola and rola_config is not None and self.rola is not None
             else None
         )
 
@@ -643,9 +641,6 @@ class SparkARAttention(MiniMaxH3Attention):
         del rope_table, cu_seqlens, max_seqlen, sp_seq_lens, video_layout, vsa_prefix_segments
         if num_requests != 1 or vdn_window is not None:
             raise ValueError("SparkStreamer attention supports one rollout and dense attention")
-        run = fastpath.RUN.get()
-        if run is not None:
-            return fastpath.attention_fast(self, x, run)
         control = _SPARKAR_ATTENTION.get()
         if control is None:
             raise RuntimeError("SparkStreamer native attention requires a SparkARAttentionContext")
@@ -657,35 +652,19 @@ class SparkARAttention(MiniMaxH3Attention):
         key = self.k_norm(key.reshape(1, x.shape[0], self.num_kv_heads, self.head_dim))
         value = value.reshape(1, x.shape[0], self.num_kv_heads, self.head_dim)
 
-        av_fast = fastpath.AV_RUN.get()
-        if av_fast is not None:
-            ulysses = av_fast.world > 1
-            group = av_fast.group if ulysses else None
-        else:
-            strategy = self.attention._get_active_parallel_strategy()
-            ulysses = bool(strategy.enabled)
-            group = None
-            if ulysses:
-                if strategy.name != "ulysses":
-                    raise NotImplementedError(
-                        "SparkStreamer raw KV attention supports pure Ulysses sequence parallelism"
-                    )
-                group = get_sp_group().ulysses_group
+        strategy = self.attention._get_active_parallel_strategy()
+        ulysses = bool(strategy.enabled)
+        group = None
         if ulysses:
+            if strategy.name != "ulysses":
+                raise NotImplementedError("SparkStreamer raw KV attention supports pure Ulysses sequence parallelism")
+            group = get_sp_group().ulysses_group
             exchanged = all_to_all_5D(torch.stack((query, key, value), dim=2), scatter_idx=3, gather_idx=1, group=group)
             query, key, value = exchanged.unbind(2)
-        condition_rows = int(control.layout.condition_indices.numel())
-        capture = fastpath.CAPTURE_TARGET.get()
-        if capture is not None:
-            prefix = condition_rows + (0 if control.av_plan is not None else int(control.layout.audio_indices.numel()))
-            capture.prefix_kv[(fastpath.role(capture), self.layer)] = (
-                key[:, :prefix].clone(),
-                value[:, :prefix].clone(),
-            )
         global_rows = query.shape[1]
         if packed_total is not None and global_rows != packed_total:
             raise RuntimeError("SparkStreamer Ulysses exchange did not restore the full packed sequence")
-        valid_rows = int(control.layout.sequence_length) - (condition_rows if av_fast is not None else 0)
+        valid_rows = int(control.layout.sequence_length)
         if global_rows < valid_rows:
             raise ValueError("SparkStreamer packed sequence is shorter than its attention layout")
         if self.rola is not None:
@@ -695,21 +674,9 @@ class SparkARAttention(MiniMaxH3Attention):
                 head_offset += int(get_sp_group().ulysses_rank) * local_heads
             rola = self.rola_context if self.rola_context is not None and is_writing() else self.rola
             control = replace(control, rola=rola, rola_head_offset=head_offset)
-        if av_fast is not None:
-            condition_key, condition_value = av_fast.prefix_kv[(fastpath.role(av_fast), self.layer)]
-            output = av_current_attention(
-                query[:, :valid_rows],
-                key[:, :valid_rows],
-                value[:, :valid_rows],
-                control=control,
-                layer=self.layer,
-                condition_key=condition_key,
-                condition_value=condition_value,
-            )
-        else:
-            output = sparkar_rollout_attention(
-                query[:, :valid_rows], key[:, :valid_rows], value[:, :valid_rows], control=control, layer=self.layer
-            )
+        output = sparkar_rollout_attention(
+            query[:, :valid_rows], key[:, :valid_rows], value[:, :valid_rows], control=control, layer=self.layer
+        )
         if global_rows > valid_rows:
             output = torch.cat((output, torch.zeros_like(query[:, valid_rows:])), dim=1)
         if ulysses:
@@ -764,7 +731,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             topk_ratio=float(model_config.get("sparkstreamer_rola_topk_ratio", 0.1)),
             rank=int(model_config.get("sparkstreamer_rola_rank", 128)),
             block_size=int(model_config.get("sparkstreamer_rola_block_size", 64)),
-            provider=str(model_config.get("sparkstreamer_rola_provider", "auto")),
+            provider=str(model_config.get("sparkstreamer_rola_provider", "triton")),
             force_current_block=_as_bool(model_config.get("sparkstreamer_rola_force_current_block"), default=True),
             fallback=str(model_config.get("sparkstreamer_rola_fallback", "dense")),
             dense_chunks=int(model_config.get("sparkstreamer_rola_dense_chunks", 1)),
@@ -779,73 +746,6 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             block.attn = SparkARAttention(block.attn, layer, self.rola_config, writer_rola=writer_rola)
         qkv = self.blocks[0].attn.qkv_proj
         self._activation_dtype = getattr(qkv, "orig_dtype", None) or qkv.weight.dtype
-
-    def install_block_offload(self, count: int) -> int:
-        if count <= 0:
-            return 0
-
-        params = list(self.blocks[0].attn.qkv_proj.parameters())
-        device = next((p.device for p in params if not hasattr(p, "numel") or p.numel()), params[0].device)
-        if device.type != "cuda":
-            raise ValueError("SparkStreamer block offload requires CUDA-resident weights")
-        if count > len(self.blocks):
-            raise ValueError(f"cannot offload {count} of {len(self.blocks)} blocks")
-
-        blocks = list(self.blocks)[-count:]
-        for block in blocks:
-            for module in block.modules():
-                if hasattr(module, "weight_codes"):
-                    module._qat_offloaded = True
-                    module.__dict__.pop("_qat_weight_cache", None)
-        staged_parts = [[module for name, module in block.named_children() if name != "adaln_proj"] for block in blocks]
-        staged_ids = {id(block) for block in blocks} | {id(part) for parts in staged_parts for part in parts}
-        self._staged_module_names = tuple(name for name, module in self.named_modules() if id(module) in staged_ids)
-        mode = str(self._model_config.get("sparkstreamer_offload_mode", "sync")).strip().lower()
-        if mode == "streaming":
-            from .runtime import StreamingBlockStager
-
-            stager = StreamingBlockStager(blocks, device, parts=staged_parts)
-            stager.install()
-            self._block_stager = stager
-            return len(blocks)
-
-        from vllm_omni.diffusion.offloader.module_residency import (
-            BoundedAllocatorCache,
-            PinnedModuleStager,
-        )
-
-        min_free = float(self._model_config.get("sparkstreamer_offload_min_free", 0.10))
-        if mode == "profile":
-            from .runtime import ProfiledStager
-
-            wrappers = []
-            for index, block in enumerate(blocks):
-                retention = BoundedAllocatorCache(device, min_free_fraction=min_free) if min_free > 0 else None
-                wrapper = ProfiledStager(staged_parts[index], device, cache_retention=retention)
-                block.register_forward_pre_hook(lambda m, a, _w=wrapper: _w.pre_forward(m))
-                block.register_forward_hook(lambda m, a, o, _w=wrapper: _w.post_forward(m), always_call=True)
-                wrappers.append(wrapper)
-            self._block_profilers = wrappers
-            return len(blocks)
-
-        def hooks(stager: PinnedModuleStager):
-            def pre_forward(module: nn.Module, args: tuple) -> None:
-                stager.load()
-                return None
-
-            def post_forward(module: nn.Module, args: tuple, output: Any) -> None:
-                stager.offload()
-                return None
-
-            return pre_forward, post_forward
-
-        for index, block in enumerate(blocks):
-            retention = BoundedAllocatorCache(device, min_free_fraction=min_free) if min_free > 0 else None
-            stager = PinnedModuleStager(staged_parts[index], device, cache_retention=retention)
-            pre_forward, post_forward = hooks(stager)
-            block.register_forward_pre_hook(pre_forward)
-            block.register_forward_hook(post_forward, always_call=True)
-        return len(blocks)
 
     def optional_rola_parameter_names(self) -> set[str]:
         return {name for name, _ in self.named_parameters() if ".attn.rola." in name or ".attn.rola_context." in name}
@@ -1019,13 +919,8 @@ class SparkARTransformer(MiniMaxH3DiTModel):
         if _SPARKAR_ATTENTION.get() is not None:
             raise RuntimeError("SparkStreamer attention contexts cannot be nested")
         context = prepare_sparkar_rotaries(sparkar_context, self.rope, dtype=getattr(self, "_activation_dtype", None))
-        from .attention import set_active_prefix_rows
-
-        _sp = int(getattr(self.parallel_config, "sequence_parallel_size", 1) or 1)
-        set_active_prefix_rows(0 if _sp > 1 else int(context.layout.condition_indices.numel()))
         token = _SPARKAR_ATTENTION.set(context)
         try:
             return super().forward(**kwargs)
         finally:
-            set_active_prefix_rows(0)
             _SPARKAR_ATTENTION.reset(token)

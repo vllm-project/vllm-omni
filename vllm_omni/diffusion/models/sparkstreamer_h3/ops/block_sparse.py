@@ -25,20 +25,14 @@ __all__ = [
 ]
 
 _CALLS = 0
-_STAGES_ENV: int | None = None
 _STAGES: int = 2
 _WARPS_OVERRIDE: int | None = None
-_TMA: bool = False
-_WS: bool = False
 
 
 def apply_runtime_config(cfg: SparkStreamerConfig) -> None:
-    global _STAGES_ENV, _STAGES, _WARPS_OVERRIDE, _TMA, _WS
-    _STAGES_ENV = cfg.bsa_stages
+    global _STAGES, _WARPS_OVERRIDE
     _STAGES = cfg.bsa_stages if cfg.bsa_stages is not None else 2
     _WARPS_OVERRIDE = cfg.bsa_warps
-    _TMA = cfg.bsa_tma
-    _WS = cfg.bsa_ws
 
 
 def sparse_call_count() -> int:
@@ -187,26 +181,6 @@ def block_sparse_attention_lut(
     k_flat = key.contiguous().view(batch * heads, key_rows, dim)
     v_flat = value.contiguous().view(batch * heads, key_rows, dim)
     lut_flat = lut.contiguous().view(batch * heads, n_query_blocks, maxk)
-    if _TMA and block_size in (64, 128) and torch.cuda.get_device_capability(query.device)[0] == 9:
-        from .hopper_bsa import block_sparse_attention_tma
-
-        tma_warps = (
-            int(_WARPS_OVERRIDE) if _WARPS_OVERRIDE is not None else (num_warps or (8 if block_size >= 128 else 4))
-        )
-        tma_stages = int(_STAGES_ENV) if _STAGES_ENV is not None else (num_stages if num_stages != _STAGES else 3)
-        out = block_sparse_attention_tma(
-            q_flat,
-            k_flat,
-            v_flat,
-            lut_flat,
-            maxk=maxk,
-            block_size=block_size,
-            num_warps=tma_warps,
-            num_stages=tma_stages,
-            warp_specialize=_WS,
-        )
-        _CALLS += 1
-        return out.view(batch, heads, query_rows, dim)
     out = torch.empty_like(q_flat)
     warps = num_warps if num_warps is not None else (8 if block_size >= 128 else 4)
     if _WARPS_OVERRIDE is not None:

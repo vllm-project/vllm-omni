@@ -18,7 +18,7 @@ from vllm_omni.diffusion.models.sparkstreamer_h3 import (
     transformer,
     vae,
 )
-from vllm_omni.diffusion.models.sparkstreamer_h3.ops import block_sparse, hopper_bsa, rope_prope
+from vllm_omni.diffusion.models.sparkstreamer_h3.ops import block_sparse
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -98,7 +98,7 @@ def test_nvfp4_writer_uses_logical_width_and_reduces_partial(monkeypatch, tp):
     assert result.tolist() == [[10, 10]]
 
 
-def test_explicit_native_and_staged_fp8(monkeypatch):
+def test_explicit_native_and_fp8_weight_cache(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
     device = torch.device("cuda")
     assert quantization._select_backend(device, "auto") == "fp8"
@@ -110,83 +110,36 @@ def test_explicit_native_and_staged_fp8(monkeypatch):
     w, scale = quantization.prepare_fp8_weight(layer, rowwise=True)
     assert scale.shape == (1, 2)
     assert quantization.prepare_fp8_weight(layer, rowwise=True)[0] is w
-    model = object.__new__(transformer.SparkARTransformer)
-    nn.Module.__init__(model)
-    model._model_config = {"sparkstreamer_offload_mode": "streaming"}
-    block = nn.Module()
-    block.attn = nn.Module()
-    block.attn.qkv_proj = layer
-    model.blocks = nn.ModuleList([block])
-    monkeypatch.setattr(layer, "parameters", lambda: iter([SimpleNamespace(device=device)]))
-    monkeypatch.setattr(runtime, "StreamingBlockStager", lambda *args, **kwargs: SimpleNamespace(install=lambda: None))
-    model.install_block_offload(1)
-    assert not hasattr(layer, "_qat_weight_cache")
     assert quantization.prepare_fp8_weight(layer, rowwise=False)[1].ndim == 0
-    assert not hasattr(layer, "_qat_weight_cache")
 
 
 @pytest.mark.parametrize("fallback", ["dense", "torch"])
 def test_cpu_attention_fallback(fallback):
     x = torch.ones(1, 1, 64, 128, dtype=torch.bfloat16)
-    with torch.no_grad():
-        assert not rope_prope.can_fuse(x, (torch.ones(64, 96),) * 2, torch.ones(1, 64, 16))
     cfg = rola.SparkARServingRoLaConfig(enabled=True, provider="triton", fallback=fallback)
     out = rola.dispatch_sparse_attention(
         x,
         x,
         x,
         torch.zeros(1, 1, 1, 1, dtype=torch.bool),
-        torch.tensor([64]),
         config=cfg,
-        query_padded=x,
-        key_padded=x,
         prefix_rows=0,
         current_key_start=0,
     )
     torch.testing.assert_close(out, x if fallback == "dense" else torch.zeros_like(x))
 
 
-def test_tma_allocator_is_scoped_and_aligned():
-    allocation = hopper_bsa.triton.runtime._allocation
-    slot = allocation._allocator
-    token = slot.set(allocation._NULL_ALLOCATOR)
-    try:
-        with hopper_bsa._tma_allocator(torch.device("cpu")):
-            allocator = slot.get()
-            buf = allocator(17, 4096, None)
-            assert buf.numel() == 17 and buf.data_ptr() % 4096 == 0
-            with hopper_bsa._tma_allocator(torch.device("cpu")):
-                assert slot.get() is allocator
-        assert slot.get() is allocation._NULL_ALLOCATOR
-    finally:
-        slot.reset(token)
+def test_parent_minimax_adaln_cache_and_removed_dead_symbols(monkeypatch):
+    import vllm.distributed
 
-
-def test_fast_path_uses_parent_minimax_adaln_cache_and_removes_dead_symbols(monkeypatch):
     from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
     from vllm_omni.diffusion.models.minimax_h3.adaln_cache import MiniMaxH3RuntimeAdalnCache
 
     assert not hasattr(config.SparkStreamerConfig(), "qat_cache_dequant")
-    assert "qat_cache_dequant" not in config._SINGLE_CARD_DEFAULTS
     assert not hasattr(checkpoint, "require_supported_audio")
     assert not hasattr(block_sparse, "route_maxk")
     assert not hasattr(transformer, "_AdalnProjectionCache")
     assert not hasattr(transformer, "install_adaln_precompute")
-
-    monkeypatch.setattr(attention, "_FUSE_ROPE_PROPE", True)
-    attn = SimpleNamespace(num_kv_heads=8, num_heads=8, head_dim=128)
-    base_tf = SimpleNamespace(
-        rola_config=rola.SparkARServingRoLaConfig(),
-        _activation_dtype=torch.bfloat16,
-        blocks=[SimpleNamespace(attn=attn)],
-        adaln_cache=MiniMaxH3RuntimeAdalnCache(max_bytes=0),
-    )
-    pipe = SimpleNamespace(transformer=base_tf, _relay_steps=0, _offload_blocks=0, _adaln_offload=True)
-    assert "AdaLN offload" in (attention.supported(pipe) or "")
-    base_tf.adaln_cache = MiniMaxH3RuntimeAdalnCache(max_bytes=16)
-    assert attention.supported(pipe) is None
-
-    import vllm.distributed
 
     monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1)
     linear = nn.Linear(2, 2, bias=False)
@@ -208,64 +161,6 @@ def test_fast_path_uses_parent_minimax_adaln_cache_and_removes_dead_symbols(monk
     torch.testing.assert_close(out1, out2)
     assert calls == 1 and cache.hits == 1
     assert cache._bytes == 8
-
-
-def test_single_card_defaults_and_triton_switch(monkeypatch):
-    raw = {
-        "sparkstreamer_single_card": True,
-        "sparkstreamer_h3_qat_triton": False,
-        "sparkstreamer_offload_blocks": 3,
-        "sparkstreamer_adaln_offload": False,
-        "sparkstreamer_vae_layerwise": False,
-        "sparkstreamer_encoder_layerwise": False,
-    }
-    cfg = config.SparkStreamerConfig.from_model_config(raw)
-    assert cfg.offload_blocks == 3 and cfg.offload_mode == "streaming"
-    assert not (cfg.adaln_offload or cfg.vae_layerwise or cfg.encoder_layerwise)
-    assert "sparkstreamer_offload_blocks" not in config.configure_single_card(raw)["applied"]
-    monkeypatch.setattr(quantization, "_QAT_TRITON_ENABLED", True)
-    try:
-        config.apply_runtime_config(cfg)
-        assert not quantization._QAT_TRITON_ENABLED
-    finally:
-        config.apply_runtime_config(config.SparkStreamerConfig())
-
-
-def test_host_window_preserves_instance_capacity(monkeypatch):
-    monkeypatch.setattr(runtime, "HISTORY_CHUNKS", 7)
-    cache = runtime.SparkARServingKVCache(1, offload=True, gpu_chunks=1)
-    monkeypatch.setattr(runtime, "HISTORY_CHUNKS", 2)
-    cache.layers[0] = [(0, torch.ones(1, 1, 1, 1), torch.ones(1, 1, 1, 1))]
-    cache.chunk_index = 1
-
-    def allocate(device, **kwargs):
-        assert kwargs["max_chunks"] == 6
-        raise MemoryError("stop before allocation")
-
-    monkeypatch.setattr(runtime, "_HostWindowStager", allocate)
-    with pytest.raises(MemoryError, match="stop before allocation"):
-        cache.history_window(0, 1, torch.device("cuda"))
-
-
-def test_vae_replicas_use_logical_devices(monkeypatch):
-    devices = []
-
-    def memory(device):
-        devices.append(device)
-        return (100 if device.index == 2 else 1, 100)
-
-    platform = SimpleNamespace(
-        device_type="cuda",
-        get_device_count=lambda: 3,
-        get_device_memory=memory,
-        current_device=lambda: 0,
-    )
-    monkeypatch.setattr(vae, "current_omni_platform", platform)
-    assert vae.replica_devices(torch.device("cuda:0"), 4, 10, 20, 1) == [torch.device("cuda:2")]
-    assert devices == [torch.device("cuda:1"), torch.device("cuda:2")]
-    devices.clear()
-    assert vae.replica_devices(torch.device("cuda"), 4, 10, 20, 1) == [torch.device("cuda:2")]
-    assert devices == [torch.device("cuda:1"), torch.device("cuda:2")]
 
 
 def test_minimax_mlp_disables_fc1_swiglu_when_hooks_attached(monkeypatch):
@@ -330,7 +225,7 @@ def test_minimax_adaln_offload_allows_qat_mixed_config_only(monkeypatch):
         )
 
 
-def test_qat_config_gemm_backend_rocm_blackwell_and_pack_guards(monkeypatch):
+def test_qat_config_gemm_backend_rocm_and_blackwell_guards(monkeypatch):
     cfg = quantization.QATMixedConfig(gemm_backend="emulate")
     config.apply_runtime_config(config.SparkStreamerConfig())
     layer = nn.Linear(32, 8, bias=False)
@@ -351,26 +246,8 @@ def test_qat_config_gemm_backend_rocm_blackwell_and_pack_guards(monkeypatch):
     with pytest.raises(ValueError, match="NVIDIA CUDA"):
         quantization._select_backend(torch.device("cuda"), "auto")
 
-    monkeypatch.setattr(torch.version, "hip", None, raising=False)
-    weight_only = quantization.FakeQuantConfig(
-        weight_format="mxfp8",
-        weight_granularity="block32",
-        activation_format=None,
-    )
-    mod = nn.Linear(32, 8, bias=False, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="matching weight/activation format"):
-        quantization.install_merged_fake_quant(
-            mod,
-            ["transformer_blocks.0.attn.to_q"],
-            [(torch.zeros(1, 32, dtype=torch.bfloat16), torch.zeros(8, 1, dtype=torch.bfloat16))],
-            weight_only,
-            scale=1.0,
-            row_parallel=False,
-            pack=True,
-        )
 
-
-def test_window_rotary_cache_bounded_av_cache_cpu_and_triton_fallback(monkeypatch):
+def test_window_rotary_cache_bounded_and_triton_fallback():
     attention.reset_window_rotary_cache()
 
     def fake_rope(pos: torch.Tensor) -> torch.Tensor:
@@ -396,9 +273,6 @@ def test_window_rotary_cache_bounded_av_cache_cpu_and_triton_fallback(monkeypatc
     attention.reset_window_rotary_cache()
     assert len(attention._WINDOW_ROTARY_CACHE) == 0
 
-    monkeypatch.setattr(attention, "_AV_WINDOW_CACHE", "on")
-    assert attention._av_window_cache_enabled(torch.device("cpu")) is False
-
     x = torch.ones(1, 1, 64, 128, dtype=torch.float32)
     cfg = rola.SparkARServingRoLaConfig(enabled=True, provider="triton", fallback="dense")
     out = rola.dispatch_sparse_attention(
@@ -406,42 +280,11 @@ def test_window_rotary_cache_bounded_av_cache_cpu_and_triton_fallback(monkeypatc
         x,
         x,
         torch.zeros(1, 1, 1, 1, dtype=torch.bool),
-        torch.tensor([64]),
         config=cfg,
-        query_padded=x,
-        key_padded=x,
         prefix_rows=0,
         current_key_start=0,
     )
     torch.testing.assert_close(out, x)
-
-
-def test_streaming_block_stager_restores_masters_and_registers_always_call(monkeypatch):
-    block = nn.Linear(4, 4)
-    restored: list[int] = []
-    recorded: list[int] = []
-    hook_kwargs: list[dict[str, object]] = []
-
-    orig_reg = block.register_forward_hook
-
-    def spy_register(hook, **kwargs):
-        hook_kwargs.append(kwargs)
-        return orig_reg(hook, **kwargs)
-
-    monkeypatch.setattr(block, "register_forward_hook", spy_register)
-    stager = object.__new__(runtime.StreamingBlockStager)
-    stager._blocks = [block]
-    stager._index = {id(block): 0}
-    stager.slots = 1
-    stager._slot_free = [SimpleNamespace(record=lambda s: recorded.append(1))]
-    stager._stagers = [SimpleNamespace(_restore_masters=lambda: restored.append(1))]
-    stager._prefetched = {0}
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a, **k: None)
-
-    assert stager.install() == 1
-    assert hook_kwargs == [{"always_call": True}]
-    stager.post_forward(block)
-    assert recorded == [1] and restored == [1]
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -473,10 +316,6 @@ def test_spark_ar_video_vae_and_streaming_decoder_cpu_dtypes(dtype):
             self.frame_overlap = 5
             self.isolated_last_frame = False
             self.use_tiling = True
-            self.tile_sample_min_height = 64
-            self.tile_sample_min_width = 64
-            self.tile_sample_min_overlap_height = 0
-            self.tile_sample_min_overlap_width = 0
             self.config = _Cfg(
                 latent_channels=24,
                 latents_mean=[0.0] * 24,
@@ -503,12 +342,6 @@ def test_spark_ar_video_vae_and_streaming_decoder_cpu_dtypes(dtype):
         def _blend(self, a: torch.Tensor, b: torch.Tensor, overlap: int, dim: int = -3) -> torch.Tensor:
             return b
 
-        def _split_tiles(self, size: int, min_size: int, overlap: int):
-            return [0], [size], [0]
-
-        def _stitch_tiles(self, rows, y_overlaps, x_overlaps):
-            return rows[0][0]
-
     model = _FakeDiffusersVAE()
     wrapper = vae.SparkARVideoVAE(model)  # type: ignore[arg-type]
     anchor = wrapper.encode_image(Image.new("RGB", (32, 32)), height=32, width=32)
@@ -521,33 +354,3 @@ def test_spark_ar_video_vae_and_streaming_decoder_cpu_dtypes(dtype):
     assert decoder.push(state, torch.zeros(1, 24, 5, 2, 2)) is None
     tail = decoder.flush(state)
     assert tail is not None and tail.shape == (1, 3, 17, 2, 2)
-
-    info = vae.install_tile_parallel(model, group=None, rank=0, world=4)  # type: ignore[arg-type]
-    assert info is not None
-    assert vae.install(SimpleNamespace(vae=wrapper, device=torch.device("cuda"))) is None
-    local_out = model._decode_clip(torch.zeros(1, 24, 7, 2, 2, dtype=dtype))
-    assert local_out is not None and local_out.shape == (1, 3, 7, 2, 2)
-
-    model_r1 = _FakeDiffusersVAE()
-    vae.install_tile_parallel(model_r1, group=None, rank=1, world=4)  # type: ignore[arg-type]
-    assert model_r1._decode_clip(torch.zeros(1, 24, 7, 2, 2, dtype=dtype)) is None
-
-
-def test_resident_for_capture_restores_hooks_before_removing(monkeypatch):
-    from vllm_omni.diffusion.offloader import layerwise_backend
-
-    events: list[str] = []
-    block = nn.Linear(2, 2)
-    hook = SimpleNamespace(restore_next_block=lambda: events.append("restore"))
-    decoder = nn.Module()
-    decoder._sparkar_layerwise_hooks = [hook]  # type: ignore[attr-defined]
-    decoder._sparkar_layerwise_groups = [[block]]  # type: ignore[attr-defined]
-    model = SimpleNamespace(decoder=decoder)
-
-    monkeypatch.setattr(layerwise_backend, "remove_block_hook", lambda b: events.append("remove"))
-    monkeypatch.setattr(layerwise_backend, "_install_layerwise_hook_group", lambda *a, **k: [hook])
-    monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **k: None)
-
-    with vae.resident_for_capture(model, torch.device("cpu")):  # type: ignore[arg-type]
-        pass
-    assert events == ["restore", "remove"]

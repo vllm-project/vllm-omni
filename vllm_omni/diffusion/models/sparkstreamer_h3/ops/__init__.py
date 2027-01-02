@@ -6,13 +6,8 @@
 from __future__ import annotations
 
 from .block_sparse import block_map_to_compact_lut, block_sparse_attention_lut
-from .rope_prope import can_fuse, fused_gate, fused_rope_prope, transform_into
 
 __all__ = [
     "block_map_to_compact_lut",
     "block_sparse_attention_lut",
-    "can_fuse",
-    "fused_gate",
-    "fused_rope_prope",
-    "transform_into",
 ]
