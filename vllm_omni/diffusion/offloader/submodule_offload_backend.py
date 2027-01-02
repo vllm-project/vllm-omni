@@ -45,11 +45,17 @@ class SubmoduleOffloadBackend(DistributedLayerwiseOffloadBackend):
         component: str,
         *,
         use_dit_mmap: bool = False,
+        use_allgather_mmap: bool = False,
     ) -> list[DistributedLayerwiseOffloadHook]:
         block_list = list(blocks)
         submodules = [_get_submodules(block) for block in block_list]
         if component != DIT_COMPONENT or not block_list or not all(submodules):
-            return super()._install_hook_group(block_list, component, use_dit_mmap=use_dit_mmap)
+            return super()._install_hook_group(
+                block_list,
+                component,
+                use_dit_mmap=use_dit_mmap,
+                use_allgather_mmap=use_allgather_mmap,
+            )
 
         units = [module for group in submodules for module in group]
         if len({id(module) for module in units}) != len(units):
@@ -57,6 +63,11 @@ class SubmoduleOffloadBackend(DistributedLayerwiseOffloadBackend):
         for block, group in zip(block_list, submodules, strict=True):
             # Norms and any other state outside streamed leaves stay resident.
             move_non_block_state_to_device(block, (group,), self.device)
-        hooks = super()._install_hook_group(units, component, use_dit_mmap=use_dit_mmap)
+        hooks = super()._install_hook_group(
+            units,
+            component,
+            use_dit_mmap=use_dit_mmap,
+            use_allgather_mmap=use_allgather_mmap,
+        )
         logger.info("Submodule offload: split %d DiT blocks into %d weight units", len(block_list), len(units))
         return hooks
