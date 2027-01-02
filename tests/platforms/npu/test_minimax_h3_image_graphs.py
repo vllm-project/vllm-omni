@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3.image_vae import _run_tiles
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
 from vllm_omni.platforms.npu.models import minimax_h3_image as adapter
 
@@ -438,3 +439,77 @@ def test_runtime_entry_failure_restores_preceding_settings(graph_runtime, monkey
     assert npu.config.allow_internal_format
     assert torch.are_deterministic_algorithms_enabled() == initial
     assert torch.is_deterministic_algorithms_warn_only_enabled() == initial_warn
+
+
+def test_native_tile_batching_without_graphs():
+    """Eager serving still groups tiles: the decoder's batch dimension is enough."""
+    model = _model()
+    config = _config(npu_vae_tile_batch=32)
+    config.enforce_eager = True
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tiles = [torch.full((1, 2, 2), float(index)).as_subclass(_NpuTensor) for index in range(35)]
+    decoded = model.vae._decode_tile.map(tiles)
+    assert model.vae.decode_batches == [32, 3]
+    assert len(decoded) == 35
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+def test_native_tile_batching_keeps_mismatched_tiles_apart():
+    model = _model()
+    config = _config(npu_vae_tile_batch=8)
+    config.enable_cuda_graph_decode = False
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tiles = [torch.ones(1, 2, 2).as_subclass(_NpuTensor), torch.ones(1, 2, 3).as_subclass(_NpuTensor)]
+    decoded = model.vae._decode_tile.map(tiles)
+    assert model.vae.decode_batches == [1, 1]
+    assert len(decoded) == 2
+
+
+def test_single_tile_batch_leaves_the_native_decoder_alone():
+    model = _model()
+    config = _config(npu_vae_tile_batch=1)
+    config.enforce_eager = True
+    original = model.vae._decode_tile
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    assert model.vae._decode_tile == original
+
+
+@pytest.mark.parametrize(
+    "settings,match",
+    [
+        ({"npu_vae_tile_batch": 3}, "npu_vae_tile_batch must be"),
+        ({"npu_vae_tile_streams": 9}, "npu_vae_tile_streams must be"),
+        ({"npu_vae_tile_batch": 32, "npu_vae_tile_streams": 4}, "batching and multiple streams"),
+    ],
+)
+def test_tile_execution_choices_are_checked_without_graphs(settings, match):
+    config = _config(**settings)
+    config.enforce_eager = True
+    with pytest.raises(ValueError, match=match):
+        adapter.apply_minimax_h3_image_graphs(_model(), config)
+
+
+def test_native_tile_batching_dispatches_via_run_tiles():
+    """Verify the _run_tiles -> _decode_tile.map dispatch hop."""
+    model = _model()
+    config = _config(npu_vae_tile_batch=8)
+    config.enforce_eager = True
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tiles = [torch.full((1, 2, 2), float(index)).as_subclass(_NpuTensor) for index in range(11)]
+    decoded = _run_tiles(tiles, model.vae._decode_tile, group=None)
+    assert model.vae.decode_batches == [8, 3]
+    assert len(decoded) == 11
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
+
+def test_native_tile_batching_falls_back_on_non_npu_tiles():
+    model = _model()
+    config = _config(npu_vae_tile_batch=8)
+    config.enforce_eager = True
+    adapter.apply_minimax_h3_image_graphs(model, config)
+    tiles = [torch.full((1, 2, 2), float(index)) for index in range(5)]
+    decoded = _run_tiles(tiles, model.vae._decode_tile, group=None)
+    assert model.vae.decode_batches == [1, 1, 1, 1, 1]
+    assert len(decoded) == 5
+    assert all(torch.equal(result, tile * 2) for result, tile in zip(decoded, tiles))
+
