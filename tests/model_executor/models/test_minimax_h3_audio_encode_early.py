@@ -221,7 +221,7 @@ def test_take_hands_out_rows_once_and_only_for_the_encoded_waveform():
 
 
 @pytest.mark.parametrize(("decode_only", "encoded"), [(False, True), (False, False), (True, False)])
-def test_rank0_hands_early_rows_to_the_media_encode(monkeypatch, decode_only, encoded):
+def test_rank0_hands_early_rows_to_the_media_encode(monkeypatch, mocker, decode_only, encoded):
     pipeline = object.__new__(pipeline_module.MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.device = torch.device("cpu")
@@ -230,6 +230,7 @@ def test_rank0_hands_early_rows_to_the_media_encode(monkeypatch, decode_only, en
     pipeline.od_config = OmniDiffusionConfig()
     pipeline.audio_vae = FakeAudioVAE([])
     pipeline.audio_vae.decode_only = decode_only
+    scope = mocker.spy(pipeline, "_audio_encoding_component_on_device")
     prepare = pipeline_module.prepare_encoder_inputs
     seen = {}
 
@@ -251,5 +252,7 @@ def test_rank0_hands_early_rows_to_the_media_encode(monkeypatch, decode_only, en
     prompt = {"prompt": "reference", "multi_modal_data": {"image": Image.new("RGB", (256, 256))}}
     with pytest.raises(RuntimeError, match="stop after the media encode"):
         pipeline._prepare_local_conditioning(prompt, sampling, request_context={})
+    if encoded:
+        scope.assert_called_once_with(pipeline.audio_vae)
     assert (seen["prepare"] is None) == decode_only
     assert seen["media"] == {"reference_audio": seen["prepare"]}

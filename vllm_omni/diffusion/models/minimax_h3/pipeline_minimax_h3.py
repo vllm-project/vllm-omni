@@ -274,7 +274,7 @@ from .vae import (
     MiniMaxH3VideoVAE,
     _encoder_fastpath_enabled,
     _load_component_config,
-    _VideoVAEPartProxy,
+    _VAEPartProxy,
     resolve_minimax_h3_vae_build_fp32,
     vae_compile_allowed,
 )
@@ -2800,7 +2800,7 @@ class MiniMaxH3Pipeline(
         if od_config is None:
             return False
         if getattr(self, "_file_backed_vae_factories", None) is not None and isinstance(
-            component, (MiniMaxH3VideoVAE, MiniMaxH3AudioVAE, _VideoVAEPartProxy)
+            component, (MiniMaxH3VideoVAE, MiniMaxH3AudioVAE, _VAEPartProxy)
         ):
             return True
         if od_config.diffusion_offload_config is None:
@@ -2893,7 +2893,7 @@ class MiniMaxH3Pipeline(
             # has no half-residency benefit anyway. The check is a type check, not
             # getattr: Mock components auto-create any attribute, which would
             # unwrap them to a child mock and break scope tracking.
-            if isinstance(component, _VideoVAEPartProxy):
+            if isinstance(component, _VAEPartProxy):
                 component = component.sequential_offload_target
             with sequential_offload_component(component):
                 yield
@@ -2932,7 +2932,7 @@ class MiniMaxH3Pipeline(
     def _encoder_component_on_device(self, component: nn.Module):
         if isinstance(component, MiniMaxH3VideoVAE):
             component = component.encoder_component
-        return self._component_on_device(component)
+        return self._audio_encoding_component_on_device(component)
 
     @staticmethod
     def _is_output_owner_rank() -> bool:
@@ -4333,6 +4333,11 @@ class MiniMaxH3Pipeline(
             tensors[name] = _broadcast_tensor(source, dtype=dtype, device=self.device) if dtype is not None else None
         return MiniMaxH3EncoderMediaConditioning(**metadata, **tensors)
 
+    def _audio_encoding_component_on_device(self, component: nn.Module):
+        if component is self.audio_vae and isinstance(component, MiniMaxH3AudioVAE):
+            component = component.encoder_component
+        return self._component_on_device(component)
+
     def _encode_local_media(
         self,
         media: MiniMaxH3EncoderMediaInput | None,
@@ -4572,7 +4577,9 @@ class MiniMaxH3Pipeline(
                     )
                 audio_vae = getattr(self, "audio_vae", None)
                 if audio_vae is not None and not audio_vae.decode_only:
-                    reference_audio = ReferenceAudioEncodings(audio_vae, component_scope=self._component_on_device)
+                    reference_audio = ReferenceAudioEncodings(
+                        audio_vae, component_scope=self._audio_encoding_component_on_device
+                    )
                 prepared = prepare_encoder_inputs(
                     raw_prompt,
                     sampling,
@@ -5388,7 +5395,7 @@ class MiniMaxH3Pipeline(
             return cached[1]
         samples_per_latent = MINIMAX_H3_AUDIO_SAMPLE_RATE // MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(1.0)
         samples = audio_t * samples_per_latent
-        with self._component_on_device(self.audio_vae):
+        with self._audio_encoding_component_on_device(self.audio_vae):
             rows, encoded_t = self.audio_vae.encode_waveform(torch.zeros(2, samples), MINIMAX_H3_AUDIO_SAMPLE_RATE)
         if encoded_t != audio_t:
             raise RuntimeError(f"encoded silence has {encoded_t} audio latents, the canvas {audio_t}")

@@ -344,7 +344,7 @@ def test_audio_vae_installs_fast_ops_before_the_stager_snapshot(monkeypatch):
 def test_offload_to_cpu_clears_the_latent_stats_cache():
     vae = MiniMaxH3AudioVAE.__new__(MiniMaxH3AudioVAE)
     nn.Module.__init__(vae)
-    vae._stager = None
+    vae._encoder_stager = vae._decoder_stager = vae._stager = None
     vae.remote = nn.Linear(1, 1)
     vae._stats_cache = {(torch.device("cpu"), torch.float32): (torch.zeros(1, 1, 1), torch.ones(1, 1, 1))}
     vae._omni_component_cache = type("_Cache", (), {"release_if_needed": lambda self: None})()
