@@ -970,6 +970,38 @@ class TestCleanupFinishedRequest(unittest.TestCase):
 
         host.shutdown_omni_connectors()
 
+    def test_cleanup_preserves_shared_external_req_id_until_last_sibling(self):
+        """Sibling child requests (n > 1) share external_req_id; keep state until last finishes."""
+        host = self._make_host(stage_id=0)
+        ext_id = "chatcmpl-shared"
+        req_a, req_b = f"0_{ext_id}", f"1_{ext_id}"
+
+        host._request_ids_mapping[req_a] = ext_id
+        host._request_ids_mapping[req_b] = ext_id
+        host._put_req_chunk[ext_id] = 1
+        host._send_side_request_payload[ext_id] = {"partial": True}
+        host._code_prompt_token_ids[ext_id] = [[1, 2]]
+        host._cached_ic[ext_id] = 4
+
+        host.cleanup_finished_request(req_a)
+
+        self.assertNotIn(req_a, host._request_ids_mapping)
+        self.assertEqual(host._request_ids_mapping[req_b], ext_id)
+        self.assertEqual(host._put_req_chunk[ext_id], 1)
+        self.assertIn(ext_id, host._send_side_request_payload)
+        self.assertIn(ext_id, host._code_prompt_token_ids)
+        self.assertIn(ext_id, host._cached_ic)
+
+        host.cleanup_finished_request(req_b)
+
+        self.assertNotIn(req_b, host._request_ids_mapping)
+        self.assertNotIn(ext_id, host._put_req_chunk)
+        self.assertNotIn(ext_id, host._send_side_request_payload)
+        self.assertNotIn(ext_id, host._code_prompt_token_ids)
+        self.assertNotIn(ext_id, host._cached_ic)
+
+        host.shutdown_omni_connectors()
+
 
 class TestSendChunkCachesMapping(unittest.TestCase):
     """Test that send_chunk caches internal→external req ID mapping."""
