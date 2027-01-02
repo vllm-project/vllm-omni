@@ -112,6 +112,7 @@ from vllm_omni.diffusion.worker.utils import (
     _vae_tile_mutation,
     _vae_tile_runtime_of,
     _vae_tile_submission,
+    empty_host_cache,
 )
 from vllm_omni.engine.stage_client import WEIGHT_TRANSFER_RPC_METHODS
 from vllm_omni.engine.stage_init_utils import set_death_signal
@@ -2482,6 +2483,16 @@ class WorkerProc:
                 result_mq.shutdown()
                 del result_mq
                 gc.collect()
+
+        if (
+            self.od_config.enable_layerwise_offload
+            and self.od_config.pin_cpu_memory
+            and current_omni_platform.is_cuda()
+        ):
+            try:
+                empty_host_cache()
+            except Exception:
+                logger.warning("Worker %d: Failed to release pinned host cache", self.gpu_id, exc_info=True)
 
     def _gather_rpc_rank_statuses(self, status: dict[str, Any]) -> list[dict[str, Any]]:
         if not torch.distributed.is_initialized():

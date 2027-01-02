@@ -514,6 +514,38 @@ steps:
             --run-level "full_model"
         mirror_hardwares: h100_1
 
+      - label: "Diffusion · Kandinsky S2V · H100 · Single-GPU"
+        timeout_in_minutes: 30
+        commands:
+          - export KANDINSKY_S2V_REQUIRE_WEIGHTS=1
+          - export KANDINSKY_S2V_MODEL=kandinskylab/Kandinsky-S2V-1.0-Lite-distill-Diffusers
+          - >-
+            pytest -sv
+            tests/e2e/offline_inference/test_kandinsky_s2v.py
+            tests/e2e/online_serving/test_kandinsky_s2v.py
+            -m "slow and diffusion and H100 and cards_1"
+            --run-level "full_model"
+          - export KANDINSKY_S2V_MODEL=kandinskylab/Kandinsky-S2V-1.0-Lite-Diffusers
+          - >-
+            pytest -sv
+            tests/e2e/offline_inference/test_kandinsky_s2v.py
+            tests/e2e/online_serving/test_kandinsky_s2v.py
+            -m "slow and diffusion and H100 and cards_1"
+            --run-level "full_model"
+          - export KANDINSKY_S2V_MODEL=kandinskylab/Kandinsky-S2V-1.0-Pro-distill-Diffusers
+          - >-
+            pytest -sv
+            tests/e2e/online_serving/test_kandinsky_s2v.py
+            -m "slow and diffusion and H100 and cards_1"
+            --run-level "full_model"
+          - export KANDINSKY_S2V_MODEL=kandinskylab/Kandinsky-S2V-1.0-Pro-Diffusers
+          - >-
+            pytest -sv
+            tests/e2e/online_serving/test_kandinsky_s2v.py
+            -m "slow and diffusion and H100 and cards_1"
+            --run-level "full_model"
+        mirror_hardwares: h100_1
+
       - label: "Diffusion · Cosmos3 · H100 · Single-GPU"
         timeout_in_minutes: 90
         commands:

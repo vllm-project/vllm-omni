@@ -557,6 +557,16 @@ _DIFFUSION_MODELS = {
         "pipeline_kandinsky6",
         "Kandinsky6TI2VAPipeline",
     ),
+    "KandinskyS2VModularPipeline": (
+        "kandinsky_s2v",
+        "pipeline_kandinsky_s2v",
+        "KandinskyS2VPipeline",
+    ),
+    "KandinskyS2VDistilledModularPipeline": (
+        "kandinsky_s2v",
+        "pipeline_kandinsky_s2v",
+        "KandinskyS2VPipeline",
+    ),
     "MOSSImagePipeline": (
         "mossimage",
         "pipeline_mossimage",
@@ -954,6 +964,8 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Flux3Pipeline": "get_flux3_post_process_func",
     "HunyuanImage3ForCausalMM": "get_hunyuan_image3_post_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_post_process_func",
+    "KandinskyS2VModularPipeline": "get_kandinsky_s2v_post_process_func",
+    "KandinskyS2VDistilledModularPipeline": "get_kandinsky_s2v_post_process_func",
     "MOSSImagePipeline": "get_mossimage_post_process_func",
 }
 _DIFFUSION_POST_PROCESS_FUNCS["MingImageLayeredDiffusionPipeline"] = _DIFFUSION_POST_PROCESS_FUNCS[
@@ -1016,6 +1028,8 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
+    "KandinskyS2VModularPipeline": "get_kandinsky_s2v_pre_process_func",
+    "KandinskyS2VDistilledModularPipeline": "get_kandinsky_s2v_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",
     "PAN2ModularPipeline": "get_pan2_pre_process_func",
     "MiniMaxH3Pipeline": "get_minimax_h3_pre_process_func",

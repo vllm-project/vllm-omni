@@ -31,7 +31,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
-from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
+from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput, empty_host_cache
 from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
@@ -263,10 +263,6 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
                 # CPU offload keeps the weights in pinned host memory. Freed pinned
                 # blocks stay in torch's host allocator cache, so the next engine in
                 # this process would load on top of the whole previous model.
-                empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None) or getattr(
-                    torch._C, "_host_emptyCache", None
-                )
-                if callable(empty_host_cache):
-                    empty_host_cache()
+                empty_host_cache()
         except Exception as exc:
             logger.warning("Failed to release accelerator cache during diffusion worker shutdown: %s", exc)

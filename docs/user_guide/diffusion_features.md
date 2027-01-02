@@ -276,6 +276,7 @@ The following tables show which models support each feature:
 | **Helios**                   |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |          ❌           |       ❌        |        ✅*        |
 | **HunyuanVideo-1.5 T2V I2V** |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ✅        |        ❌         |
 | **Kandinsky 6 TI2VA**        | ✅* (uncalibrated) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ (decode) | ✅ (FP8) | ✅ (1 request) |
+| **Kandinsky S2V 1.0 (base and distilled)** |     ❌     |     ❌      | ✅ (Ulysses only)<sup>9</sup> |       ❌        |         ✅         |         ❌         |   ❌    |             ✅             |          ❌           |       ❌        |        ❌         |
 | **Cosmos3**                  |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |     ✅     |   ✅    |             ✅             |  ✅ (encode/decode)   |       ✅        |        ❌         |
 | **Cosmos3-Nano-Transfer-Auto**      |     ❌     |     ❌      | ✅ (strict Ulysses) | ✅ (2-way) | ❓ | ❌ | ❓ | ❓ | ❌ | ❓ | ❌ |
 | **Cosmos3-Nano-Sim-Transfer**       |     ❌     |     ❌      | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❌ | ❓ | ❌ |
@@ -335,6 +336,16 @@ The following tables show which models support each feature:
 > Earlier H200 runs covered BF16 TP4 file generation and FP8 streaming. The current streaming
 > profiles still need real-weight validation with standard diffusion TP. See the
 > [H200 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/inclusionAI/Invoker-Render-H200.md).
+
+> 9\. Kandinsky S2V rejects ring and all-gather sequence parallelism, CFG-Parallel (base CFG runs sequentially and
+> distilled checkpoints run without guidance), pipeline parallelism, text encoder tensor
+> parallelism, HSDP, VAE patch parallelism, cache backends, quantization and LoRA at startup. With `--enforce-eager` and
+> `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA`, Ulysses matches one GPU bit for bit at the
+> model's resolution buckets; a custom size that needs SP padding is masked, which moves
+> SDPA to another kernel, and backends that cannot take a mask (`SAGE_ATTN`,
+> `SAGE_ATTN_3`) fail there. Tensor parallelism does not guarantee bitwise equality.
+> Under any parallel layout each rank decodes a share of the 5-second chunks
+> and sends its frames to rank 0 over the CPU group.
 
 > Helios and MAGI-2 require `max_num_seqs=1` for step execution.
 
