@@ -23,6 +23,7 @@ with zero forced GPU->CPU synchronizations:
 from __future__ import annotations
 
 import hashlib
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -277,6 +278,17 @@ class HaruRuntime:
         self._ref_mean_cache: OrderedDict[tuple[int, bytes], tuple[torch.Tensor, int]] = OrderedDict()
         self._ref_mean_cache_max: int = 256
         self.begin_step()
+
+    @property
+    def _model(self) -> HaruForConditionalGeneration:
+        model = self._model_ref()
+        if model is None:
+            raise ReferenceError("Owning HaruForConditionalGeneration has already been garbage-collected")
+        return model
+
+    @_model.setter
+    def _model(self, model: HaruForConditionalGeneration) -> None:
+        self._model_ref: weakref.ReferenceType[HaruForConditionalGeneration] = weakref.ref(model)
 
     @property
     def use_gpu_fast_path(self) -> bool:
