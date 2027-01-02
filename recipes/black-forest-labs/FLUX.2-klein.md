@@ -15,6 +15,10 @@
 Use this recipe to run single-image edits with FLUX.2-klein-4B through the
 shared offline image-edit example.
 
+The 4B checkpoint sets `is_distilled` to `true` in `model_index.json`.
+The native pipeline skips classifier-free guidance for this checkpoint
+and ignores guidance scales above 1.
+
 ## References
 
 - Model card: <https://huggingface.co/black-forest-labs/FLUX.2-klein-4B>
@@ -50,7 +54,7 @@ python examples/offline_inference/image_to_image/image_edit.py \
   --image test_input.png \
   --prompt "Add a sunset sky with orange and purple clouds" \
   --num-inference-steps 28 \
-  --guidance-scale 3.5 \
+  --guidance-scale 1.0 \
   --enable-cpu-offload \
   --enforce-eager \
   --seed 42 \
@@ -64,6 +68,9 @@ of the input image.
 
 #### Notes
 
-- Memory usage: 7.7 GiB loaded in 8.4 s, about 18 s per edit.
+- The original XPU run at `4c7a98c2` used `--guidance-scale 3.5` and
+  reported 7.7 GiB loaded in 8.4 s and about 18 s per edit. That version
+  could run both guidance branches, so the same seed may now produce a
+  different image.
 - Known limitations: only offline editing of the 4B checkpoint was qualified.
   `FLUX.2-klein-9B` and online serving are out of scope for this profile.
