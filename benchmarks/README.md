@@ -8,6 +8,8 @@ This directory contains benchmark suites for evaluating different model families
 
 Replay one recorded click task against a running server, or rebuild an offline
 report comparing the first tool call and latency across cache settings.
+The local GPU runner starts a Thinker server for each cache setting and
+records scheduler traces for TP1 or TP2.
 
 ### [Qwen2.5-Omni](qwen2_5_omni/README.md) — Embedding Wrapper Latency
 
