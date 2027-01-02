@@ -145,11 +145,10 @@ def _assert_stream_contract(events: list[dict[str, Any]], media: bytes, done: di
     assert done["chunks"] >= _NUM_CHUNKS
 
 
-# Paced-playback scenarios. The first chunk decodes 13 media frames (0.8125 s
-# at 16 fps), so with a 1.5 s window the admission of the second chunk is
-# gated as soon as the first chunk lands and the client has not reported any
-# playback: the gate engages deterministically regardless of GPU speed.
-_PACED_MAX_LEAD_MS = 1500
+_FPS = 16
+_FIRST_CHUNK_FRAMES = (_FRAMES_PER_BLOCK - 1) * _TEMPORAL_COMPRESSION + 1
+_LATER_CHUNK_FRAMES = _FRAMES_PER_BLOCK * _TEMPORAL_COMPRESSION
+_PACED_MAX_LEAD_MS = 1000
 _PACED_HOLD_S = 5.0
 _PACED_NUM_CHUNKS = 6
 _PACED_ACTIONS = [[["w"], ["w"], ["w"]]] * _PACED_NUM_CHUNKS
@@ -184,7 +183,7 @@ async def _paced_bounds_session(url: str, model: str) -> tuple[list[dict[str, An
             if event["type"] == "error":
                 pytest.fail(f"server returned an error event: {event}")
             if event["type"] == "video.chunk_metadata" and event["kind"] == "media":
-                received_seconds += event["num_frames"] / 16.0
+                received_seconds += event["num_frames"] / _FPS
                 if not caught_up:
                     # Let the engine hold the gated chunk for a while, then
                     # report the playhead as fully caught up and keep it
@@ -217,7 +216,7 @@ async def _paced_stop_session(url: str, model: str) -> tuple[list[dict[str, Any]
             if event["type"] == "error":
                 pytest.fail(f"server returned an error event: {event}")
             if event["type"] == "video.chunk_metadata" and event["kind"] == "media":
-                received_seconds += event["num_frames"] / 16.0
+                received_seconds += event["num_frames"] / _FPS
                 if not stop_sent and received_seconds > 0:
                     # The engine is now gating the second chunk on a playhead
                     # this client never reports; stop mid-wait instead.
@@ -232,19 +231,27 @@ async def _paced_stop_session(url: str, model: str) -> tuple[list[dict[str, Any]
 def _assert_paced_bounds_contract(events: list[dict[str, Any]], done: dict[str, Any]) -> None:
     media_chunks = [event for event in events if event["type"] == "video.chunk_metadata" and event["kind"] == "media"]
     assert [event["output_chunk_index"] for event in media_chunks] == list(range(_PACED_NUM_CHUNKS))
+    assert [event["num_frames"] for event in media_chunks] == [
+        _FIRST_CHUNK_FRAMES,
+        *[_LATER_CHUNK_FRAMES] * (_PACED_NUM_CHUNKS - 1),
+    ]
     for event in media_chunks:
         pacing = event["pacing"]
         assert pacing["lead_seconds"] <= _PACED_MAX_LEAD_MS / 1000.0 + 1e-6
         assert pacing["retained_bytes"] > 0
-    # The held playhead must have blocked the second chunk's admission.
-    assert max(event["pacing"]["wait_seconds"] for event in media_chunks) >= _PACED_HOLD_S / 2
+    first, second = media_chunks[0]["pacing"], media_chunks[1]["pacing"]
+    assert second["wait_seconds"] - first["wait_seconds"] >= _PACED_HOLD_S / 2
+    assert first["lead_seconds"] == pytest.approx(_FIRST_CHUNK_FRAMES / _FPS)
+    assert second["lead_seconds"] == pytest.approx(_LATER_CHUNK_FRAMES / _FPS)
     assert done["stopped"] is False
     assert done["chunks"] >= _PACED_NUM_CHUNKS
 
 
 def _assert_paced_stop_contract(events: list[dict[str, Any]], done: dict[str, Any], url: str, model: str) -> None:
     media_chunks = [event for event in events if event["type"] == "video.chunk_metadata" and event["kind"] == "media"]
-    assert 0 < len(media_chunks) < _PACED_NUM_CHUNKS
+    assert [event["output_chunk_index"] for event in media_chunks] == [0]
+    assert media_chunks[0]["num_frames"] == _FIRST_CHUNK_FRAMES
+    assert media_chunks[0]["pacing"]["lead_seconds"] == pytest.approx(_FIRST_CHUNK_FRAMES / _FPS)
     assert done["stopped"] is True
     # Stop must not wait for the gated chunk or the idle timeout; the server
     # reports the cancellation response latency on the stop terminal.
