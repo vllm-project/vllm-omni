@@ -140,6 +140,7 @@ from vllm_omni.entrypoints.openai.generation_jobs import (
     JobOutput,
     delete_media_job,
     download_media_job,
+    get_media_job,
     list_media_jobs,
     register_job,
     retrieve_media_job,
@@ -3785,21 +3786,23 @@ async def list_videos(
     return await list_media_jobs("video", after, limit, order)
 
 
-@router.get("/v1/videos/{video_id}", response_model=None, dependencies=[Depends(_require_single_api_video_store)])
-async def retrieve_video(video_id: str) -> VideoResponse | JSONResponse:
+@router.get(
+    "/v1/videos/{video_id}", response_model=VideoResponse, dependencies=[Depends(_require_single_api_video_store)]
+)
+async def retrieve_video(video_id: str) -> VideoResponse:
     """Retrieve metadata for a previously created video job.
 
     Args:
         video_id: Identifier returned by ``POST /v1/videos``.
 
     Returns:
-        The stored ``VideoResponse`` for the requested job.
+        The stored ``VideoResponse`` for the requested job. Failed jobs are
+        returned with HTTP 200 and their error in the response body.
 
     Raises:
         HTTPException: If the video job does not exist.
     """
-    result = await retrieve_media_job(video_id, "video")
-    return cast(VideoResponse | JSONResponse, result)
+    return cast(VideoResponse, await get_media_job(video_id, "video"))
 
 
 @router.delete("/v1/videos/{video_id}", dependencies=[Depends(_require_single_api_video_store)])

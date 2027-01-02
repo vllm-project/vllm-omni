@@ -49,6 +49,12 @@ def _response_status(result: Any) -> int | None:
         return None
     response = result[0] if isinstance(result, (list, tuple)) else result
     status = getattr(response, "status_code", None)
+    body = getattr(response, "json_body", None)
+    if status == 200 and isinstance(body, dict) and body.get("status") == "failed":
+        error = body.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        if isinstance(code, int) and code >= 400:
+            return code
     return status if isinstance(status, int) else None
 
 
