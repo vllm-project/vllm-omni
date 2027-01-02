@@ -607,14 +607,6 @@ def trained_rola_model_config(config: Mapping[str, Any], adapter: Stage2Adapter)
     return config
 
 
-def require_supported_audio(adapter: Stage2Adapter) -> None:
-    if adapter.audio_layout == "chunk_causal":
-        raise NotImplementedError(
-            "chunk-causal AV checkpoint (training_profile.audio_layout=chunk_causal): the vLLM SparkStreamer "
-            "pipeline does not generate audio per chunk yet; it would run with fixed silence"
-        )
-
-
 def _rola_state(values: Mapping[str, Any]) -> dict[str, torch.Tensor]:
     state: dict[str, torch.Tensor] = {}
     blocks = dict(BLOCK_COUNTS)["transformer_blocks"]

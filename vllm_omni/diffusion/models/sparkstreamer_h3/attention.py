@@ -1176,7 +1176,6 @@ def writing(*args, **kwargs):
     return _writing(*args, **kwargs)
 
 
-PLAN: ContextVar[Any] = ContextVar("sparkstreamer_fast_plan", default=None)
 RUN: ContextVar[Any] = ContextVar("sparkstreamer_fast_run", default=None)
 CAPTURE_TARGET: ContextVar[Any] = ContextVar("sparkstreamer_fast_capture", default=None)
 AV_RUN: ContextVar[Any] = ContextVar("sparkstreamer_fast_av_run", default=None)
@@ -1184,15 +1183,6 @@ AV_RUN: ContextVar[Any] = ContextVar("sparkstreamer_fast_av_run", default=None)
 
 def role(fast) -> bool:
     return bool(is_writing() and fast.sgf_plus)
-
-
-@contextlib.contextmanager
-def plan_key(key):
-    token = PLAN.set(key)
-    try:
-        yield
-    finally:
-        PLAN.reset(token)
 
 
 @contextlib.contextmanager
@@ -1209,35 +1199,6 @@ def capture_prefix(fast: FastState):
             f"SparkStreamer fast path captured {captured}/{fast.layers} prefix layers for role writes={current}"
         )
     fast.ready = True
-
-
-def install_plan_cache(transformer) -> None:
-    if getattr(transformer, "_sparkar_plan_stores", None) is not None:
-        return
-    stores = []
-    for module in [block.adaln_proj for block in transformer.blocks] + [transformer.final_layer.adaln_proj]:
-        original = module.forward
-        store: dict = {}
-
-        def forward(t_emb, _original=original, _store=store):
-            key = PLAN.get()
-            if key is None:
-                return _original(t_emb)
-            value = _store.get(key)
-            if value is None:
-                value = _store[key] = _original(t_emb)
-            return value
-
-        module.forward = forward
-        stores.append(store)
-    transformer._sparkar_plan_stores = stores
-    if transformer.adaln_cache is not None:
-        transformer.adaln_cache.max_bytes = 0
-
-
-def reset_plan_cache(transformer) -> None:
-    for store in getattr(transformer, "_sparkar_plan_stores", None) or []:
-        store.clear()
 
 
 @dataclass
@@ -1290,7 +1251,8 @@ def supported(pipeline) -> str | None:
         return "activations are not BF16"
     if getattr(pipeline, "_offload_blocks", 0):
         return "block offload"
-    if getattr(pipeline, "_adaln_offload", False) and not getattr(transformer, "_adaln_precompute_caches", None):
+    adaln_cache = getattr(transformer, "adaln_cache", None)
+    if getattr(pipeline, "_adaln_offload", False) and (adaln_cache is None or not adaln_cache.max_bytes):
         return "AdaLN offload without its exact projection cache"
     attn = transformer.blocks[0].attn
     if attn.num_kv_heads != attn.num_heads or attn.head_dim != 128:
@@ -1491,6 +1453,7 @@ def attention_fast(attn, x: torch.Tensor, run: SimpleNamespace) -> torch.Tensor:
 
 
 def build_plan(transformer, fast: FastState, layout, video_t, audio_t) -> SimpleNamespace:
+    from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MINIMAX_H3_ADALN_MODALITY_NUM
 
     from .transformer import build_row_timesteps
@@ -1504,7 +1467,8 @@ def build_plan(transformer, fast: FastState, layout, video_t, audio_t) -> Simple
     tags = torch.full((packed,), -1, dtype=torch.long, device=inverse.device)
     tags[:total] = layout.token_tags
     combined = inverse * MINIMAX_H3_ADALN_MODALITY_NUM + tags.clamp(min=0)
-    return SimpleNamespace(inverse=inverse, combined=combined, t_emb=transformer.time_embedder(times))
+    t_emb = transformer.time_embedder(times)
+    return SimpleNamespace(inverse=inverse, combined=combined, times=times, t_emb=t_emb, digest=tensor_digest(t_emb))
 
 
 def predict_video_fast(transformer, fast: FastState, session, latent, time, *, cache, key, commit=False):
@@ -1529,10 +1493,12 @@ def predict_video_fast(transformer, fast: FastState, session, latent, time, *, c
     hidden = torch.zeros((rows, transformer.hidden_size), device=latent.device, dtype=torch.bfloat16)
     hidden.index_add_(0, fast.row_index, embed.to(torch.bfloat16))
     combined = plan.combined[offset : offset + rows]
+    if getattr(transformer, "adaln_cache", None) is not None:
+        transformer.adaln_cache.prepare(plan.t_emb, key=plan.digest)
     set_active_prefix_rows(0)
     token = RUN.set(SimpleNamespace(fast=fast, tables=tables, cache=cache, commit=commit))
     try:
-        with plan_key(key), writing(commit and fast.sgf_plus):
+        with writing(commit and fast.sgf_plus):
             for block in transformer.blocks:
                 hidden = block(
                     hidden,
@@ -1599,6 +1565,8 @@ def predict_av_fast(transformer, fast: FastState, layout, context, video, audio_
     )
     step_plan = fast.plans.get(av_step_key)
     if step_plan is None:
+        from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
+
         times, inverse_cpu = build_row_timesteps(
             layout, video_t, audio_t, text_timestep=1.0, condition_video_timestep=0.999
         )
@@ -1612,13 +1580,18 @@ def predict_av_fast(transformer, fast: FastState, layout, context, video, audio_
         combined = inverse_rows * MINIMAX_H3_ADALN_MODALITY_NUM + tag_rows
         combined_local = combined[rank * local : (rank + 1) * local]
         t_emb = transformer.time_embedder(times.to(device))
-        step_plan = SimpleNamespace(t_emb=t_emb, inverse_rows=inverse_rows, combined_local=combined_local)
+        step_plan = SimpleNamespace(
+            t_emb=t_emb,
+            digest=tensor_digest(t_emb),
+            inverse_rows=inverse_rows,
+            combined_local=combined_local,
+        )
         fast.plans[av_step_key] = step_plan
     t_emb = step_plan.t_emb
     inverse_rows = step_plan.inverse_rows
     combined_local = step_plan.combined_local
     if getattr(transformer, "adaln_cache", None) is not None:
-        transformer.adaln_cache.prepare(t_emb)
+        transformer.adaln_cache.prepare(t_emb, key=step_plan.digest)
     audio_embed, _ = transformer.audio_patch_proj(audio_rows[0].to(torch.float32))
     video_embed, _ = transformer.video_patch_proj(patchify_video(video, layout.patch_size)[0].to(torch.float32))
     rows = torch.zeros((padded, transformer.hidden_size), device=device, dtype=torch.bfloat16)
@@ -1645,24 +1618,22 @@ def predict_av_fast(transformer, fast: FastState, layout, context, video, audio_
     set_active_prefix_rows(0)
     token, fast_token = _SPARKAR_ATTENTION.set(prepared), AV_RUN.set(fast)
     try:
-        with plan_key(av_step_key):
-            for block in transformer.blocks:
-                hidden = block(
-                    hidden,
-                    t_emb=t_emb,
-                    combined_indices=combined_local,
-                    rope_table=None,
-                    cu_seqlens=None,
-                    max_seqlen=0,
-                    packed_total=padded,
-                )
+        for block in transformer.blocks:
+            hidden = block(
+                hidden,
+                t_emb=t_emb,
+                combined_indices=combined_local,
+                rope_table=None,
+                cu_seqlens=None,
+                max_seqlen=0,
+                packed_total=padded,
+            )
     finally:
         AV_RUN.reset(fast_token)
         _SPARKAR_ATTENTION.reset(token)
     if world > 1:
         hidden = get_sp_group().all_gather(hidden, dim=0)
-    with plan_key(av_step_key):
-        video_logits, audio_logits = transformer.final_layer(hidden, t_emb=t_emb, inverse_indices=inverse_rows)
+    video_logits, audio_logits = transformer.final_layer(hidden, t_emb=t_emb, inverse_indices=inverse_rows)
     velocity = unpatchify_video(
         video_logits[own:current].unsqueeze(0), 5, layout.latent_height, layout.latent_width, layout.patch_size
     )

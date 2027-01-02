@@ -9,6 +9,7 @@ from torch import nn
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear, QKVParallelLinear, RowParallelLinear
 
 from vllm_omni.diffusion.models.sparkstreamer_h3 import (
+    attention,
     checkpoint,
     config,
     quantization,
@@ -17,7 +18,7 @@ from vllm_omni.diffusion.models.sparkstreamer_h3 import (
     transformer,
     vae,
 )
-from vllm_omni.diffusion.models.sparkstreamer_h3.ops import hopper_bsa, rope_prope
+from vllm_omni.diffusion.models.sparkstreamer_h3.ops import block_sparse, hopper_bsa, rope_prope
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -161,20 +162,52 @@ def test_tma_allocator_is_scoped_and_aligned():
         slot.reset(token)
 
 
-def test_adaln_cache_keeps_only_current_plan():
-    class Projection(nn.Module):
-        def forward(self, x):
-            return (x.clone(),)
+def test_fast_path_uses_parent_minimax_adaln_cache_and_removes_dead_symbols(monkeypatch):
+    from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
+    from vllm_omni.diffusion.models.minimax_h3.adaln_cache import MiniMaxH3RuntimeAdalnCache
 
-    cache = transformer._AdalnProjectionCache(Projection(), torch.device("cpu"), resident=True)
-    for i in range(10):
-        x = torch.tensor([i], dtype=torch.float32)
-        cache.prime([x])
-        assert cache.forward(x)[0].item() == i
-        assert cache.forward(x + 1)[0].item() == i + 1
-        assert len(cache.entries) == 1
-        assert cache.bytes == 4
-    assert cache.hits == 10
+    assert not hasattr(config.SparkStreamerConfig(), "qat_cache_dequant")
+    assert "qat_cache_dequant" not in config._SINGLE_CARD_DEFAULTS
+    assert not hasattr(checkpoint, "require_supported_audio")
+    assert not hasattr(block_sparse, "route_maxk")
+    assert not hasattr(transformer, "_AdalnProjectionCache")
+    assert not hasattr(transformer, "install_adaln_precompute")
+
+    monkeypatch.setattr(attention, "_FUSE_ROPE_PROPE", True)
+    attn = SimpleNamespace(num_kv_heads=8, num_heads=8, head_dim=128)
+    base_tf = SimpleNamespace(
+        rola_config=rola.SparkARServingRoLaConfig(),
+        _activation_dtype=torch.bfloat16,
+        blocks=[SimpleNamespace(attn=attn)],
+        adaln_cache=MiniMaxH3RuntimeAdalnCache(max_bytes=0),
+    )
+    pipe = SimpleNamespace(transformer=base_tf, _relay_steps=0, _offload_blocks=0, _adaln_offload=True)
+    assert "AdaLN offload" in (attention.supported(pipe) or "")
+    base_tf.adaln_cache = MiniMaxH3RuntimeAdalnCache(max_bytes=16)
+    assert attention.supported(pipe) is None
+
+    import vllm.distributed
+
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 1)
+    linear = nn.Linear(2, 2, bias=False)
+    calls = 0
+
+    def compute():
+        nonlocal calls
+        calls += 1
+        return linear(x)
+
+    x = torch.tensor([[1.0, 2.0]], dtype=torch.float32)
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=8)
+    digest = tensor_digest(x)
+    with torch.no_grad():
+        cache.prepare(x, key=digest)
+        out1 = cache.project("blocks.0.adaln_proj.linear", linear, x, compute)
+        cache.prepare(x, key=digest)
+        out2 = cache.project("blocks.0.adaln_proj.linear", linear, x, compute)
+    torch.testing.assert_close(out1, out2)
+    assert calls == 1 and cache.hits == 1
+    assert cache._bytes == 8
 
 
 def test_single_card_defaults_and_triton_switch(monkeypatch):

@@ -21,7 +21,6 @@ __all__ = [
     "apply_runtime_config",
     "block_map_to_compact_lut",
     "block_sparse_attention_lut",
-    "route_maxk",
     "sparse_call_count",
 ]
 
@@ -153,13 +152,6 @@ def block_map_to_compact_lut(block_map: torch.Tensor, *, maxk: int) -> torch.Ten
         num_warps=4,
     )
     return lut
-
-
-def route_maxk(block_map: torch.Tensor, config: object) -> int:
-    key_blocks = block_map.shape[-1]
-    prefix_blocks = ceil(config.prefix_rows / config.block_size) if hasattr(config, "prefix_rows") else key_blocks
-    forced = 2 if getattr(config, "force_current_block", True) else 0
-    return max(1, min(key_blocks, prefix_blocks + forced + max(1, int(config.topk_ratio * key_blocks))))
 
 
 def block_sparse_attention_lut(
