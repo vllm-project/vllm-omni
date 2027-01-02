@@ -57,26 +57,26 @@ STAGES = {
 }
 
 
-def from_adapter(adapter: Any) -> StageSpec:
+def from_adapter(adapter: Any, *, has_writer: bool = False) -> StageSpec:
     if adapter is None:
-        return STAGES["5"]
+        return STAGES["6"] if has_writer else STAGES["5"]
     kind = getattr(adapter, "kind", None)
     if kind == "stage4":
         return STAGES["4"]
     if kind == "stage2":
-        return STAGES["6"] if getattr(adapter, "sgf_plus", None) is not None else STAGES["5"]
+        return STAGES["6"] if (getattr(adapter, "sgf_plus", None) is not None or has_writer) else STAGES["5"]
     if kind == "stage1r":
         return STAGES["1r"]
     raise ValueError(f"unknown SparkStreamer checkpoint kind {kind!r}")
 
 
-def _check_adapter(spec: StageSpec, adapter: Any) -> None:
+def _check_adapter(spec: StageSpec, adapter: Any, *, has_writer: bool = False) -> None:
     if adapter is None:
-        if spec.stage == "5":
+        if spec.stage == "5" or (spec.stage == "6" and has_writer):
             return
         raise ValueError(
             f"sparkstreamer_stage={spec.stage} needs a checkpoint manifest that names its stage; "
-            "a pre-merged transformer is stage 5 only"
+            "a pre-merged transformer is stage 5 only (or stage 6 with sparkstreamer_sgf_plus_writer)"
         )
     kind = getattr(adapter, "kind", None)
     rola = getattr(adapter, "rola_contract", None) is not None
@@ -116,15 +116,21 @@ def _steps(steps: int, spec: StageSpec) -> int:
     return steps
 
 
-def resolve(stage: str | None = None, *, steps: int | None = None, adapter: Any = None) -> StageSpec:
+def resolve(
+    stage: str | None = None,
+    *,
+    steps: int | None = None,
+    adapter: Any = None,
+    has_writer: bool = False,
+) -> StageSpec:
     stage = "" if stage is None else str(stage).strip()
     if stage in ("", "auto"):
-        spec = from_adapter(adapter)
+        spec = from_adapter(adapter, has_writer=has_writer)
     else:
         if stage not in STAGES:
             raise ValueError(f"sparkstreamer_stage must be one of {list(STAGES)} or auto, got {stage!r}")
         spec = STAGES[stage]
-        _check_adapter(spec, adapter)
+        _check_adapter(spec, adapter, has_writer=has_writer)
     if steps is not None:
         spec = replace(spec, steps=_steps(steps, spec))
     return spec
@@ -600,6 +606,7 @@ def trained_rola_model_config(config: Mapping[str, Any], adapter: Stage2Adapter)
         return config
     trained = adapter.rola_contract["config"]
     config.setdefault("sparkstreamer_rola_enabled", True)
+    config.setdefault("sparkstreamer_rola_provider", "triton")
     for key, name in _ROLA_MODEL_CONFIG:
         if key in trained:
             config.setdefault(name, trained[key])

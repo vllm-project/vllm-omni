@@ -38,14 +38,27 @@ class SparkARVideoVAE(nn.Module):
         override = getattr(self, "_device_override", None)
         return override if override is not None else next(self.model.parameters()).device
 
+    def _model_dtype(self) -> torch.dtype:
+        first = next(self.model.parameters(), None)
+        return first.dtype if first is not None else torch.float32
+
+    def _encoder_dtype(self) -> torch.dtype:
+        encoder = getattr(self.model, "encoder", None)
+        first = next(encoder.parameters(), None) if encoder is not None else None
+        return first.dtype if first is not None else self._model_dtype()
+
     def _decode_tiling_context(self, _latent: torch.Tensor) -> AbstractContextManager:
-        return torch.autocast(self.device.type, dtype=torch.float16, enabled=self.device.type == "cuda")
+        amp_dtype = torch.bfloat16 if self._model_dtype() == torch.bfloat16 else torch.float16
+        return torch.autocast(self.device.type, dtype=amp_dtype, enabled=self.device.type == "cuda")
 
     def _denormalize_latent(self, latent: torch.Tensor) -> torch.Tensor:
         shape = (1, int(self.config_dict["latent_channels"]), 1, 1, 1)
         mean = torch.tensor(self.config_dict["latents_mean"], device=latent.device, dtype=torch.float32).view(shape)
         std = torch.tensor(self.config_dict["latents_std"], device=latent.device, dtype=torch.float32).view(shape)
-        return latent.float() * std + mean
+        denorm = latent.float() * std + mean
+        if self.device.type != "cuda":
+            return denorm.to(self._model_dtype())
+        return denorm
 
     @staticmethod
     def _normalize_decoded_frames(decoded: torch.Tensor) -> torch.Tensor:
@@ -66,7 +79,7 @@ class SparkARVideoVAE(nn.Module):
         pixels = pixels.to(device=self.device, dtype=torch.float32).view(1, 3, 1, height, width)
         mean = pixels.new_tensor((0.485, 0.456, 0.406)).view(1, 3, 1, 1, 1)
         std = pixels.new_tensor((0.229, 0.224, 0.225)).view(1, 3, 1, 1, 1)
-        normalized = (pixels.div(255.0) - mean) / std
+        normalized = ((pixels.div(255.0) - mean) / std).to(dtype=self._encoder_dtype())
         posterior = self.model.encode(normalized, return_dict=False)[0]
         latent = posterior.sample(generator=torch.Generator().manual_seed(42))
         latent = latent.to(torch.float16).float().cpu()
@@ -122,6 +135,8 @@ def install(decoder, copies: int = 4) -> GraphTiles | None:
     model = decoder.vae.model
     if decoder.device.type != "cuda" or not callable(getattr(model, "_split_tiles", None)):
         return None
+    if getattr(model, "_sparkar_tile_parallel", None) is not None:
+        return None
     if getattr(decoder, "_sparkar_graph_tiles", None) is not None:
         return decoder._sparkar_graph_tiles
     narrow_vae_weights(model)
@@ -140,9 +155,16 @@ def capture_with_resident_blocks(decoder, latent_height: int, latent_width: int,
     return install(decoder, copies=copies)
 
 
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == current_omni_platform.device_type and device.index is None:
+        return torch.device(device.type, current_omni_platform.current_device())
+    return device
+
+
 def replica_devices(
     media: torch.device, world: int, peak_growth: int, replica_bytes: int, margin: int = 2 << 30
 ) -> list[torch.device]:
+    media = _normalize_device(media)
     chosen = []
     for index in range(min(world, current_omni_platform.get_device_count())):
         device = torch.device(current_omni_platform.device_type, index)
@@ -156,7 +178,7 @@ def replica_devices(
 
 class GraphTiles:
     def __init__(self, model, device: torch.device, copies: int) -> None:
-        self.model, self.device, self.copies = model, device, copies
+        self.model, self.device, self.copies = model, _normalize_device(device), copies
         self.tile = _Tile(model.post_quant_conv, model.decoder)
         self.graphs: dict[tuple[int, ...], list[SimpleNamespace]] = {}
         self.replicas: list[SimpleNamespace] = []
@@ -373,6 +395,8 @@ class resident_for_capture:
         if not self._blocks or not self._hooks:
             return self
         self._active = True
+        for hook in self._hooks:
+            hook.restore_next_block()
         for block in self._blocks:
             remove_block_hook(block)
             block.to(self.device)
@@ -428,9 +452,28 @@ def install_tile_parallel(
             width, model.tile_sample_min_width, model.tile_sample_min_overlap_width
         )
         entries = [(i, j) for i in range(len(y_indices)) for j in range(len(x_indices))]
+        if len(entries) < world:
+            if rank != 0:
+                return None
+            rows = [
+                [
+                    model.decoder(
+                        model.post_quant_conv(
+                            z[
+                                ...,
+                                y_indices[i] // ratio : y_indices[i] // ratio + y_lengths[i] // ratio,
+                                x_indices[j] // ratio : x_indices[j] // ratio + x_lengths[j] // ratio,
+                            ]
+                        )
+                    )
+                    for j in range(len(x_indices))
+                ]
+                for i in range(len(y_indices))
+            ]
+            counters["calls"] += 1
+            counters["tiles"] += len(entries)
+            return model._stitch_tiles(rows, y_overlaps, x_overlaps)
         mine = entries[rank::world]
-        if not mine:
-            raise RuntimeError("tile-parallel decode assigned no tile to this rank")
 
         decoded_local = []
         for i, j in mine:
@@ -453,7 +496,8 @@ def install_tile_parallel(
             gathered[0] = packed
             pending = []
             for source in range(1, world):
-                work = dist.irecv(gathered[source], src=source, group=comm)
+                global_src = dist.get_global_rank(comm, source) if comm is not None else source
+                work = dist.irecv(gathered[source], src=global_src, group=comm)
                 if work is not None:
                     pending.append(work)
             for work in pending:
@@ -470,7 +514,8 @@ def install_tile_parallel(
                     decoded[(i, j)] = gathered[source][slot][..., : y_lengths[i], : x_lengths[j]]
             rows = [[decoded[(i, j)] for j in range(len(x_indices))] for i in range(len(y_indices))]
             return model._stitch_tiles(rows, y_overlaps, x_overlaps)
-        work = dist.isend(packed, dst=0, group=comm)
+        global_dst = dist.get_global_rank(comm, 0) if comm is not None else 0
+        work = dist.isend(packed, dst=global_dst, group=comm)
         if work is not None:
             work.wait()
         return None

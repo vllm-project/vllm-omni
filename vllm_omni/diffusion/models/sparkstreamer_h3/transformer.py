@@ -784,7 +784,8 @@ class SparkARTransformer(MiniMaxH3DiTModel):
         if count <= 0:
             return 0
 
-        device = next(self.blocks[0].attn.qkv_proj.parameters()).device
+        params = list(self.blocks[0].attn.qkv_proj.parameters())
+        device = next((p.device for p in params if not hasattr(p, "numel") or p.numel()), params[0].device)
         if device.type != "cuda":
             raise ValueError("SparkStreamer block offload requires CUDA-resident weights")
         if count > len(self.blocks):
@@ -822,7 +823,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
                 retention = BoundedAllocatorCache(device, min_free_fraction=min_free) if min_free > 0 else None
                 wrapper = ProfiledStager(staged_parts[index], device, cache_retention=retention)
                 block.register_forward_pre_hook(lambda m, a, _w=wrapper: _w.pre_forward(m))
-                block.register_forward_hook(lambda m, a, o, _w=wrapper: _w.post_forward(m))
+                block.register_forward_hook(lambda m, a, o, _w=wrapper: _w.post_forward(m), always_call=True)
                 wrappers.append(wrapper)
             self._block_profilers = wrappers
             return len(blocks)
@@ -843,7 +844,7 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             stager = PinnedModuleStager(staged_parts[index], device, cache_retention=retention)
             pre_forward, post_forward = hooks(stager)
             block.register_forward_pre_hook(pre_forward)
-            block.register_forward_hook(post_forward)
+            block.register_forward_hook(post_forward, always_call=True)
         return len(blocks)
 
     def optional_rola_parameter_names(self) -> set[str]:

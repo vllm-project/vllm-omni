@@ -1046,7 +1046,14 @@ class MiniMaxH3DiTModel(nn.Module):
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
-            if quant_config is not None:
+            quantizes_prefix = getattr(quant_config, "quantizes_prefix", None)
+            quantizes_adaln = quant_config is not None and (
+                not callable(quantizes_prefix)
+                or bool(
+                    quantizes_prefix("blocks.0.adaln_proj.linear") or quantizes_prefix("final_layer.adaln_proj.linear")
+                )
+            )
+            if quantizes_adaln:
                 raise ValueError("MiniMax H3 AdaLN offload requires unquantized BF16 weights")
             parallel = od_config.parallel_config
             hwr_mode = getattr(od_config, "host_weight_runtime_mode", "disabled")

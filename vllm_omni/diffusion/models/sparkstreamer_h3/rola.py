@@ -359,7 +359,7 @@ def dispatch_sparse_attention(
             f"{query.dtype}, head_dim={query.shape[-1]}, provider={config.provider}); "
             "refusing to fall back to dense"
         )
-    if config.provider == "triton" and not query.is_cuda:
+    if config.provider == "triton":
         _provider_calls[f"{config.fallback}_fallback"] += 1
         if config.fallback == "torch":
             return _torch_block_sparse(query, key, value, block_map, block_size=config.block_size)

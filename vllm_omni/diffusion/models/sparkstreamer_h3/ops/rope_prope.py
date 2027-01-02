@@ -183,7 +183,15 @@ def _gate_fusion(
 
 def fused_gate(sparse, lowrank, logits, bias, head_offset):
     b, h, n, d = sparse.shape
-    out = torch.empty_like(sparse)
+    if d != 128:
+        raise ValueError(f"fused_gate expects head_dim=128, got {d}")
+    if sparse.stride(-1) != 1:
+        sparse = sparse.contiguous()
+    if lowrank.stride(-1) != 1:
+        lowrank = lowrank.contiguous()
+    logits = logits.contiguous()
+    bias = bias.contiguous()
+    out = torch.empty((b, h, n, d), device=sparse.device, dtype=sparse.dtype)
     _gate_fusion[(n, b * h)](
         sparse,
         lowrank,

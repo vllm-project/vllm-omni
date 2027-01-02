@@ -388,12 +388,22 @@ def _row_absmax_kernel(X, OUT, M, K, BOUND: tl.constexpr, BM: tl.constexpr, BK: 
     tl.store(OUT + rm, amax, mask=mm)
 
 
+def _is_nvidia_cuda(device: torch.device | None = None) -> bool:
+    if getattr(torch.version, "hip", None) is not None:
+        return False
+    if device is not None:
+        return device.type == "cuda"
+    return torch.cuda.is_available()
+
+
 def native_supported(device: torch.device | None = None) -> bool:
+    if not _is_nvidia_cuda(device):
+        return False
     return torch.cuda.get_device_capability(device)[0] >= 10
 
 
 def fp8_hopper_supported(device: torch.device | None = None) -> bool:
-    if device is not None and device.type != "cuda":
+    if not _is_nvidia_cuda(device):
         return False
     return (8, 9) <= torch.cuda.get_device_capability(device) < (10, 0)
 
@@ -481,7 +491,7 @@ def _fp8_per_token_quant_kernel(X, OUT, SCALE, M, K, BM: tl.constexpr, BK: tl.co
 def quantize_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     x = x.contiguous()
     m, k = x.shape
-    if x.is_cuda and torch.cuda.get_device_capability(x.device) >= (8, 9):
+    if _is_nvidia_cuda(x.device) and torch.cuda.get_device_capability(x.device) >= (8, 9):
         out = torch.empty((m, k), device=x.device, dtype=torch.float8_e4m3fn)
         scale = torch.empty((m, 1), device=x.device, dtype=torch.float32)
         if k <= 8192:
@@ -685,10 +695,11 @@ def _select_backend(device: torch.device, gemm_backend: str | None = None) -> st
         )
     if choice not in _GEMM_BACKENDS:
         raise ValueError(f"sparkstreamer_qat_gemm={choice!r}; expected one of {_GEMM_BACKENDS}")
-    if device.type != "cuda":
-        raise ValueError("packed QAT GEMM needs a CUDA device; there is no CPU backend")
+    if not _is_nvidia_cuda(device):
+        raise ValueError("packed QAT GEMM needs an NVIDIA CUDA device; there is no CPU or ROCm backend")
 
-    major = torch.cuda.get_device_capability(device)[0]
+    capability = torch.cuda.get_device_capability(device)
+    major = capability[0]
     if choice == "auto":
         if major >= 10:
             return "native"
@@ -700,7 +711,7 @@ def _select_backend(device: torch.device, gemm_backend: str | None = None) -> st
         )
     if choice == "native" and major < 10:
         raise ValueError(f"sparkstreamer_qat_gemm='native' requires SM100 or newer, got sm_{major}")
-    if choice == "fp8" and not fp8_hopper_supported(device):
+    if choice == "fp8" and capability < (8, 9):
         raise ValueError(f"sparkstreamer_qat_gemm='fp8' needs an FP8 tensor core (sm_89+); this card is sm_{major}.")
     return choice
 
@@ -834,8 +845,12 @@ class _QATPackedLinearMethod(LinearMethodBase):
         _add("weight_codes", (out_per_partition, k // self.codes_per_element), torch.uint8)
         _add("weight_scales", (out_per_partition, k // self.block), torch.uint8)
 
+    def __init__(self, gemm_backend: str | None = None) -> None:
+        super().__init__()
+        self.gemm_backend = gemm_backend
+
     def process_weights_after_loading(self, layer: Module) -> None:
-        layer._qat_backend = _select_backend(layer.weight_codes.device)
+        layer._qat_backend = _select_backend(layer.weight_codes.device, gemm_backend=self.gemm_backend)
         if layer._qat_backend == "fp8" and isinstance(self, QATNVFP4LinearMethod):
             raise ValueError(
                 "NVFP4 codes cannot run on the SM90 FP8 path: re-export the checkpoint "
@@ -845,7 +860,7 @@ class _QATPackedLinearMethod(LinearMethodBase):
         layer.__dict__.pop("_qat_weight_cache", None)
 
     def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None):
-        backend = getattr(layer, "_qat_backend", None) or _select_backend(x.device)
+        backend = getattr(layer, "_qat_backend", None) or _select_backend(x.device, gemm_backend=self.gemm_backend)
         out = self._kernel_apply(layer, x.reshape(-1, x.shape[-1]), backend=backend)
         out = out.reshape(*x.shape[:-1], out.shape[-1])
         return out if bias is None else out + bias.to(out.dtype)
@@ -964,6 +979,7 @@ class QATMixedConfig(QuantizationConfig):
         bad = {k: v for k, v in self.layer_formats.items() if v not in _FORMAT_METHODS}
         if bad:
             raise ValueError(f"unknown layer format(s) {bad}; expected {sorted(_FORMAT_METHODS)}")
+        self.gemm_backend = gemm_backend
         if gemm_backend is not None:
             set_qat_gemm_backend(gemm_backend)
 
@@ -1009,7 +1025,12 @@ class QATMixedConfig(QuantizationConfig):
         if not isinstance(layer, LinearBase):
             return None
         fmt = self._format_for(prefix)
-        return UnquantizedLinearMethod() if fmt is None else _FORMAT_METHODS[fmt]()
+        if fmt is None:
+            return UnquantizedLinearMethod()
+        method_cls = _FORMAT_METHODS[fmt]
+        if issubclass(method_cls, _QATPackedLinearMethod):
+            return method_cls(gemm_backend=self.gemm_backend)
+        return method_cls()
 
 
 class QATNoOpConfig(QuantizationConfig):
@@ -1095,10 +1116,11 @@ def quantize_projection(
     layer.orig_dtype = torch.bfloat16
     layer.quant_method = method
     method.process_weights_after_loading(layer)
+    layer._already_called_process_weights_after_loading = True
 
     layer._packed_weight_shape = (out_features, in_features)
     if not keep_bf16:
-        layer.weight = nn.Parameter(torch.empty(0, dtype=torch.bfloat16), requires_grad=False)
+        layer.weight = nn.Parameter(torch.empty(0, dtype=torch.bfloat16, device=source.device), requires_grad=False)
 
 
 _QUANTIZATION_REGISTERED: bool = False
@@ -1472,6 +1494,11 @@ def install_merged_fake_quant(
     if pack:
         if not merged_any:
             raise ValueError(f"{targets}: nothing was merged")
+        if config.activation_format != config.weight_format:
+            raise ValueError(
+                f"{targets}: sparkstreamer_qat_pack='kernels' requires matching weight/activation format "
+                f"(got weight={config.weight_format!r}, activation={config.activation_format!r})"
+            )
         amax = _tp_max(_amax(weight.data), tp_size) if config.weight_format == "nvfp4" else None
         quantize_projection(module, config.weight_format, keep_bf16=False, weight_amax=amax)
     elif config.activation_format is not None:
