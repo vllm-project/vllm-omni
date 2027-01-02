@@ -37,6 +37,39 @@ quality override or use `quality="lossless"`. Requests selecting Cache-DiT are
 rejected before changing its runtime hooks. Existing non-strategy behavior is
 preserved.
 
+## Ascend image-only spatial selection
+
+The [image pipeline option](../../user_guide/diffusion/minimax_h3_image_npu.md#experimental-spatial-block-sparse-attention)
+is an opt-in approximation for the legacy eager path. A selected strategy or
+attention schedule retains ownership of execution. The option does not
+register a new shared attention provider or modify FastH3 video routing.
+
+The 128×128 image token grid corresponds to a 4096×4096 generation canvas
+after applying `min_generation_area` and before resizing the decoded image.
+For a text prefix followed by one such grid, the image pipeline
+prepares one request-local permutation and its inverse. Only main DiT blocks
+receive the plan. With `npu_h3_image_spatial_last_steps=N`, only the final
+N denoising steps receive it. Earlier steps keep the original dispatch and
+raster order. A scalar keep fraction without a step limit
+applies to all eligible steps. Alternatively, disjoint spatial rules select
+zero-based PDD steps and main DiT block indices. The pipeline expands rules
+once at initialization. The main block loop only forwards a plan where the
+rounded budget selects fewer than all blocks. Unselected calls stay on the
+original path. A strategy or backend schedule still takes precedence.
+After RoPE, the eligible local FLASH_ATTN path gathers valid
+Q/K/V rows in 8×16 tile order. The end of the last tile fills a partial prefix
+block. Per-head dot products of 128-row Q/K means rank key blocks at each
+selected layer and step. The last mean uses the actual row count. Text blocks have
+dense query rows and protected key columns. Image queries keep their diagonal
+and select a rounded budget including protected keys. With neighbor protection
+enabled, the pipeline builds one 3×3 adjacency mask per request. It does not
+wrap at row boundaries or replace the fully protected text prefix. The operator receives
+a binary mask and unpadded TND rows. Its output returns to raster order with
+zero suffix padding before projection.
+
+The CPU and single-A3 contracts are in
+`tests/diffusion/models/minimax_h3/test_minimax_h3_image_spatial_bsa.py`.
+
 ## Validation
 
 ```bash

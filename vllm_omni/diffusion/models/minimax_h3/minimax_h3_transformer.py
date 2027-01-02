@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .attention.image_spatial_bsa import ImageSpatialBSA
     from .startup_lora import MiniMaxH3StartupLoRA
 
 logger = init_logger(__name__)
@@ -1813,6 +1814,7 @@ class MiniMaxH3DiTModel(nn.Module):
         endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
+        image_spatial_bsa: ImageSpatialBSA | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -2162,6 +2164,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **(image_spatial_bsa.forward_kwargs(block_index) if image_spatial_bsa is not None else {}),
                 **({"input_exchange": exchange} if exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
