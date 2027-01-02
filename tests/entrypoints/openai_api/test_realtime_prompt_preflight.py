@@ -2215,7 +2215,8 @@ async def test_item_truncate_while_finalization_waits_for_announcement_is_applie
     async def generate(**kwargs):
         generate_started.set()
         await release_generate.wait()
-        for output in ():
+        outputs: list[Any] = []
+        for output in outputs:
             yield output
 
     connection.engine.generate = generate
