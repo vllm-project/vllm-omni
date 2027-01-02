@@ -80,7 +80,18 @@ class HiggsAudioRVQ(nn.Module):
         return result
 
 
-@torch.jit.script
+def _script_if_available(fn):
+    """Script ``fn`` when TorchScript is available, else return it unchanged.
+
+    PyTorch 2.16 removed ``torch.jit.script``; decorating at import time
+    must not make the module unimportable there. Older versions keep the
+    scripted fast path.
+    """
+    script = getattr(getattr(torch, "jit", None), "script", None)
+    return script(fn) if script is not None else fn
+
+
+@_script_if_available
 def _snake(x: torch.Tensor, alpha: torch.Tensor) -> torch.Tensor:
     shape = x.shape
     x = x.reshape(shape[0], shape[1], -1)
