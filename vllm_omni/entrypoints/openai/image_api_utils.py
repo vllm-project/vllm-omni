@@ -79,13 +79,13 @@ def encode_image_base64(image: PIL.Image.Image, *, output_compression: int | Non
     """Encode a generated image as a base64 PNG for a Chat response."""
     compress_level = _png_compress_level(output_compression) if output_compression is not None else None
     if compress_level == 0 and image.mode in _UNCOMPRESSED_PNG_MODES and not image.info:
-        return base64.b64encode(encode_png_uncompressed(image)).decode("utf-8")
+        return base64.b64encode_as_string(encode_png_uncompressed(image))
 
     # Pillow handles palette images and ancillary chunks such as tRNS and iCCP.
     save_kwargs = {} if compress_level is None else {"compress_level": compress_level}
     with io.BytesIO() as buffer:
         image.save(buffer, format="PNG", **save_kwargs)
-        return base64.b64encode(buffer.getbuffer()).decode("utf-8")
+        return base64.b64encode_as_string(buffer.getbuffer())
 
 
 def prepare_image_for_output_format(image: PIL.Image.Image, format: str) -> PIL.Image.Image:
@@ -130,7 +130,7 @@ def encode_image_base64_with_compression(
     image: PIL.Image.Image, format: str = "png", output_compression: int = 100
 ) -> str:
     """Encode a PIL image as base64 with the requested format and compression."""
-    return base64.b64encode(encode_image_with_compression(image, format, output_compression)).decode("utf-8")
+    return base64.b64encode_as_string(encode_image_with_compression(image, format, output_compression))
 
 
 # PIL mode -> (PNG color type, channels) for 8-bit images.

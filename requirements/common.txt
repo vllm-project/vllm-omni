@@ -42,6 +42,7 @@ msgspec>=0.21.1
 psutil>=5.9.0
 pydantic>=2.12.0
 pydantic-settings>=2.0.0
+pybase64>=1.1.0
 # Required for GGUF-quantized diffusion model loading (gguf_adapters). The CI
 # base image does not ship it, so declare it explicitly. The loader also guards
 # this import so a missing gguf no longer breaks all diffusion model loading.
