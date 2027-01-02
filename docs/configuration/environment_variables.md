@@ -98,6 +98,7 @@ environment variables.
 | `VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT` | Float seconds; default `600` | Diffusion engine async-output wait in `step_streaming`; resolved per call on the request path, not at import | Environment-only setting. A non-float or `<=0` value warns once and uses the default. | Experimental |
 | `VLLM_OMNI_CODE2WAV_WATCHDOG_TIMEOUT_S` | Positive finite seconds; unset or `<=0` disables | MiniCPM-o 4.5 Code2Wav stage; read when each Code2Wav model instance initializes | Reports the current phase, bounded request details, and the blocked owner-thread Python stack once per operation without interrupting it. Invalid or non-finite values raise `ValueError` at model startup. | Diagnostic |
 | `VLLM_OMNI_COSMOS3_MULTIVIEW_BACKEND` | `maskless` or `triton`; default: `maskless` with vLLM-bundled FA4/FA3/FA2, `triton` without FlashAttention | Cosmos3-Nano-Transfer-Auto pipeline at load time | Pins the multiview attention kernel strategy; both implement the same visibility rules. Unknown values, including the removed `fa4` strategy, fail at load. | Experimental |
+| `VLLM_OMNI_DIFFUSION_REUSE_PINNED_D2H` | `1` enables; default `0` (off) | Diffusion worker async D2H staging in `vllm_omni/diffusion/ipc.py`; read on each non-CPU D2H transfer | Only the exact value `1` enables reusing a single thread-local pinned host staging buffer (capped at `256 MiB`) across consecutive D2H transfers instead of allocating and freeing a fresh pinned buffer per output. Payloads above `256 MiB` bypass the cache; pinned allocation OOM releases any cached buffer on the calling thread and falls back to pageable memory. Callers can reclaim the calling thread's buffer early via `release_pinned_d2h_buffer()`, which the diffusion async output thread invokes automatically on exit. | Experimental performance control |
 | `VLLM_OMNI_DISABLE_VAE_NPU_GRAPH` | `0`/`1`-style truthy string; default `0` (graph on) | VoxCPM2 AudioVAE NPUGraph runner on NPU; read lazily at the first VAE decode per model instance | Truthy spellings (`1`/`true`/`yes`/`on`, case-insensitive, surrounding whitespace ignored) disable the AudioVAE NPUGraph so VAE decode runs eager. After a failed graph capture the runner refuses further in-process replay, so the intended use is: disable with this switch and **restart the stage process** — an in-process re-enable is not possible once a capture has failed. Anything other than a truthy spelling leaves the graph on. | Operational escape hatch |
 | `VLLM_OMNI_DISABLE_VOXCPM2_NPU_PATCH` | `0`/`1`-style truthy string; default `0` (patch on) | VoxCPM2 LocDiT NPUGraph patch installation and per-model setup | Read at talker construction and at each per-model graph setup. Truthy spellings (`1`/`true`/`yes`/`on`, case-insensitive, surrounding whitespace ignored) disable the NPU patch so the LocDiT estimator runs eager; anything else leaves the patch on. Intended as the post-capture-failure escape hatch: a failed capture makes the runner refuse further in-process replay, so disable and restart the stage process. | Operational escape hatch |
 | `VLLM_OMNI_ENABLE_RUN_ENDPOINT` | `1` to enable; default off | Read when the server initializes its endpoints | Indicates that `POST /v1/run` should be enabled for independent stage execution; this should only be used by trusted callers. | Experimental |
@@ -151,6 +152,7 @@ settings.
 
 | Name | Type and default | Applies to and read time | Precedence and invalid values | Lifecycle |
 | --- | --- | --- | --- | --- |
+| `VLLM_OMNI_EVICT_SHARD_CACHE` | Boolean: `1` or `true` (case-insensitive); default false | `DiffusersPipelineLoader` safetensors loading on POSIX platforms when `safetensors_load_strategy` is unset or `"lazy"`; read when constructing the weight iterator | Environment-only. Forces serial shard loading (disabling multi-threaded safetensors loading) and issues a best-effort advisory OS page-cache release (`POSIX_FADV_DONTNEED`) after closing each shard; trades longer serial load time for lower peak OS file page cache and does not free live CPU tensor allocations. No-op when `os.posix_fadvise` is unavailable or when an explicit strategy other than `"lazy"` (e.g., `"eager"`, `"prefetch"`, `"torchao"`) is configured. | Experimental performance control |
 | `VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS` | Non-negative integer; unset or empty means each consumer's own default (Boogu-Image: `2048`; MammothModa2: `0`; Qwen-Image: `2048`; Z-Image: `0`) | Token gate of the shared `fused_qk_norm_rope` op: a rotary table is packed for the fused kernel only when it spans at least this many positions (`B*S` per stream; for Qwen-Image's joint text/image launch the combined `B*(S_txt+S_img)`); read at forward time | Environment-only. `0` = always fuse; a very large value disables the fused path. Any other value raises `ValueError` on the first forward. The crossover is host-dependent; re-benchmark before overriding. | Experimental performance control |
 | `VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS` | Boolean: `1` or `true` (case-insensitive); default false | ROCm only: the shared diffusion `RMSNorm` and `SiluAndMul` run in PyTorch instead of vLLM's precompiled kernels; read at each forward | Environment-only. Any other value means false. Set it only when the installed vLLM lacks kernels for the GPU arch (`hipErrorInvalidImage`); it applies to every diffusion model in the process. | Compatibility escape hatch |
 | `VLLM_OMNI_SKIP_NVFP4_NAN_CLAMP` | Boolean truthy spellings: `1`, `true`, `yes`, `on`; default false | ModelOpt NVFP4 compatibility patch; read when `vllm_omni.patch` imports | Environment-only escape hatch. Any other value means false. Set only to diagnose the upstream NaN-scale issue. | Diagnostic and temporary |
@@ -230,9 +232,9 @@ ownership of their variables. Common groups include:
 - accelerator libraries such as NCCL, FlashInfer, MindIE, MORI, and quack.
 
 Consult the owning project's documentation for accepted values and support.
-`HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, and `OPENAI_API_KEY` are explicitly marked
-for redaction in the reviewed inventory. Never print their values in environment
-collection, examples, bug reports, or logs.
+The inventory marks `HF_TOKEN`, `HUGGINGFACE_HUB_TOKEN`, `OPENAI_API_KEY`,
+`VLLM_API_KEY`, and `FDB_EXAMINER_API_KEY` for redaction. Never print their
+values in environment collection, examples, bug reports, or logs.
 
 ## Model-specific variables
 
@@ -278,7 +280,7 @@ typed configuration field takes precedence.
 
 ## Benchmark and internal variables
 
-The reviewed inventory marks 20 benchmark variables as transitional while
+The reviewed inventory marks benchmark-specific variables as transitional while
 benchmark configuration moves to CLI/request schemas in
 [issue #5376](https://github.com/vllm-project/vllm-omni/issues/5376). They are not
 part of the serving/runtime contract.

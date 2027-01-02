@@ -7,6 +7,7 @@ from __future__ import annotations
 import gc
 import json
 import weakref
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -16,8 +17,9 @@ from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
-from vllm_omni.diffusion.models.minimax_h3 import image_vae
+from vllm_omni.diffusion.models.minimax_h3 import image_vae, pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
+from vllm_omni.diffusion.models.minimax_h3.adaln_cache import MiniMaxH3RuntimeAdalnCache
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -410,7 +412,7 @@ def test_vae_tiled_honors_assembly_override(monkeypatch, latent_in, gathered):
     assert vae._tiled(x, torch.clone, latent_in=latent_in) is sentinel
 
 
-def test_vae_assembly_after_padded_gather(monkeypatch):
+def test_rank0_only_assembly_reuses_receive_storage(monkeypatch):
     vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
     tiles = torch.randn(15, 1, 3, 1, 32, 32, generator=torch.Generator().manual_seed(17))
     rows = [list(row) for row in tiles.view(3, 5, *tiles.shape[1:])]
@@ -418,12 +420,15 @@ def test_vae_assembly_after_padded_gather(monkeypatch):
     monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
     storage = []
 
-    def all_gather(out, inp, group=None):
-        assert torch.equal(inp, tiles[:8])
-        out[:8] = inp
-        out[8:15] = tiles[8:]
-        out[15] = torch.nan
-        storage.append(out.data_ptr())
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+
+    def receive(ops):
+        (op,) = ops
+        assert op.peer == 1 and op.op is image_vae.dist.irecv
+        op.tensor.copy_(tiles[8:])
+        storage.append(op.tensor.untyped_storage().data_ptr())
+        return [_CompletedReq()]
 
     assemble = image_vae._assemble_grid
 
@@ -431,11 +436,11 @@ def test_vae_assembly_after_padded_gather(monkeypatch):
         assert [grid.data_ptr()] == storage
         return assemble(grid, y_overlap, x_overlap)
 
-    monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", receive)
     monkeypatch.setattr(image_vae, "_assemble_grid", check_grid)
     rank_zero = iter(tiles[:8])
     latent = torch.zeros(1, 24, 1, 4, 6)
-    actual = vae._tiled(latent, lambda _: next(rank_zero), latent_in=True, group=object())
+    actual = vae._tiled(latent, lambda _: next(rank_zero), latent_in=True, group=object(), rank0_only=True)
     assert torch.equal(actual, expected)
 
 
@@ -595,8 +600,8 @@ def test_uint8_output_path_matches_the_released_float_path():
     assert (post(h3i.minimax_h3_quantize_image(pixels), output_type="np") == post(pixels, output_type="np")).all()
 
 
-@pytest.mark.parametrize(("world", "count"), [(4, 121), (4, 6), (3, 7), (4, 3), (2, 15), (2, 16)])
-@pytest.mark.parametrize("batch_size", [1, 3])
+@pytest.mark.parametrize(("world", "count"), [(4, 121), (4, 6), (3, 7), (4, 3), (2, 15), (2, 16), (8, 441)])
+@pytest.mark.parametrize("batch_size", [1, 3, 8])
 def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count, batch_size):
     tiles = [torch.full((1, 2), float(index)) for index in range(count)]
 
@@ -610,16 +615,22 @@ def test_tiles_spread_over_ranks_keep_their_order(monkeypatch, world, count, bat
 
         def all_gather(out, inp, group=None):
             per_rank = inp.shape[0]
-            shards = list(torch.stack(expected).split(per_rank))
-            if len(shards) < world:
-                shards = [torch.stack(expected[peer::world]) for peer in range(world)]
+            shards = [torch.stack(expected[peer::world]) for peer in range(world)]
             assert torch.equal(inp[: len(shards[rank])], shards[rank])
             out.fill_(torch.nan)
             for peer, shard in enumerate(shards):
                 out[peer * per_rank : peer * per_rank + len(shard)] = shard
 
         monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
-        results.append(image_vae._run_tiles(tiles, fn, group=object(), tile_batch_size=batch_size))
+        batches = []
+
+        def decode(batch):
+            batches.append(batch[:, 0].tolist())
+            return fn(batch)
+
+        results.append(image_vae._run_tiles(tiles, decode, group=object(), tile_batch_size=batch_size))
+        indices = list(range(count)) if count < world else list(range(rank, count, world))
+        assert batches == [indices[i : i + batch_size] for i in range(0, len(indices), batch_size)]
     for got in results:
         assert len(got) == count
         assert all(torch.equal(a, b) for a, b in zip(got, expected))
@@ -648,6 +659,360 @@ def test_batched_vae_tiles_sync_oom_before_gather(monkeypatch, rank, count):
     monkeypatch.setattr(image_vae.dist, "all_gather_into_tensor", all_gather)
     with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
         image_vae._run_tiles(tiles, decode, object(), tile_batch_size=8, error_group=error_group)
+
+
+class _CompletedReq:
+    def wait(self) -> None:
+        return None
+
+
+class _FakeP2POp:
+    def __init__(self, op, tensor, peer, group=None):
+        self.op = op
+        self.tensor = tensor
+        self.peer = peer
+        self.group = group
+
+
+def _fail_direct_p2p(*args, **kwargs):
+    pytest.fail("rank0_only gather should use dist.batch_isend_irecv rather than unbatched isend/irecv")
+
+
+@pytest.mark.parametrize(
+    ("world", "count", "batch_size"),
+    [(2, 9, 1), (2, 11, 3), (4, 15, 2), (4, 5, 1), (2, 1, 1), (2, 1, 4), (4, 2, 1), (4, 2, 4), (8, 441, 8)],
+)
+def test_rank0_only_tiles_p2p_gather_matches_single_rank(monkeypatch, world, count, batch_size):
+    tiles = [torch.full((1, 2), float(index)) for index in range(count)]
+    batches: list[list[list[float]]] = [[] for _ in range(world)]
+
+    def make_fn(rank: int):
+        def fn(x):
+            batches[rank].append(x[:, 0].tolist())
+            return x * 10 + 1
+
+        return fn
+
+    expected = [tile * 10 + 1 for tile in tiles]
+    # Simulate non-zero ranks sending chunks into per-peer queues, then rank 0 receiving them.
+    in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
+
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
+    monkeypatch.setattr(
+        image_vae.dist,
+        "all_gather_into_tensor",
+        lambda *args, **kwargs: pytest.fail("rank0_only must not call all_gather_into_tensor"),
+    )
+
+    for rank in range(1, world):
+        monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
+
+        def peer_batch(ops, rank=rank):
+            assert len(ops) == 1
+            op = ops[0]
+            assert op.op is image_vae.dist.isend and op.peer == 0
+            in_flight[rank].append(op.tensor.clone())
+            return [_CompletedReq()]
+
+        monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", peer_batch)
+        out = image_vae._run_tiles(tiles, make_fn(rank), group=object(), tile_batch_size=batch_size, rank0_only=True)
+        assert out is None
+        if rank >= count:
+            assert not batches[rank]
+            assert not in_flight[rank]
+        else:
+            assert len(in_flight[rank]) == 1
+
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
+    rank0_batch_calls = 0
+
+    def rank0_batch(ops):
+        nonlocal rank0_batch_calls
+        rank0_batch_calls += 1
+        assert len(ops) == min(world - 1, count - 1)
+        reqs = []
+        for op in ops:
+            assert op.op is image_vae.dist.irecv
+            assert op.peer < count, f"Rank 0 must not post irecv for empty peer {op.peer}"
+            sent = in_flight[op.peer].pop(0)
+            assert op.tensor.shape == sent.shape
+            op.tensor.copy_(sent)
+            reqs.append(_CompletedReq())
+        return reqs
+
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", rank0_batch)
+    got = image_vae._run_tiles(tiles, make_fn(0), group=object(), tile_batch_size=batch_size, rank0_only=True)
+    assert got is not None and len(got) == count
+    assert rank0_batch_calls == (1 if count > 1 else 0)
+    assert all(torch.equal(a, b) for a, b in zip(got, expected))
+    assert all(not chunks for chunks in in_flight.values())
+    for rank, shard in enumerate(torch.tensor_split(torch.arange(count), world)):
+        assert batches[rank] == [batch.tolist() for batch in shard.split(batch_size) if batch.numel()]
+
+
+@pytest.mark.parametrize("tile_batch_size", [1, 4])
+@pytest.mark.parametrize("inject_oom", [False, True])
+def test_rank0_only_fewer_tiles_than_world_with_error_group(monkeypatch, tile_batch_size, inject_oom):
+    world, count = 4, 2
+    tiles = [torch.full((1, 2), float(index)) for index in range(count)]
+    error_group = object()
+    expected = [tile * 5 + 2 for tile in tiles]
+    in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
+    barrier_ranks: list[int] = []
+
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
+    monkeypatch.setattr(
+        image_vae.dist,
+        "all_gather_into_tensor",
+        lambda *args, **kwargs: pytest.fail("rank0_only must not call all_gather_into_tensor"),
+    )
+
+    for rank in range(world - 1, -1, -1):
+        monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
+
+        def decode(batch, rank=rank):
+            assert rank < count, f"Empty peer rank {rank} must not decode"
+            if inject_oom and rank == 0:
+                raise torch.OutOfMemoryError("CUDA memory exhausted")
+            return batch * 5 + 2
+
+        def all_reduce(status, op, group, rank=rank):
+            assert group is error_group
+            barrier_ranks.append(rank)
+            if inject_oom:
+                assert status.item() == (1 if rank == 0 else 0)
+                status.fill_(1)
+            else:
+                assert status.item() == 0
+
+        def batch_p2p(ops, rank=rank):
+            assert not inject_oom
+            reqs = []
+            for op in ops:
+                if rank == 0:
+                    assert op.op is image_vae.dist.irecv and op.peer < count
+                    sent = in_flight[op.peer].pop(0)
+                    op.tensor.copy_(sent)
+                else:
+                    assert op.op is image_vae.dist.isend and rank < count and op.peer == 0
+                    in_flight[rank].append(op.tensor.clone())
+                reqs.append(_CompletedReq())
+            return reqs
+
+        monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+        monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", batch_p2p)
+        if inject_oom:
+            with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
+                image_vae._run_tiles(
+                    tiles,
+                    decode,
+                    group=object(),
+                    tile_batch_size=tile_batch_size,
+                    error_group=error_group,
+                    rank0_only=True,
+                )
+        else:
+            out = image_vae._run_tiles(
+                tiles,
+                decode,
+                group=object(),
+                tile_batch_size=tile_batch_size,
+                error_group=error_group,
+                rank0_only=True,
+            )
+            if rank == 0:
+                assert out is not None and len(out) == count
+                assert all(torch.equal(a, b) for a, b in zip(out, expected))
+            else:
+                assert out is None
+
+    assert sorted(barrier_ranks) == list(range(world))
+    assert all(not chunks for chunks in in_flight.values())
+
+
+@pytest.mark.parametrize("tile_batch_size", [1, 4])
+@pytest.mark.parametrize(("rank", "count"), [(0, 9), (1, 9)])
+@pytest.mark.parametrize("oom_stage", ["decode", "rank0_recv_buf", "peer_send_buf"])
+def test_rank0_only_tiles_sync_oom_before_p2p(monkeypatch, tile_batch_size, rank, count, oom_stage):
+    tiles = [torch.ones(1, 2) for _ in range(count)]
+    error_group = object()
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, rank))
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+
+    failing_rank = 1 if oom_stage == "peer_send_buf" else 0
+    decode_calls = 0
+
+    def decode(batch):
+        nonlocal decode_calls
+        decode_calls += 1
+        if oom_stage == "decode" and rank == failing_rank:
+            raise torch.OutOfMemoryError("CUDA memory exhausted")
+        return batch
+
+    if oom_stage == "rank0_recv_buf" and rank == 0:
+        orig_new_empty = torch.Tensor.new_empty
+
+        def fail_new_empty(self, size, *args, **kwargs):
+            if tuple(size) == (count, 1, 2):
+                raise torch.OutOfMemoryError("CUDA memory exhausted during rank-0 gather buffer allocation")
+            return orig_new_empty(self, size, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "new_empty", fail_new_empty)
+
+    if oom_stage == "peer_send_buf" and rank == 1:
+        orig_stack = torch.stack
+
+        def fail_stack(tensors, *args, **kwargs):
+            if "out" not in kwargs:
+                raise torch.OutOfMemoryError("CUDA memory exhausted during peer send buffer allocation")
+            return orig_stack(tensors, *args, **kwargs)
+
+        monkeypatch.setattr(image_vae.torch, "stack", fail_stack)
+
+    def all_reduce(status, op, group):
+        assert group is error_group
+        assert status.item() == (1 if rank == failing_rank else 0)
+        status.fill_(1)
+
+    def fail_p2p(*args, **kwargs):
+        pytest.fail("A rank entered P2P gather after a peer ran out of memory")
+
+    monkeypatch.setattr(image_vae.dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(image_vae.dist, "P2POp", fail_p2p)
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", fail_p2p)
+    monkeypatch.setattr(image_vae.dist, "isend", fail_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", fail_p2p)
+    with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 image VAE tiles failed"):
+        image_vae._run_tiles(
+            tiles, decode, object(), tile_batch_size=tile_batch_size, error_group=error_group, rank0_only=True
+        )
+    if oom_stage != "decode":
+        assert decode_calls > 0
+
+
+def test_decode_latent_rank0_only_returns_none_on_non_rank0(monkeypatch):
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    latent = torch.randn((1, 24, 1, 4, 4), dtype=torch.float32)
+
+    ref_pixels = vae.decode_latent(latent, group=None, rank0_only=False)
+    assert ref_pixels is not None
+
+    in_flight: list[torch.Tensor] = []
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "broadcast", lambda tensor, src, group=None: None)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
+
+    def peer_batch(ops):
+        assert len(ops) == 1 and ops[0].op is image_vae.dist.isend and ops[0].peer == 0
+        in_flight.append(ops[0].tensor.clone())
+        return [_CompletedReq()]
+
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", peer_batch)
+
+    # Non-rank0 sends its tiles and skips assembly/postprocess.
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 1))
+    orig_assemble = image_vae._assemble_tiles
+    monkeypatch.setattr(
+        image_vae,
+        "_assemble_tiles",
+        lambda *args, **kwargs: pytest.fail("Non-rank0 must skip tile assembly under rank0_only=True"),
+    )
+    out_r1 = vae.decode_latent(latent, group=object(), rank0_only=True)
+    assert out_r1 is None
+    assert len(in_flight) == 1
+
+    # Rank 0 receives peer tiles and produces bit-identical pixels to single-rank decode.
+    monkeypatch.setattr(image_vae, "_assemble_tiles", orig_assemble)
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (2, 0))
+
+    def rank0_batch(ops):
+        assert len(ops) == 1 and ops[0].op is image_vae.dist.irecv
+        sent = in_flight.pop(0)
+        assert ops[0].tensor.shape == sent.shape
+        ops[0].tensor.copy_(sent)
+        return [_CompletedReq()]
+
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", rank0_batch)
+    out_r0 = vae.decode_latent(latent, group=object(), rank0_only=True)
+    assert out_r0 is not None
+    assert torch.equal(out_r0, ref_pixels)
+    assert not in_flight
+
+
+@pytest.mark.parametrize("decoder_tiling", [True, False])
+def test_decode_latent_rank0_only_returns_none_when_fewer_tiles_than_world_or_untiled(monkeypatch, decoder_tiling):
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    vae.decoder_tiling = decoder_tiling
+    # 4x4 latent produces fewer than 8 tiles under _tiny_vae_config() when tiled.
+    latent = torch.randn((1, 24, 1, 4, 4), dtype=torch.float32)
+
+    ref_pixels = vae.decode_latent(latent, group=None, rank0_only=False)
+    assert ref_pixels is not None
+
+    world = 8 if decoder_tiling else 2
+    in_flight: dict[int, list[torch.Tensor]] = {peer: [] for peer in range(1, world)}
+    monkeypatch.setattr(image_vae.dist, "get_global_rank", lambda group, r: r)
+    monkeypatch.setattr(image_vae.dist, "broadcast", lambda tensor, src, group=None: None)
+    monkeypatch.setattr(image_vae.dist, "P2POp", _FakeP2POp)
+    monkeypatch.setattr(image_vae.dist, "isend", _fail_direct_p2p)
+    monkeypatch.setattr(image_vae.dist, "irecv", _fail_direct_p2p)
+    orig_assemble = image_vae._assemble_tiles
+    monkeypatch.setattr(
+        image_vae,
+        "_assemble_tiles",
+        lambda *args, **kwargs: pytest.fail("Non-rank0 must skip tile assembly under rank0_only=True"),
+    )
+    if not decoder_tiling:
+        orig_decode_tile = vae._decode_tile
+        monkeypatch.setattr(
+            vae,
+            "_decode_tile",
+            lambda *args, **kwargs: pytest.fail("Non-rank0 must skip untiled decode under rank0_only=True"),
+        )
+
+    for rank in range(1, world):
+        monkeypatch.setattr(image_vae, "_group_world", lambda group, rank=rank: (world, rank))
+
+        def peer_batch(ops, rank=rank):
+            assert len(ops) == 1 and ops[0].op is image_vae.dist.isend and ops[0].peer == 0
+            in_flight[rank].append(ops[0].tensor.clone())
+            return [_CompletedReq()]
+
+        monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", peer_batch)
+        assert vae.decode_latent(latent, group=object(), rank0_only=True) is None
+
+    monkeypatch.setattr(image_vae, "_assemble_tiles", orig_assemble)
+    if not decoder_tiling:
+        monkeypatch.setattr(vae, "_decode_tile", orig_decode_tile)
+    monkeypatch.setattr(image_vae, "_group_world", lambda group: (world, 0))
+
+    def rank0_batch(ops):
+        reqs = []
+        for op in ops:
+            assert op.op is image_vae.dist.irecv
+            sent = in_flight[op.peer].pop(0)
+            assert op.tensor.shape == sent.shape
+            op.tensor.copy_(sent)
+            reqs.append(_CompletedReq())
+        return reqs
+
+    monkeypatch.setattr(image_vae.dist, "batch_isend_irecv", rank0_batch)
+    out_r0 = vae.decode_latent(latent, group=object(), rank0_only=True)
+    assert out_r0 is not None
+    assert torch.equal(out_r0, ref_pixels)
+    assert all(not chunks for chunks in in_flight.values())
 
 
 @pytest.mark.parametrize(
@@ -802,10 +1167,198 @@ def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
     assert h3i.MiniMaxH3ImagePipeline._resident_dit_layers_on_device is not None
 
 
+@pytest.fixture
+def tiny_encoder_group(monkeypatch):
+    from transformers import Qwen3VLConfig
+    from vllm.model_executor import parameter as parameter_module
+
+    from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
+
+    config = Qwen3VLConfig(
+        image_token_id=250,
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 256,
+        },
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "depth": 1,
+            "num_heads": 4,
+            "patch_size": 2,
+            "temporal_patch_size": 1,
+            "out_hidden_size": 32,
+            "num_position_embeddings": 16,
+            "spatial_merge_size": 2,
+            "deepstack_visual_indexes": [],
+        },
+    )
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    monkeypatch.setattr(encoder_module, "MINIMAX_H3_QWEN3VL_HIDDEN_DIM", config.text_config.hidden_size)
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    return pipeline_minimax_h3._SingleRankEncoderGroup(rank=0)
+
+
+@dataclass(frozen=True)
+class _EncoderShard:
+    rank_in_group: int
+    world_size: int
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "loader_device", "language_device"),
+    [
+        pytest.param({}, "meta", "meta", id="inherit-device"),
+        pytest.param({}, "cpu", "cpu", id="inherit-cpu"),
+        pytest.param({"enable_layerwise_offload": True}, "meta", "cpu", id="legacy-layer"),
+        pytest.param({"enable_submodule_offload": True}, "meta", "cpu", id="legacy-submodule"),
+        pytest.param({"enable_cpu_offload": True}, "meta", "cpu", id="legacy-module"),
+        pytest.param({"enable_distributed_layerwise_offload": True}, "meta", "cpu", id="legacy-distributed-layer"),
+        pytest.param({"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, "cpu", "meta", id="dit"),
+        pytest.param(
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"resident_layers": 1}},
+                }
+            },
+            "cpu",
+            "meta",
+            id="dit-dlo",
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "module", "components": ["dit"]}}, "cpu", "meta", id="module-dit"
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, "meta", "cpu", id="text"
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}},
+            "meta",
+            "cpu",
+            id="both",
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}},
+            "meta",
+            "cpu",
+            id="module-text",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("rank", "tp_size"), [(0, 1), (1, 2), (1, 1)], ids=["single", "shard", "outside"])
+def test_language_tower_initialization(
+    tmp_path, monkeypatch, tiny_encoder_group, config_kwargs, loader_device, language_device, rank, tp_size
+):
+    index = {
+        "_class_name": "MiniMaxH3ImagePipeline",
+        "_minimax_h3": {"partition": "image", "tasks": ["t2i", "edit"], "pdd_fused_heads": "heads.safetensors"},
+    }
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    parallel = DiffusionParallelConfig(ulysses_degree=2, text_encoder_tp_size=tp_size)
+    config = OmniDiffusionConfig(model=str(tmp_path), parallel_config=parallel, **config_kwargs)
+    transformer = torch.nn.Module()
+    transformer.arch = MiniMaxH3DiTArchConfig(audio_enabled=False)
+    transformer._diffusers_weights = False
+    transformer.adaln_cache = MiniMaxH3RuntimeAdalnCache()
+    transformer.independently_managed_offload_paths = lambda: ()
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", lambda od_config, quant_config, attention_cls: transformer)
+    monkeypatch.setattr(h3i.Qwen2TokenizerFast, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(h3i.Qwen3VLProcessor, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(h3i.MiniMaxH3ImageVAE, "from_pretrained", lambda *args, **kwargs: torch.nn.Module())
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(h3i, "_dit_rank_world", lambda: (None, rank, 2))
+    monkeypatch.setattr(
+        pipeline_minimax_h3,
+        "init_world_group",
+        lambda *, ranks, **kwargs: _EncoderShard(ranks.index(rank), len(ranks)),
+    )
+
+    with torch.device(loader_device):
+        pipeline = h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+    encoder = pipeline.text_encoder
+    assert encoder.device_target.type == "meta"
+    assert encoder.encoder_group.rank_in_group == (rank if rank < tp_size else -1)
+    assert any(source.prefix == "text_encoder." for source in pipeline.weights_sources) == (rank < tp_size)
+    if rank >= tp_size:
+        assert not encoder.is_loaded
+        assert not list(encoder.parameters())
+        return
+    assert encoder.text_model.embed_tokens.weight.shape[0] == 256 // tp_size
+    assert {weight.device.type for weight in encoder.text_model.parameters()} == {language_device}
+    assert {weight.device.type for weight in encoder.vision.parameters()} == {loader_device}
+    inv_freq = encoder.vision.rotary_pos_emb._inv_freq
+    assert inv_freq.dtype == torch.float32
+    assert inv_freq.device.type == "cpu"
+    torch.testing.assert_close(inv_freq, torch.tensor([1.0, 0.01]), rtol=0, atol=0)
+
+
+def test_resident_language_linears_are_processed_in_place(tiny_encoder_group, monkeypatch):
+    from vllm.config import LoadConfig
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    target = torch.device("meta")
+    encoder = h3i.MiniMaxH3Qwen3VLEncoder(
+        "unused", device=target, load_model=True, encoder_group=tiny_encoder_group, text_model_init_device=target
+    )
+    linears = [module for module in encoder.text_model.modules() if isinstance(module, LinearBase)]
+    assert linears
+    processed = []
+    process = UnquantizedLinearMethod.process_weights_after_loading
+
+    def record_device(method, layer):
+        processed.append((layer, layer.weight.device))
+        return process(method, layer)
+
+    monkeypatch.setattr(UnquantizedLinearMethod, "process_weights_after_loading", record_device)
+
+    loader = h3i.DiffusersPipelineLoader(LoadConfig(), od_config=OmniDiffusionConfig())
+    loader._process_weights_after_loading(encoder, torch.device("cpu"))
+    assert processed == [(layer, target) for layer in linears]
+    assert all(layer.weight.device == target for layer in linears)
+
+
+def test_language_tower_init_scope_preserves_cpu_reference_encoding(tiny_encoder_group):
+    from vllm.config import LoadConfig
+
+    cpu = torch.device("cpu")
+    inherited = h3i.MiniMaxH3Qwen3VLEncoder(
+        "unused", device=cpu, load_model=True, encoder_group=tiny_encoder_group
+    ).eval()
+    explicit = h3i.MiniMaxH3Qwen3VLEncoder(
+        "unused", device=cpu, load_model=True, encoder_group=tiny_encoder_group, text_model_init_device=cpu
+    ).eval()
+    generator = torch.Generator().manual_seed(17)
+    with torch.no_grad():
+        for weight in inherited.parameters():
+            weight.copy_(torch.rand(weight.shape, generator=generator) * 0.1)
+    explicit.load_state_dict(inherited.state_dict())
+    loader = h3i.DiffusersPipelineLoader(LoadConfig(), od_config=OmniDiffusionConfig())
+    loader._process_weights_after_loading(inherited, cpu)
+    loader._process_weights_after_loading(explicit, cpu)
+    ids = torch.tensor([10, 250, 11])
+    image = torch.arange(48, dtype=torch.float32).reshape(4, 12) / 48
+    image_grid = torch.tensor([[1, 2, 2]])
+    expected = inherited.encode_ids(ids, pixel_values=image, image_grid_thw=image_grid)
+    actual = explicit.encode_ids(ids, pixel_values=image, image_grid_thw=image_grid)
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     ("config_kwargs", "expected_device"),
     [
-        ({}, "meta"),
+        ({}, None),
         pytest.param({"enable_layerwise_offload": True}, "cpu", id="legacy-layer"),
         pytest.param({"enable_cpu_offload": True}, "cpu", id="legacy-module"),
         pytest.param({"enable_distributed_layerwise_offload": True}, "cpu", id="legacy-distributed-layer"),
@@ -855,7 +1408,7 @@ def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path
     with torch.device("meta"), pytest.raises(EncoderConstructionReachedError):
         h3i.MiniMaxH3ImagePipeline(od_config=config)
 
-    assert text_init_devices == [torch.device("cpu") if expected_device == "cpu" else None]
+    assert text_init_devices == [torch.device(expected_device) if expected_device is not None else None]
     assert target_devices == [torch.device("meta")]
 
 
@@ -966,6 +1519,97 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
 
     assert hidden.shape == (3, 4)
     assert pipe.text_encoder.calls == (["load", "encode", "offload"] if offloaded else ["load", "encode"])
+
+
+class _HookableRecordingEncoder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.calls: list[str] = []
+
+    def load_to_device(self):
+        self.calls.append("load")
+
+    def offload_to_cpu(self):
+        self.calls.append("offload")
+
+    def encode_ids(self, ids, **vision):
+        self.calls.append("encode")
+        return torch.zeros(ids.shape[0], 4, dtype=torch.bfloat16)
+
+    def forward(self, ids, **vision):
+        self.calls.append("forward")
+        return self.encode_ids(ids, **vision)
+
+
+def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
+    from vllm_omni.diffusion.offloader import (
+        OffloadConfig,
+        OffloadStrategy,
+        has_sequential_offload_hook,
+        sequential_backend,
+    )
+    from vllm_omni.diffusion.offloader.sequential_backend import (
+        ModelLevelOffloadBackend,
+        SequentialOffloadHook,
+    )
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.transformer = torch.nn.Linear(2, 2)
+    pipe.text_encoder = _HookableRecordingEncoder()
+    pipe.tokenizer = None
+    pipe._dit_rank = 0
+    pipe.text_encoder_tp_size = 1
+    pipe.device = torch.device("cpu")
+    monkeypatch.setattr(
+        h3i, "minimax_h3_image_presentation", lambda *a, **k: (torch.zeros(5, dtype=torch.long), torch.zeros(5), 3)
+    )
+    monkeypatch.setattr(h3i, "_broadcast_tensor", lambda tensor, **k: tensor)
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: False)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "get_free_memory", lambda: 0)
+
+    backend = ModelLevelOffloadBackend(
+        config=OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=False),
+        device=torch.device("cpu"),
+    )
+    backend.enable(pipe)
+    assert getattr(pipe, "_model_cpu_offload_modules", None) is None
+    assert has_sequential_offload_hook(pipe.text_encoder)
+
+    events = pipe.text_encoder.calls
+    orig_to_cpu = SequentialOffloadHook._to_cpu
+    orig_to_gpu = SequentialOffloadHook._to_gpu
+
+    def _module_name(module: torch.nn.Module) -> str:
+        if module is pipe.transformer:
+            return "transformer"
+        if module is pipe.text_encoder:
+            return "text_encoder"
+        return type(module).__name__
+
+    def _recording_to_cpu(self, module: torch.nn.Module) -> None:
+        events.append(f"evict:{_module_name(module)}")
+        orig_to_cpu(self, module)
+
+    def _recording_to_gpu(self, module: torch.nn.Module) -> None:
+        events.append(f"load_to_device:{_module_name(module)}")
+        orig_to_gpu(self, module)
+
+    monkeypatch.setattr(SequentialOffloadHook, "_to_cpu", _recording_to_cpu)
+    monkeypatch.setattr(SequentialOffloadHook, "_to_gpu", _recording_to_gpu)
+
+    hidden, _ = pipe._encode_text("a prompt", [])
+    assert hidden.shape == (3, 4)
+    assert events == ["evict:transformer", "load_to_device:text_encoder", "forward", "encode"]
+
+    backend.disable()
+    assert not has_sequential_offload_hook(pipe.text_encoder)
+    events.clear()
+    hidden, _ = pipe._encode_text("a prompt", [])
+    assert hidden.shape == (3, 4)
+    assert events == ["load", "encode"]
 
 
 @pytest.mark.parametrize("rank,encoder_tp", [(0, 4), (1, 4), (3, 2)])

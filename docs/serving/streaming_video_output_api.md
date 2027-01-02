@@ -183,12 +183,17 @@ interaction event IDs, pacing fields and output chunk index are reported only
 with the first video. Each video retains its own submitted frame count and
 emitted byte length.
 
-If the first video chunk includes audio, the server creates an AAC track. Every
-later video chunk must then include nonempty audio. An explicit sample rate must
-be a positive integer and must match the track's initial rate; invalid chunks
-are rejected before advancing either media timeline. Omitting a later sample
-rate keeps the track's rate. If no initial rate is provided, the server uses
-24,000 Hz. Audio cannot be added after a video-only MP4 header has been emitted.
+The fMP4 muxer needs the first video frame to determine the stream dimensions.
+If audio samples arrive before that frame, the server sends an `error` event
+and emits no `video.chunk_metadata` for that chunk. A chunk with neither frames
+nor samples still produces zero-frame metadata and an empty binary message.
+
+If the first chunk with video frames includes audio, the server creates an AAC
+track. Every later video chunk must then include nonempty audio. An explicit
+sample rate must be a positive integer and match the track's initial rate.
+The server rejects invalid chunks before advancing either media timeline.
+Omitting a later sample rate keeps the track's rate. The initial rate defaults
+to 24,000 Hz. Audio cannot be added after a video-only MP4 header has been emitted.
 
 The binary frames form one continuous fMP4 stream, rather than independently
 decodable files. In `video.chunk_metadata`, `byte_length` describes the following
@@ -319,6 +324,35 @@ or `script` mode; see the
 ABot-World 0.5 Iris also takes prompt switches, a `skill` modality and text
 action keys; see
 [ABot-World 0.5 Iris](https://github.com/vllm-project/vllm-omni/blob/main/recipes/ACVLab/ABot-World.md#abot-world-05-iris).
+
+Models that register the reference modality (such as Vidu S3 Avatar) accept
+reference-image updates on `event.multi_modal_data.reference` at chunk
+boundaries, using either local `reference_image_paths` (validated against
+`--allowed-local-media-path`) or inline `image_references` entries shaped as
+`[{"image_url": "data:image/png;base64,..."}]` (remote HTTP/HTTPS URLs are
+rejected to keep the control loop non-blocking; passing an empty list clears
+active references). Control messages are capped at 128 KiB by default, rising
+to 4 MiB only for `session.interaction` payloads that carry inline
+`image_references`. Initial references can also be passed in `session.start`
+via `extra_params.reference_image_paths`,
+`extra_params.reference_image_references`, or `extra_params.reference_timeline`.
+
+```json
+{
+  "type": "session.interaction",
+  "interaction": {
+    "event_id": "swap-outfit-1",
+    "event": {
+      "prompt": "The speaker wears the red jacket on the sunset beach.",
+      "multi_modal_data": {
+        "reference": {
+          "reference_image_paths": ["/media/jacket.png", "/media/beach.png"]
+        }
+      }
+    }
+  }
+}
+```
 
 The example client's `--prompt-updates` and `--camera-updates` schedules assign
 a distinct `event_id` to each entry within the session, including entries with

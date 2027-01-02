@@ -52,6 +52,50 @@ Opting out omits hidden-state output copies, while logits and sampling continue
 to receive the original hidden states. Models without the flag retain the
 existing hidden-state payload behavior.
 
+Preprocessing exposes each request's one-dimensional device positions as
+`_omni_positions` so learned embeddings can follow the corrected decode
+position after a rejection. For multi-axis rotary positions the slice comes
+from the input batch's sequential positions.
+If adaptive verification compacts the batch, preprocessing resolves the
+request boundaries once, before any rejection counts exist. Positions,
+token IDs, embeddings and writes back to the input buffers use the same
+boundaries. Only a nonzero redistributed draft budget requires reading
+device offsets, and only when a request needs preprocessing. Identity
+decode skips that read.
+
+During speculative verification, each request keeps the leading
+`query_start_loc[i + 1] - query_start_loc[i] - num_rejected[i]` rows.
+Adaptive verification can redistribute drafts on device. The CPU schedule is
+an upper bound and CPU offsets can reflect a different split. The runner saves
+the device offsets with the rejection counts before reusing the input buffers.
+`OmniAsyncOutput` reads that snapshot after the copy event for both full
+payloads and async chunks. Output hooks that ignore `request_token_spans`
+can package conditioning without reading compacted offsets back to the host
+before sampling.
+
+The same spans apply to hidden states, batch-flat token tensors and request
+lists of token deltas such as `codes.mel`, `hidden_states.latent` and the
+latent position ledger, including tensors nested in a request's list.
+A request-local `codes.audio` tensor carries token rows when paired with a
+token-aligned `meta.codec_frame_valid` vector. The vector can come from a
+list inside `meta` or from the request's own metadata dictionary.
+Without that ledger it can be a cumulative snapshot whose consumer reads
+only the new tail. Preserve that history, static conditioning and client
+media even when their lengths equal the query width. Full-payload stages
+snapshot pre-step `req_states.num_computed_tokens.gpu` before
+`postprocess_sampled()` advances device progress so `full_payload_token_ranges`
+remain aligned across draft rejections. Models using base
+`OmniModelState.run_postprocess` with `postprocess_batch_mrv2` (or opting in via
+`postprocess_after_spec_sample = True`) defer `run_postprocess` from
+`execute_model()` to `sample_tokens()` so per-step state updates exclude
+rejected draft rows.
+
+Qwen2.5-Omni excludes the closing token from Talker conditioning at a
+stop or length limit. Speculative verification can produce a hidden row
+for that token even though ordinary decoding finishes before its next
+forward pass. The Talker uses text EOS followed by PAD, including when the
+length limit leaves no reply rows.
+
 A request can also opt into its own last-layer hidden states with
 `SamplingParams.extra_args["return_hidden_states"]`, which the engine-core
 side lifts onto `OmniEngineCoreRequest.return_hidden_states`. RL teacher

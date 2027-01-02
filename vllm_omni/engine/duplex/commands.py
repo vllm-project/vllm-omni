@@ -26,6 +26,7 @@ the classes being relocated wholesale.
 from __future__ import annotations
 
 import base64
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, ClassVar, cast
@@ -99,9 +100,32 @@ class UpdateSession(DuplexCommand, _duplex_wire.UpdateSession):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AppendAudio(DuplexCommand, _duplex_wire.AppendAudio):
+    """One append on its way to the session.
+
+    ``silence_rms`` marks audio the front end left at its own rate for the
+    session to resample. The session then also decides ``is_speech``: unless
+    the hints say otherwise, audio quieter than this is silence.
+    ``new_connection`` marks the first append after a client resumed the session.
+    """
+
     type: ClassVar[str] = "input_audio_buffer.append"
     #: Empty ``audio`` with ``video_frames`` is legal when capabilities allow video without audio.
     audio: bytes = b""
+    silence_rms: float | None = None
+    new_connection: bool | None = None
+
+    @property
+    def pending_bytes(self) -> int:
+        """What admission charges for the audio and the frames.
+
+        Audio that the front end left to resample counts at its size here or
+        its size at 16 kHz, whichever is larger.
+        """
+        audio_bytes = len(self.audio)
+        if self.silence_rms is not None:
+            decoded_bytes = 4 * math.ceil(audio_bytes // 2 * 16_000 / (self.sample_rate_hz or 16_000))
+            audio_bytes = max(audio_bytes, decoded_bytes)
+        return audio_bytes + sum(len(frame) for frame in self.video_frames)
 
     def payload(self, *, encode_audio: bool = True) -> dict[str, object]:
         """The legacy append dict; ``encode_audio=False`` keeps ``audio`` as the decoded bytes."""

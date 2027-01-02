@@ -205,6 +205,7 @@ STEP_ERROR_TYPES: Mapping[str, type[WeightManagementError]] = {
     "point0_topology": GroupConfirmationError,
     "point1_fingerprints": GroupConfirmationError,
     "confirm": GroupConfirmationError,
+    "point1_cohorts": GroupConfirmationError,
     "point1_elections": GroupConfirmationError,
     "admit": GroupConfirmationError,
     "point2_ready": GroupConfirmationError,

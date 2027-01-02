@@ -253,6 +253,7 @@ def load_qwen_emotion(model_path: str, device: torch.device, *, trust_remote_cod
             torch_dtype="float16",
             device_map={"": str(device)},
             trust_remote_code=trust_remote_code,
+            use_kernels=False,
         )
     except Exception as e:
         if local_dir is not None:

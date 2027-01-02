@@ -28,10 +28,12 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMRoPE,
     SupportsMultiModal,
     SupportsPP,
+    get_eagle_decoder,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_5_omni_thinker import (
@@ -1047,6 +1049,43 @@ class Qwen2_5OmniConditionalGenerationMixin(Qwen2_5OmniConditionalGenerationMixi
         return video_embeds.split(sizes.tolist())
 
 
+class Qwen2_5OmniEagle3Mixin(SupportsEagle3):
+    _returns_aux_hidden_states: bool = False
+    _num_aux_hidden_states: int = 0
+
+    def _ensure_thinker_stage_for_eagle3(self) -> None:
+        if getattr(self, "model_stage", "thinker") != "thinker":
+            raise NotImplementedError(
+                "Qwen2.5-Omni drafters that read target hidden layers (EAGLE-3, DFlash) require the thinker stage"
+            )
+
+    @property
+    def mrv2_forward_returns_tensor(self) -> bool:
+        stage = getattr(self, "model_stage", "thinker")
+        return stage == "talker" or (stage == "thinker" and not self._returns_aux_hidden_states)
+
+    @property
+    def mrv2_forward_returns_native_aux(self) -> bool:
+        return getattr(self, "model_stage", "thinker") == "thinker" and self._returns_aux_hidden_states
+
+    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        self._ensure_thinker_stage_for_eagle3()
+        return super().get_eagle3_default_aux_hidden_state_layers()
+
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self._ensure_thinker_stage_for_eagle3()
+        super().set_aux_hidden_state_layers(layers)
+        decoder = get_eagle_decoder(self)
+        stored = getattr(decoder, "aux_hidden_state_layers", None)
+        if stored is None:
+            raise RuntimeError(
+                f"Qwen2.5-Omni Thinker decoder {type(decoder).__name__} keeps no aux_hidden_state_layers "
+                "for the drafter's target layers"
+            )
+        self._returns_aux_hidden_states = bool(stored)
+        self._num_aux_hidden_states = len(stored)
+
+
 @MULTIMODAL_REGISTRY.register_processor(
     Qwen2_5OmniThinkerMultiModalProcessor,
     info=Qwen2_5OmniThinkerProcessingInfo,
@@ -1058,6 +1097,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
     SupportsPP,
     SupportsLoRA,
     SupportsMRoPE,
+    Qwen2_5OmniEagle3Mixin,
     Qwen2_5OmniConditionalGenerationMixin,
 ):
     hf_to_vllm_mapper = WeightsMapper(
@@ -1179,6 +1219,8 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
             )
 
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        self._returns_aux_hidden_states = False
+        self._num_aux_hidden_states = 0
 
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
         mm_input_by_modality = {}
@@ -1466,7 +1508,7 @@ class Qwen2_5OmniThinkerForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]] | IntermediateTensors:
         if intermediate_tensors is not None:
             inputs_embeds = None
 

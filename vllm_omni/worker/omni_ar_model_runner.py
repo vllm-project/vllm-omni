@@ -14,7 +14,7 @@ Extends ``OmniGPUModelRunner`` with:
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -50,6 +50,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.utils.mm_outputs import partition_flat_payload, snapshot_mm_payload
 from vllm_omni.worker.action_capture import encode_action_capture_step
+from vllm_omni.worker.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker.mooncake_capture import snapshot_mooncake_output
 from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
 from vllm_omni.worker.omni_sampler import sample_with_output
@@ -146,6 +147,8 @@ def _client_multimodal_output_keys(model: object) -> tuple[str, ...]:
 
 class OmniARModelRunner(OmniGPUModelRunner):
     """AR stage runner. Produces per-request hidden states + multimodal outputs."""
+
+    _pending_duplex_draft: tuple[Any, DraftInputs, torch.Tensor, torch.Tensor, Any] | None = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -308,6 +311,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        self._pending_duplex_draft = None
         flush_pending_metadata = getattr(self.model, "flush_pending_metadata", None)
         if callable(flush_pending_metadata):
             # Capture and unsuccessful forwards can leave unassigned metadata.
@@ -370,6 +374,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @torch.inference_mode()
     @step_eplb_after()
     def sample_tokens(self, grammar_output: GrammarOutput | None) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        self._pending_duplex_draft = None
         kv_extracted = self._kv_extracted_req_ids
         self._kv_extracted_req_ids = None
 
@@ -468,6 +473,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
             )
         sampler_output = sampling_output.sampler_output
         num_sampled, num_rejected = sampling_output.num_sampled, sampling_output.num_rejected
+        if isinstance(hidden_states, torch.Tensor) and self._defers_postprocess_to_sample():
+            self.model_state.run_postprocess(
+                hidden_states,
+                input_batch,
+                num_rejected=num_rejected if draft_inputs is not None else None,
+            )
         if sampling_output.multimodal_outputs is not None:
             multimodal_outputs = sampling_output.multimodal_outputs
         finalize_pooler_payload = None
@@ -624,12 +635,26 @@ class OmniARModelRunner(OmniGPUModelRunner):
             and getattr(self.model, "eager_frames_active", False)
         ):
             finalize_multimodal = frame_hook(input_batch)
+        taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
+        take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
+        num_computed_tokens_gpu: torch.Tensor | None = None
+        if (
+            (getattr(self, "num_speculative_steps", 0) > 0 or draft_inputs is not None)
+            and not async_chunk
+            and need_pooler
+        ):
+            computed_field = getattr(getattr(self, "req_states", None), "num_computed_tokens", None)
+            computed_gpu = getattr(computed_field, "gpu", None)
+            idx_mapping = getattr(input_batch, "idx_mapping", None)
+            if isinstance(computed_gpu, torch.Tensor) and isinstance(idx_mapping, torch.Tensor):
+                num_computed_tokens_gpu = computed_gpu.index_select(0, idx_mapping[: input_batch.num_reqs])
         async_output = OmniAsyncOutput(
             model_runner_output=model_runner_output,
             sampler_output=sampler_output,
             num_sampled_tokens=num_sampled,
             main_stream=self.main_stream,
             copy_stream=self.output_copy_stream,
+            take_kv_transfer_results=take_kv_transfer_results,
             text_hidden=text_hidden if need_pooler and include_hidden else None,
             multimodal_outputs=multimodal_outputs if publish_multimodal else None,
             input_batch=input_batch if publish_multimodal else None,
@@ -649,6 +674,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             streaming_audio=streaming_audio,
             request_errors=get_request_errors() if get_request_errors is not None else None,
             num_rejected_tokens=num_rejected if draft_inputs is not None else None,
+            num_computed_tokens_gpu=num_computed_tokens_gpu,
             extra_multimodal_outputs=extra_outputs,
             hidden_state_slices=hidden_state_slices,
         )
@@ -683,14 +709,55 @@ class OmniARModelRunner(OmniGPUModelRunner):
             num_rejected,
             input_batch.query_start_loc,
         )
+        pending_draft = None
         if draft_inputs is not None:
-            self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            if (
+                getattr(self.model, "early_duplex_sample", False) is True
+                and not self.vllm_config.scheduler_config.async_scheduling
+                and self.vllm_config.kv_transfer_config is None
+                and self.vllm_config.parallel_config.data_parallel_size == 1
+                and input_batch.is_prefilling_np.any()
+            ):
+                pending_draft = (input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+            else:
+                self._propose_draft_tokens(input_batch, draft_inputs, num_sampled, num_rejected, mm_inputs)
+        if self.speculator is not None and self.kv_connector.requires_step_completion:
+            # The output copy was enqueued before the drafter's KV writes.
+            # Mirrors upstream GPUModelRunner.sample_tokens; kept ahead of
+            # post_forward and the native materializer so the re-recorded
+            # copy event is the one every consumer synchronizes on.
+            async_output.wait_for_stream(self.main_stream)
         model_runner_output.kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.ec_connector_output = ec_connector_output
 
         self._reserve_native_data_plane_outputs(model_runner_output)
         output = self._materialize_native_output(async_output) if materialize_native else async_output
-        return self._finalize_runner_output(output, idle=False)
+        result = self.kv_connector.add_kv_checksums(self._finalize_runner_output(output, idle=False))
+        self._pending_duplex_draft = pending_draft
+        return result
+
+    @torch.inference_mode()
+    def take_draft_token_ids(self):
+        pending = getattr(self, "_pending_duplex_draft", None)
+        if pending is not None:
+            self._pending_duplex_draft = None
+            self._propose_draft_tokens(*pending)
+        return super().take_draft_token_ids()
+
+    def _defers_postprocess_to_sample(self) -> bool:
+        """Defer ``OmniModelState.run_postprocess`` until rejection counts are known."""
+        model_state = getattr(self, "model_state", None)
+        if (
+            getattr(self, "num_speculative_steps", 0) <= 0
+            or getattr(model_state, "has_postprocess", False) is not True
+            or getattr(type(model_state), "run_postprocess", None) is not OmniModelState.run_postprocess
+            or getattr(self.model, "postprocess_requires_multimodal_outputs", False)
+        ):
+            return False
+        explicit = getattr(self.model, "postprocess_after_spec_sample", None)
+        if explicit is not None:
+            return bool(explicit)
+        return callable(getattr(self.model, "postprocess_batch_mrv2", None))
 
     def _uses_scheduler_speculative_payload(self) -> bool:
         if not getattr(self.model_config, "async_chunk", False):
@@ -699,7 +766,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
         return (
             (self._shares_drafter_aux_output() and spec is not None and spec.method == "dflash")
             or self._uses_draft_free_speculative_payload()
-        ) and (self._omni_data_plane is None or uses_native_resumable_speech(self.model_config))
+        ) and (
+            self._omni_data_plane is None
+            or uses_native_resumable_speech(self.model_config)
+            or (
+                spec.method == "dflash"
+                and getattr(self.model_config, "session_mode", "turn") == "duplex"
+                and getattr(self.model_config, "supports_resumable_speech", False)
+            )
+        )
 
     def _uses_draft_free_speculative_payload(self) -> bool:
         # The span is built from rejection-sampler output, so ngram_gpu needs
@@ -762,7 +837,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
                     num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
-                    self.sampler.sampling_states.temperature.gpu,
+                    self.sampler.sampling_states.draft_temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
                     num_speculative_tokens=num_spec_tokens,
                     dp_sync_state=draft.dp_sync_state,
@@ -931,6 +1006,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             engine_output_type,
             hidden_cpu=hidden_cpu,
             owned_snapshot=owned_snapshot,
+            scheduled_rows=num_scheduled_tokens,
         )
         return [row if row is not None else {} for row in rows]
 
@@ -946,6 +1022,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         engine_output_type: str = "audio",
         finalize_pooler_payload: Any | None = None,
         client_output_keys: tuple[str, ...] = (),
+        num_output_rows: np.ndarray | None = None,
     ) -> tuple[list[dict[str, Any] | None] | None, list[dict[str, Any] | None] | None]:
         """Build async-chunk payloads without materializing hidden on CPU.
 
@@ -956,15 +1033,18 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if not mm_outputs:
             return None, None
 
+        if num_output_rows is None:
+            num_output_rows = num_scheduled_tokens
         rows = _iter_pooler_payloads(
             mm_outputs,
             query_start_loc_np,
-            num_scheduled_tokens,
+            num_output_rows,
             num_reqs,
             total_tokens,
             padded_total_tokens,
             req_ids,
             engine_output_type,
+            scheduled_rows=num_scheduled_tokens,
         )
         inter_stage_list: list[dict[str, Any] | None] = []
         client_mm_list: list[dict[str, Any] | None] = []
@@ -1262,6 +1342,11 @@ def _filter_aligned_pooler_lists(
     return filtered
 
 
+_REQUEST_TOKEN_ROW_KEYS = frozenset(
+    {"codes.mel", "hidden_states.latent", "hidden_states.output", "latent", "latent_input_ids", "latent_positions"}
+)
+
+
 def _iter_pooler_payloads(
     mm_outputs: dict[str, Any],
     query_start_loc_np: np.ndarray,
@@ -1274,6 +1359,7 @@ def _iter_pooler_payloads(
     *,
     hidden_cpu: torch.Tensor | None = None,
     owned_snapshot: bool = False,
+    scheduled_rows: np.ndarray | None = None,
 ) -> Iterator[dict[str, Any] | None]:
     """Yield flattened rows in batch order. None marks an absent sparse request."""
     sparse_index = resolve_sparse_mm_routing(engine_output_type=engine_output_type, multimodal_outputs=mm_outputs)
@@ -1289,6 +1375,8 @@ def _iter_pooler_payloads(
         expected,
         sparse=sparse_index is not None,
     )
+    meta = fields.get("meta")
+    validity = meta.get("codec_frame_valid") if isinstance(meta, dict) else fields.get("meta.codec_frame_valid")
     owned_tensors = _OwnedTensorTracker() if owned_snapshot and num_reqs > 1 else None
     for i in range(num_reqs):
         # Sparse indices enumerate the full declaration, including IDs outside
@@ -1301,7 +1389,30 @@ def _iter_pooler_payloads(
         else:
             list_idx = sparse_index[req_ids[i]]
         start = int(query_start_loc_np[i])
-        end = start + int(num_output_rows[i])
+        kept_tokens = int(num_output_rows[i])
+        end = start + kept_tokens
+        scheduled_tokens = int(scheduled_rows[i]) if scheduled_rows is not None and i < len(scheduled_rows) else None
+        audio_deltas = False
+        if scheduled_tokens is not None and kept_tokens < scheduled_tokens:
+            if isinstance(meta, list):
+                req_meta = meta[list_idx] if list_idx < len(meta) else None
+                valid = req_meta.get("codec_frame_valid") if isinstance(req_meta, dict) else None
+                request_valid = True
+            elif isinstance(validity, list):
+                valid = validity[list_idx] if list_idx < len(validity) else None
+                request_valid = True
+            else:
+                valid = validity
+                request_valid = False
+            audio_deltas = (
+                isinstance(valid, torch.Tensor)
+                and valid.ndim == 1
+                and (
+                    len(valid) == scheduled_tokens
+                    if request_valid
+                    else len(valid) in (total_tokens, padded_total_tokens)
+                )
+            )
         payload: dict[str, Any] = {}
         if hidden_cpu is not None:
             payload["hidden"] = hidden_cpu[start:end].clone()
@@ -1316,6 +1427,9 @@ def _iter_pooler_payloads(
                 padded_total_tokens=padded_total_tokens,
                 owned_snapshot=owned_snapshot,
                 owned_tensors=owned_tensors,
+                scheduled_tokens=scheduled_tokens,
+                field_path=key,
+                audio_deltas=audio_deltas,
             )
             if suppress_hidden_audio_fallback and key in _AUDIO_PAYLOAD_KEYS:
                 if isinstance(sliced, torch.Tensor):
@@ -1340,63 +1454,57 @@ def _slice_pooler_value(
     padded_total_tokens: int | None = None,
     owned_snapshot: bool = False,
     owned_tensors: _OwnedTensorTracker | None = None,
+    scheduled_tokens: int | None = None,
+    request_scoped: bool = False,
+    field_path: str = "",
+    audio_deltas: bool = False,
 ) -> Any:
     """Slice a validated batch value, preserving local axes inside request lists."""
-    if isinstance(value, list) and req_index is not None:
-        # Only the outer list has a batch axis. Its items have local axes
-        # even when their lengths happen to match the token or batch count.
-        value = value[req_index]
-        req_index = None
-    if isinstance(value, torch.Tensor):
-        if req_index is not None and value.ndim and value.shape[0] in (total_tokens, padded_total_tokens):
-            sliced = value[start:end].contiguous()
-            return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
-        if owned_snapshot and req_index is None:
-            return owned_tensors.claim(value) if owned_tensors is not None else value
-        return value.clone()
-    if isinstance(value, dict):
-        return {
-            key: _slice_pooler_value(
-                item,
-                req_index=req_index,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            _slice_pooler_value(
-                item,
-                req_index=None,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-            )
-            for item in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            _slice_pooler_value(
-                item,
-                req_index=req_index,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-            )
-            for item in value
-        )
-    return value
+    kept_tokens = max(0, end - start)
+
+    def _slice(cur: Any, *, cur_req_index: int | None, scoped: bool, path: str) -> Any:
+        if isinstance(cur, list) and cur_req_index is not None:
+            cur = cur[cur_req_index]
+            cur_req_index = None
+            scoped = True
+        if isinstance(cur, torch.Tensor):
+            if cur_req_index is not None and cur.ndim and cur.shape[0] in (total_tokens, padded_total_tokens):
+                sliced = cur[start:end].contiguous()
+                return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
+            if (
+                scoped
+                and scheduled_tokens is not None
+                and kept_tokens < scheduled_tokens
+                and cur.ndim
+                and cur.shape[0] == scheduled_tokens
+                and (
+                    path in _REQUEST_TOKEN_ROW_KEYS
+                    or path.startswith(("hidden_states.layers.", "hidden_states.layer_"))
+                    or (path == "meta.codec_frame_valid" and cur.ndim == 1)
+                    or (path == "codes.audio" and audio_deltas)
+                )
+            ):
+                cur = cur[:kept_tokens]
+            if owned_snapshot and cur_req_index is None:
+                return owned_tensors.claim(cur) if owned_tensors is not None else cur
+            return cur.clone()
+        if isinstance(cur, dict):
+            return {
+                key: _slice(
+                    item,
+                    cur_req_index=cur_req_index,
+                    scoped=scoped,
+                    path=f"{path}.{key}" if path else str(key),
+                )
+                for key, item in cur.items()
+            }
+        if isinstance(cur, list):
+            return [_slice(item, cur_req_index=None, scoped=scoped, path=path) for item in cur]
+        if isinstance(cur, tuple):
+            return tuple(_slice(item, cur_req_index=cur_req_index, scoped=scoped, path=path) for item in cur)
+        return cur
+
+    return _slice(value, cur_req_index=req_index, scoped=request_scoped, path=field_path)
 
 
 def _merge_hidden_state_payloads(model_runner_output: Any, payloads: dict[str, torch.Tensor]) -> None:
@@ -1496,12 +1604,16 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         extra_multimodal_outputs: tuple[dict[str, Any], torch.cuda.Event] | None = None,
         request_errors: tuple[torch.Tensor, str | dict[str, str]] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
+        num_computed_tokens_gpu: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
+        take_kv_transfer_results: Callable[[OmniModelRunnerOutput], None] | None = None,
     ):
+        self.take_kv_transfer_results = take_kv_transfer_results
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
         self.num_sampled_tokens = num_sampled_tokens
         self.pending_aux_output = pending_aux_output
+        self.copy_stream = copy_stream
         self.copy_event = copy_event if copy_event is not None else torch.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
         self._engine_output_type = engine_output_type
@@ -1523,20 +1635,25 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self._num_scheduled_tokens: np.ndarray | None = None
         self._num_reqs: int = 0
         self._total_tokens: int = 0
-        self._padded_total_tokens: int = 0
+        self._padded_total_tokens: int | None = None
         self._req_ids = list(model_runner_output.req_ids)
         self._num_computed_tokens_np: np.ndarray | None = None
+        verification = None
         if self._need_pooler and input_batch is not None:
-            self._query_start_loc_np = input_batch.query_start_loc_np.copy()
-            self._num_scheduled_tokens = np.array(input_batch.num_scheduled_tokens, dtype=np.int32)
-            self._num_reqs = input_batch.num_reqs
-            if self._query_start_loc_np.shape[0] > self._num_reqs:
-                self._total_tokens = int(self._query_start_loc_np[self._num_reqs])
+            n = self._num_reqs = input_batch.num_reqs
+            starts = getattr(input_batch, "query_start_loc", None)
+            if num_rejected_tokens is not None and isinstance(starts, torch.Tensor) and len(starts) > n:
+                verification = torch.cat((starts[: n + 1], num_rejected_tokens[:n]))
             else:
-                self._total_tokens = int(self._num_scheduled_tokens[: self._num_reqs].sum())
-            self._padded_total_tokens = int(getattr(input_batch, "num_tokens_after_padding", self._total_tokens))
+                self._query_start_loc_np = input_batch.query_start_loc_np.copy()
+                self._num_scheduled_tokens = np.array(input_batch.num_scheduled_tokens, dtype=np.int32)
+                if len(self._query_start_loc_np) > n:
+                    self._total_tokens = int(self._query_start_loc_np[n])
+                else:
+                    self._total_tokens = int(self._num_scheduled_tokens[:n].sum())
+            self._padded_total_tokens = int(getattr(input_batch, "num_tokens_after_padding", 0)) or None
             computed = getattr(input_batch, "num_computed_tokens_np", None)
-            if computed is not None and not self._async_chunk:
+            if computed is not None and not self._async_chunk and num_computed_tokens_gpu is None:
                 # Captured before postprocess advances the batch, so the range
                 # is the input tokens this step executed.
                 self._num_computed_tokens_np = np.array(computed[: self._num_reqs], dtype=np.int64, copy=True)
@@ -1614,11 +1731,21 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 else None
             )
             # Rows of rejected draft tokens are not handed to the next stage.
-            self._num_rejected_np = (
-                _async_copy_to_np(num_rejected_tokens, copy_stream=copy_stream, pin_memory=pin_memory)
-                if self._need_pooler and num_rejected_tokens is not None
-                else None
-            )
+            self._num_rejected_np = None
+            if verification is not None:
+                snapshot = _async_copy_to_np(verification, copy_stream=copy_stream, pin_memory=pin_memory)
+                self._query_start_loc_np = snapshot[: self._num_reqs + 1]
+                self._num_rejected_np = snapshot[self._num_reqs + 1 :]
+            elif self._need_pooler and num_rejected_tokens is not None:
+                self._num_rejected_np = _async_copy_to_np(
+                    num_rejected_tokens, copy_stream=copy_stream, pin_memory=pin_memory
+                )
+            if self._need_pooler and not self._async_chunk and num_computed_tokens_gpu is not None:
+                self._num_computed_tokens_np = _async_copy_to_np(
+                    num_computed_tokens_gpu,
+                    copy_stream=copy_stream,
+                    pin_memory=pin_memory,
+                )
 
             # Pooler output (hidden + multimodal) — async D2H
             self._hidden_cpu: torch.Tensor | None = None
@@ -1699,6 +1826,17 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
 
             self.copy_event.record(copy_stream)
 
+    def wait_for_stream(self, main_stream: torch.Stream) -> None:
+        """Delay output readiness until work queued on main_stream completes.
+
+        Mirrors upstream ``AsyncOutput.wait_for_stream``: the drafter's KV
+        writes land on the main stream after this output's D2H copies were
+        enqueued, so a KV producer/receiver must not see the step as done
+        before them.
+        """
+        self.copy_stream.wait_stream(main_stream)
+        self.copy_event.record(self.copy_stream)
+
     def get_output(self) -> OmniModelRunnerOutput:
         self.copy_event.synchronize()
 
@@ -1735,10 +1873,16 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         #   * pooler_output -> sync/full-payload path (inline pooling_output bridge)
         #   * multimodal_outputs -> wire multimodal_output, which the async_chunk
         #     stage-input processor (e.g. talker2code2wav_async_chunk) reads for codes.
-        num_output_rows = self._num_scheduled_tokens
-        if num_output_rows is not None and self._num_rejected_np is not None:
-            num_output_rows = num_output_rows.copy()
-            num_output_rows[: self._num_reqs] -= self._num_rejected_np[: self._num_reqs]
+        if self._num_rejected_np is not None and self._query_start_loc_np is not None:
+            n = self._num_reqs
+            if len(self._query_start_loc_np) > n:
+                self._num_scheduled_tokens = np.diff(self._query_start_loc_np[: n + 1])
+                self._total_tokens = int(self._query_start_loc_np[n])
+            assert self._num_scheduled_tokens is not None
+            widths = self._num_scheduled_tokens[:n]
+            num_output_rows = np.clip(widths - self._num_rejected_np[:n], 1, widths)
+        else:
+            num_output_rows = self._num_scheduled_tokens
         if self._need_pooler and (
             self._async_chunk or self._finalize_multimodal is not None or self._streaming_audio is not None
         ):
@@ -1758,7 +1902,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 pooler_inter, pooler_client = OmniARModelRunner._build_async_chunk_outputs_from_mm(
                     self._mm_snapshot,
                     self._query_start_loc_np,
-                    num_output_rows,
+                    self._num_scheduled_tokens,
                     self._num_reqs,
                     self._total_tokens,
                     self._padded_total_tokens,
@@ -1766,6 +1910,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._engine_output_type,
                     self._finalize_pooler_payload,
                     self._client_output_keys,
+                    num_output_rows,
                 )
             if self._streaming_audio is not None:
                 pooler_inter, pooler_client = None, self._streaming_audio.get_output()
@@ -1808,6 +1953,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 if self._defer_full_payload_d2h
                 else ([_ensure_tensor_values(p) if p else {} for p in pooler_payload] if pooler_payload else None)
             )
+        if not self._async_chunk and self.model_runner_output.inter_stage_outputs is not None:
             token_ranges = self._full_payload_token_ranges(num_output_rows)
             if token_ranges is not None:
                 self.model_runner_output.full_payload_token_ranges = token_ranges
@@ -1836,6 +1982,8 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                 if output.multimodal_outputs is not None:
                     output.multimodal_outputs[index] = {}
 
+        if self.take_kv_transfer_results is not None:
+            self.take_kv_transfer_results(self.model_runner_output)
         if self._finalize_output is not None:
             return self._finalize_output(self.model_runner_output)
         return self.model_runner_output

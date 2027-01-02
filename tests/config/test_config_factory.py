@@ -1734,6 +1734,17 @@ class TestDeployConfigLoading:
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [1, 6561]
         assert "codec_sampling_params" not in stages[1].yaml_engine_args
 
+    @pytest.mark.parametrize("paging", [None, False, True], ids=["bundled", "disabled", "enabled"])
+    def test_minicpmo_npu_whisper_paging(self, paging):
+        deploy = load_deploy_config(Path(get_deploy_config_path("minicpmo_4_5.yaml")))
+        if paging is not None:
+            thinker = next(s for s in deploy.platforms["npu"]["stages"] if s["stage_id"] == 0)
+            thinker["enable_whisper_paged_kv"] = paging
+        deploy = _apply_platform_overrides(deploy, platform="npu")
+        stages = merge_pipeline_deploy(resolve_pipeline_config("minicpmo_4_5"), deploy)
+        assert stages[0].yaml_engine_args["enable_whisper_paged_kv"] is (True if paging is None else paging)
+        assert all("enable_whisper_paged_kv" not in stage.yaml_engine_args for stage in stages[1:])
+
     @pytest.mark.parametrize("platform", ["cuda", "npu"])
     def test_minicpmo_talker_multi_frame_is_platform_scoped(self, platform: str):
         """Both platforms arm stage 1's K-frame decode in their own block.
@@ -1756,6 +1767,8 @@ class TestDeployConfigLoading:
         deploy_stage1 = next(stage for stage in deploy.stages if stage.stage_id == 1)
         stages = merge_pipeline_deploy(resolve_pipeline_config("minicpmo_4_5"), deploy)
 
+        if platform == "cuda":
+            assert all("enable_whisper_paged_kv" not in stage.yaml_engine_args for stage in stages)
         assert deploy_stage1.default_sampling_params["stop_token_ids"] == [1]
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [1, 6561]
         assert stages[0].yaml_engine_args.get("enable_prefix_caching") is not True
@@ -1807,7 +1820,7 @@ class TestDeployConfigLoading:
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
-        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
+        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [32 if mode == "turn" else 64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["renderer_num_workers"] == 1
@@ -1819,6 +1832,7 @@ class TestDeployConfigLoading:
             "ar_prefill_admission_max_wait_ms": 100,
         }
         if mode == "turn":
+            assert stages[0].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
             assert stages[0].yaml_engine_args["kernel_config"] == {}
             assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
             admission["ar_prefill_admission_high_load"] = {"min_running": 32, "min_batch": 12, "max_wait_ms": 150}
@@ -2156,6 +2170,104 @@ stages:
         assert resolved[0]["model"] == str(model_root / "FL2VA" / "text_encoder")
         assert resolved[1]["model"] == str(model_root / "FL2VA")
         assert all("model_path_resolver" not in engine_args for engine_args in resolved)
+
+    @pytest.mark.parametrize(
+        ("overrides", "encoder_components", "decoder_components"),
+        [
+            ({}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_1_enable_distributed_layerwise_offload": False}, [], []),
+            (
+                {"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_layerwise_offload": True},
+                ["vae", "text_encoder"],
+                ["vae"],
+            ),
+            (
+                {"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_submodule_offload": True},
+                ["vae", "text_encoder"],
+                ["vae"],
+            ),
+            ({"stage_1_enable_distributed_layerwise_offload": False, "stage_1_enable_cpu_offload": True}, [], []),
+            ({"stage_1_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_2_pin_cpu_memory": False}, ["vae", "text_encoder"], ["vae"]),
+            ({"stage_2_enable_layerwise_offload": True}, ["vae", "text_encoder"], []),
+            ({"stage_2_enable_layerwise_offload": False}, ["vae", "text_encoder"], []),
+            ({"stage_2_enable_submodule_offload": False}, ["vae", "text_encoder"], []),
+            (
+                {"stage_2_diffusion_offload_config": {"mode": "module", "components": ["dit"]}},
+                ["vae", "text_encoder"],
+                [],
+            ),
+            (
+                {
+                    "stage_1_enable_distributed_layerwise_offload": False,
+                    "stage_1_diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]},
+                },
+                [],
+                [],
+            ),
+            ({"stage_2_enable_distributed_layerwise_offload": False}, ["vae", "text_encoder"], []),
+            (
+                {
+                    "stage_1_enable_distributed_layerwise_offload": False,
+                    "stage_1_diffusion_offload_config": {"mode": "layer", "components": ["dit"]},
+                },
+                [],
+                [],
+            ),
+            (
+                {"stage_2_enable_cpu_offload": False},
+                ["vae", "text_encoder"],
+                [],
+            ),
+        ],
+    )
+    def test_h3_split_component_residency(self, overrides, encoder_components, decoder_components):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        config = VllmOmniConfig.from_pipeline_config(pipeline, deploy_config_path=str(deploy), cli_overrides=overrides)
+        encoder, dit, decoder = config.stage_configs
+        legacy, _ = StageConfigFactory._create_legacy_from_registry(pipeline, overrides, deploy_config_path=str(deploy))
+        legacy_encoder, _, legacy_decoder = [stage.to_omegaconf().engine_args for stage in legacy]
+        assert legacy_encoder.get("additional_config", {}) == (encoder.runtime_config.additional_config or {})
+        assert legacy_decoder.get("additional_config", {}) == decoder.diffusion_config.additional_config
+        assert (encoder.runtime_config.additional_config or {}).get("_h3_staged_components", []) == encoder_components
+        assert decoder.diffusion_config.additional_config.get("_h3_staged_components", []) == decoder_components
+        assert "_h3_staged_components" not in dit.diffusion_config.additional_config
+        if encoder_components:
+            assert encoder.runtime_config.additional_config["_h3_pin_cpu_memory"] is overrides.get(
+                "stage_1_pin_cpu_memory", True
+            )
+        if "stage_2_diffusion_offload_config" in overrides:
+            assert decoder.diffusion_config.diffusion_offload_config == overrides["stage_2_diffusion_offload_config"]
+            assert "_h3_staged_components" not in decoder.diffusion_config.additional_config
+        if "stage_2_enable_layerwise_offload" in overrides:
+            assert decoder.diffusion_config.enable_layerwise_offload is overrides["stage_2_enable_layerwise_offload"]
+        assert decoder.diffusion_config.pin_cpu_memory is overrides.get("stage_2_pin_cpu_memory", True)
+        for field in ("enable_distributed_layerwise_offload", "enable_layerwise_offload", "enable_submodule_offload"):
+            if f"stage_1_{field}" in overrides:
+                assert getattr(dit.diffusion_config, field) is overrides[f"stage_1_{field}"]
+        if "stage_1_diffusion_offload_config" in overrides:
+            assert dit.diffusion_config.diffusion_offload_config == overrides["stage_1_diffusion_offload_config"]
+        assert not decoder.diffusion_config.enable_distributed_layerwise_offload
+
+    def test_h3_split_component_residency_rejects_unknown_public_vae_selector(self):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated_16card_agkv2.yaml")
+        with pytest.raises(ValueError, match="Unknown diffusion offload component"):
+            VllmOmniConfig.from_pipeline_config(
+                OMNI_PIPELINES["minimax_h3_disaggregated_decode"],
+                deploy_config_path=str(deploy),
+                cli_overrides={"stage_2_diffusion_offload_config": {"mode": "module", "components": ["vae"]}},
+            )
+
+    def test_h3_two_stage_config_preserves_encoder_placement(self):
+        deploy = get_deploy_config_path("minimax_h3_disaggregated.yaml")
+        config = VllmOmniConfig.from_pipeline_config(
+            OMNI_PIPELINES["minimax_h3_disaggregated"],
+            deploy_config_path=str(deploy),
+            cli_overrides={"stage_1_enable_layerwise_offload": True},
+        )
+        encoder, _ = config.stage_configs
+        assert "_h3_staged_components" not in (encoder.runtime_config.additional_config or {})
 
     def test_minimax_h3_text_encoder_tp_reaches_only_stage_zero(self):
         pipeline = OMNI_PIPELINES["minimax_h3_disaggregated"]

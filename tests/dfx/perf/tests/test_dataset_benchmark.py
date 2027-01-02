@@ -226,6 +226,30 @@ def test_metric_validity_is_required_without_performance_baselines(bad):
     assert metric_coverage_errors(result, 5, {"mean_audio_rtf": "num_audio_rtf_samples"})
 
 
+def test_audio_coverage_checks_each_sweep_even_without_a_baseline(monkeypatch, pytestconfig):
+    from types import SimpleNamespace
+
+    def benchmark(*, args, num_prompt, **kwargs):
+        assert "--require-audio-coverage" not in args
+        return {"completed": num_prompt, "request_count": num_prompt, "successful_audio_requests": 1}
+
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: "test-hardware")
+    params = {
+        "dataset_name": "seed-tts",
+        "num_prompts": [1, 2],
+        "max_concurrency": [1, 2],
+        "require_audio_coverage": True,
+        "baseline": {},
+    }
+    with pytest.raises(AssertionError, match="successful_audio_requests=1, expected 2"):
+        runner.test_performance_benchmark(
+            SimpleNamespace(host="localhost", port=8000, model="tts"),
+            {"test_name": "audio_sweep", "params": params},
+            pytestconfig,
+        )
+
+
 def test_finite_mean_does_not_hide_missing_measurements():
     result = {"mean_audio_rtf": 0.5, "num_audio_rtf_samples": 4}
     assert metric_coverage_errors(result, 5, {"mean_audio_rtf": "num_audio_rtf_samples"})

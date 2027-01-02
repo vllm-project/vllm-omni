@@ -14,6 +14,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.utils.network_utils import get_file_store_init_method
 
+from tests.helpers.device import DIST_BACKEND
 from vllm_omni.diffusion.models.sensenova_u1.sensenova_u1_transformer import (
     SenseNovaU1ForCausalLM,
 )
@@ -48,6 +49,7 @@ def test_logits_processor_head_dtype_under_diffusion_shim():
         rank=0,
         local_rank=0,
         distributed_init_method=get_file_store_init_method(),
+        backend=DIST_BACKEND,
     )
     try:
         initialize_model_parallel()

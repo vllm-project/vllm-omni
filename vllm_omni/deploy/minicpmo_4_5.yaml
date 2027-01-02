@@ -4,6 +4,10 @@ async_chunk: true
 session_mode: duplex
 duplex_session:
   max_sessions: 16
+  # Opt-in hierarchical cache: cache encoded Stage-0 system and reference-audio
+  # context embeddings across sessions.
+  model_custom_options:
+    duplex_context_caching: false
 
 trust_remote_code: true
 enable_prefix_caching: false
@@ -85,6 +89,9 @@ connectors:
       cfm_graph_precapture_at_init: true
       # CUDA reference and flow tuning is scoped in platforms.cuda.connectors.
       token2wav_n_timesteps: 5
+      # Opt-in hierarchical cache: share immutable voice prompt attention cache
+      # across sessions.
+      cfm_prompt_att_sharing: false
 
 stages:
   - stage_id: 0
@@ -218,9 +225,6 @@ platforms:
           prompt_lookup_min: 1
           prompt_lookup_max: 4
         kernel_config: {}
-        # On one CUDA GPU the duplex plugin defaults to early CPU preprocessing,
-        # local P/D rotation and a managed encoder after resolving stage placement.
-        # Override these independently in Stage 0 additional_config (see full_duplex_api.md).
         # Wait for four only when the resolved scheduler capacity and topology support it.
         additional_config_defaults:
           ar_default_generation_min_batch_size: 4
@@ -282,8 +286,12 @@ platforms:
         gpu_memory_utilization: 0.55
         # 32768 leaves no KV cache on 910B1 at the colocated budgets above.
         # Audio Conv1d stays eager; the transformer stack is what this graph replays.
+        # Single-card Duplex: reserve 1440 MiB for Whisper KV and replay. False keeps native batching.
+        enable_whisper_paged_kv: true
         engine_extras:
           additional_config:
+            # Online W8A8 adds ~1.69 GiB of weights and can change outputs.
+            enable_prefill_w8a8: false
             encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
             vision_resampler_max_frames: 16
             # Native duplex drops Ngram drafts. Keep B2/B4/B8 one-token graphs on FA3.

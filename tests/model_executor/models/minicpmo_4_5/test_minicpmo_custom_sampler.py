@@ -61,7 +61,7 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import MiniCPMO45DuplexSampler
     from vllm_omni.platforms.npu.models import minicpmo_dspark_sampler
 
-    spec = SimpleNamespace(method=spec_method) if spec_method else None
+    spec = SimpleNamespace(method=spec_method, num_speculative_tokens=7) if spec_method else None
     model = SimpleNamespace(
         model_stage="llm",
         vllm_config=SimpleNamespace(
@@ -89,8 +89,18 @@ def test_thinker_selects_verifier_for_underlying_sampler(monkeypatch, device_typ
     sampler, verifier = omni_mod.MiniCPMO45OmniForConditionalGeneration.mrv2_custom_sampler(model, base_sampler)
 
     assert isinstance(sampler, MiniCPMO45DuplexSampler)
+    if spec_method == "dspark":
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.sampling import DuplexDSparkVerifier
+
+        assert isinstance(verifier, DuplexDSparkVerifier)
+        assert verifier.policy is sampler and verifier.width == 7
+        verifier = verifier.ordinary
     assert verifier == ((expected, base_sampler, spec, device) if expected is not None else None)
     assert rejection_sampler.gather_draft_sampled is original_gather
+    if spec_method == "dspark":
+        model.vllm_config.scheduler_config.async_scheduling = True
+        with pytest.raises(ValueError, match="synchronous Thinker"):
+            omni_mod.MiniCPMO45OmniForConditionalGeneration.mrv2_custom_sampler(model, base_sampler)
 
 
 def test_native_dspark_verifier_masks_only_prefill_placeholders(monkeypatch):
