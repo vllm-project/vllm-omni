@@ -269,3 +269,18 @@ def test_fp8_expert_rebuild_matches_live_weights(backend: Fp8MoeBackend, flashin
     # FSDP swaps in gathered weights between calls, so nothing may be cached.
     layer.w13_weight = torch.nn.Parameter(torch.zeros_like(layer.w13_weight), requires_grad=False)
     assert torch.count_nonzero(dequantize_fp8_experts(layer, backend)[0]) == 0
+
+
+@pytest.mark.parametrize("scale_name", ["w13_weight_scale", "w2_weight_scale"])
+def test_moe_rejects_invalid_scale_after_processing(monkeypatch, scale_name: str) -> None:
+    def process_weights_after_loading(_method, layer):
+        getattr(layer, scale_name)[0] = float("nan")
+
+    monkeypatch.setattr(ModelOptFp8MoEMethod, "process_weights_after_loading", process_weights_after_loading)
+    method = _fp8_moe_method()
+    runtime = Cosmos3MixedPrecisionRuntime(Cosmos3MixedPrecisionConfig())
+    runtime.install(_transformer([_MoEBlock(method)], []))
+    layer, _, _ = _fp8_expert_layer(flashinfer_order=False)
+
+    with pytest.raises(ValueError, match=f"{scale_name} has a non-finite or non-positive weight scale"):
+        method.process_weights_after_loading(layer)
