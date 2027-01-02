@@ -19,8 +19,6 @@ import os
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
-from vllm_omni.metrics.utils import resolve_int_by_sequential_keys
-
 # vllm_omni: namespace for omni-specific Prometheus families, distinct from
 # the upstream vllm:* families.
 METRIC_PREFIX = "vllm_omni:"
@@ -293,10 +291,6 @@ PEAK_MEMORY_MB_METRIC = METRIC_PREFIX + "peak_memory_mb"
 REQUESTS_FAILED = METRIC_PREFIX + "requests_failed"
 KV_WAIT_S = METRIC_PREFIX + "kv_wait_s"
 DIFFUSION_FORWARD_S = METRIC_PREFIX + "diffusion_forward_s"
-DIFFUSION_EXEC_S = METRIC_PREFIX + "diffusion_exec_s"
-DIFFUSION_EXEC_PER_STEP_S = METRIC_PREFIX + "diffusion_exec_per_step_s"
-DIFFUSION_PREPROCESS_S = METRIC_PREFIX + "diffusion_preprocess_s"
-DIFFUSION_POSTPROCESS_S = METRIC_PREFIX + "diffusion_postprocess_s"
 VAE_DECODE_S = METRIC_PREFIX + "vae_decode_s"
 DENOISE_STEP_LATENCY_S = METRIC_PREFIX + DENOISE_STEP_LATENCY + "_s"
 DIFFUSION_KV_LOAD_S = METRIC_PREFIX + "diffusion_kv_load_s"
@@ -346,6 +340,74 @@ TRANSFER_LABELS = (
     "to_stage",
     "to_replica",
 )
+
+
+# ============================================================================
+# Bounded Prometheus schema & cardinality guardrails (OBS-INV-002 / OBS-INV-003)
+# ============================================================================
+# Label names permitted across all ``vllm_omni:*`` metric families.
+ALLOWED_OMNI_LABEL_NAMES = frozenset(
+    {
+        "model_name",
+        "stage",
+        "stage_type",
+        "replica",
+        "from_stage",
+        "from_replica",
+        "to_stage",
+        "to_replica",
+        "finished_reason",
+        "reason",
+        "connector_type",
+        "threshold_ms",
+        "direction",
+        "status",
+        "outcome",
+    }
+)
+
+# High-cardinality or sensitive label names forbidden on any ``vllm_omni:*``
+# collector (or relabeled ``vllm:*`` collector).
+FORBIDDEN_LABEL_NAMES = frozenset(
+    {
+        "request_id",
+        "req_id",
+        "session_id",
+        "prompt",
+        "output",
+        "input",
+        "text",
+        "token",
+        "tokens",
+        "user_id",
+        "trace_id",
+        "span_id",
+        "engine",
+        "pid",
+        "error_message",
+        "exception",
+    }
+)
+
+# Bounded label value allowlists for reason / type / status dimensions.
+FAILURE_REASONS = frozenset({"client_abort", "client_disconnect", "stage_error", "unknown"})
+FINISHED_REASONS = frozenset({"stop", "length", "abort", "error", "tool_calls", "content_filter", "unknown"})
+STAGE_TYPES = frozenset({"llm", "diffusion", "unknown"})
+SPEECH_STREAM_ABORT_REASONS = frozenset({"cancelled", "closed", "engine_dead", "error"})
+AUDIO_SKIPPED_REASONS = frozenset({"no_audio_data", "malformed_codec", "unknown"})
+LIVE_ERROR_REASONS = frozenset({"internal", "context", "preempted", "backlog", "unknown"})
+REALTIME_VAD_ERROR_REASONS = frozenset(
+    {"inference_error", "input_overflow", "decode_error", "invalid_audio", "unknown"}
+)
+
+
+def normalize_bounded_label(
+    value: str | None,
+    allowed: frozenset[str],
+    default: str = "unknown",
+) -> str:
+    """Return ``value`` if it is in ``allowed``, otherwise ``default``."""
+    return value if value in allowed else default
 
 
 # ============================================================================
@@ -530,6 +592,8 @@ def resolve_audio_sample_rate_or_none(
     - a Sequence of the above (``str`` / ``bytes`` excluded); the first
       positive rate found across items wins
     """
+    from vllm_omni.metrics.utils import resolve_int_by_sequential_keys
+
     if isinstance(source, Sequence) and not isinstance(source, (str, bytes, bytearray)):
         for item in source:
             rate = resolve_int_by_sequential_keys(item, _SAMPLE_RATE_KEYS)

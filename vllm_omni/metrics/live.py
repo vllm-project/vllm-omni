@@ -66,4 +66,7 @@ class LiveSessionMetrics:
 
     def error(self, reason: str) -> None:
         if self._log:
-            _errors.labels(**self._labels, reason=reason).inc()
+            _errors.labels(
+                **self._labels,
+                reason=defs.normalize_bounded_label(reason, defs.LIVE_ERROR_REASONS),
+            ).inc()
