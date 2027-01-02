@@ -156,6 +156,8 @@ class VoxCPM2Adapter(ARTTSAdapter):
                     )
                 if request.ref_audio is None:
                     uploaded_ref = server._load_uploaded_audio(voice_lower)
+                    if not request.ref_text or not request.ref_text.strip():
+                        request.ref_text = server.uploaded_speakers[voice_lower].get("ref_text") or None
         prompt = await self._build_prompt(request, uploaded_ref=uploaded_ref)
         tts_params = {}
         if request.voice and not has_inline_ref_audio:
