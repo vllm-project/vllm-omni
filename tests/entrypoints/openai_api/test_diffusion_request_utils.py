@@ -183,7 +183,6 @@ def test_unknown_free_form_fields_warn_and_are_not_routed(
 
 @pytest.mark.parametrize(("scope", "source"), [("root", "request"), ("nested", "request.extra_body")])
 def test_misspelled_extra_args_container_warns(scope: str, source: str, mocker) -> None:
-    # Transpose at runtime so the spelling hook cannot correct the test input.
     misspelled = "extra_args".replace("rg", "gr")
     warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
     normalized, request_args = normalize_diffusion_request_args(
@@ -354,7 +353,6 @@ def test_warning_exempt_fields_do_not_warn(source: str, kwargs: dict[str, object
         **kwargs,
     )
 
-    # Exempt fields stay unrouted but must not be reported as ignored.
     assert "return_stage_metrics" not in normalized_extra_args
     assert "return_stage_metrics" not in request_args
     warning.assert_not_called()

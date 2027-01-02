@@ -142,8 +142,6 @@ def test_misspelled_declared_root_extra_warns_and_is_not_routed(mock_engine_clie
         messages=[],
         cfg_text_sclae=7.0,
     )
-    # warning_once dedups per process, so assert through the mock rather
-    # than caplog to stay independent of test order.
     warning = mocker.patch("vllm_omni.entrypoints.openai.diffusion_request_utils.logger.warning_once")
 
     normalized_extra_args, diffusion_request_args = serving_chat._normalize_diffusion_request_args(request)
@@ -157,9 +155,6 @@ def test_misspelled_declared_root_extra_warns_and_is_not_routed(mock_engine_clie
 
 def test_directly_consumed_flag_does_not_warn(mock_engine_client, mocker):
     serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    # return_stage_metrics is read directly from the raw request by the
-    # serving layer (_truthy_extra_body_flag) without routing; it must not
-    # be reported as ignored.
     serving_chat._diffusion_extra_body_params = frozenset({"cfg_text_scale"})
     request = ChatCompletionRequest(
         model="test",

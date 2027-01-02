@@ -125,10 +125,6 @@ def normalize_diffusion_request_args(
     declared_fields = registered - serving_fields
     consumer_fields = serving_fields | declared_fields
 
-    # Warn about unrecognized fields from the free-form request sources only;
-    # explicit pydantic fields (model, messages, etc.) are handled upstream.
-    # Fields consumed directly by the serving layer (warning_exempt_fields)
-    # are honored without routing, so they are allowed here as well.
     allowed_request_fields = consumer_fields | set(aliases.values()) | set(warning_exempt_fields)
     _warn_for_unknown_fields(
         root_args,
