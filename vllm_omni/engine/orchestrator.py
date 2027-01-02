@@ -588,6 +588,133 @@ class OrchestratorBase:
             self._dit_load_fail_count: dict[tuple[int, int], int] = {}
 
         self._membership = membership_controller
+        self._rust_lease_tracker: Any = None
+        self._rust_lease_tracker_unavailable: bool = False
+        self._aborted_lease_req_ids: dict[str, None] = {}
+
+    def _get_rust_lease_tracker(self, *, create: bool = True) -> Any:
+        if self._rust_lease_tracker is not None:
+            return self._rust_lease_tracker
+        if not create or self._rust_lease_tracker_unavailable:
+            return None
+        try:
+            from _vllm_omni_native import RustLeaseTracker
+        except ImportError:
+            self._rust_lease_tracker_unavailable = True
+            return None
+        self._rust_lease_tracker = RustLeaseTracker()
+        return self._rust_lease_tracker
+
+    _TRANSFER_HANDLE_SUFFIX: str = "_transfer"
+
+    def _begin_rust_lease_request(self, request_id: str) -> None:
+        self._aborted_lease_req_ids.pop(request_id, None)
+        if (tracker := self._get_rust_lease_tracker(create=False)) is not None:
+            tracker.clear_tombstone(request_id)
+
+    @classmethod
+    def _extract_rust_transfer_descriptors(cls, obj: Any) -> list[tuple[str, bytes, int]]:
+        found: list[tuple[str, bytes, int]] = []
+        seen: set[tuple[str, bytes]] = set()
+        nested = ("metadata", "connector_metadata", "payload_sender_info", "kv_sender_info", "additional_information")
+        mapped = ("connector_metadata", "kv_sender_info", "payload_sender_info")
+        attrs = ("custom_output", "multimodal_output", "prompt", "payload_sender_info", "kv_sender_info")
+
+        def _visit(node: Any, depth: int) -> None:
+            if node is None or depth > 4:
+                return
+            if isinstance(node, dict):
+                desc = node.get("descriptor")
+                pool_name = node.get("pool_name") or node.get("shm_name")
+                if isinstance(desc, (bytes, bytearray, memoryview)) and len(desc) == 64 and isinstance(pool_name, str):
+                    raw = bytes(desc)
+                    try:
+                        mask = int(node.get("reader_mask", 1))
+                    except (TypeError, ValueError):
+                        mask = 0
+                    if (pool_name, raw) not in seen and 1 <= mask <= 0xFF:
+                        seen.add((pool_name, raw))
+                        found.append((pool_name, raw, mask))
+                for k, sub in node.items():
+                    if sub is None or not isinstance(k, str):
+                        continue
+                    if k in nested or k.endswith(cls._TRANSFER_HANDLE_SUFFIX):
+                        _visit(sub, depth + 1)
+                        if isinstance(sub, dict) and k in mapped:
+                            for val in sub.values():
+                                if isinstance(val, dict):
+                                    _visit(val, depth + 2)
+                return
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    _visit(item, depth + 1)
+                return
+            for attr in attrs:
+                if (val := getattr(node, attr, None)) is not None:
+                    _visit(val, depth + 1)
+                    if isinstance(val, dict) and attr in mapped:
+                        for sub_val in val.values():
+                            if isinstance(sub_val, dict):
+                                _visit(sub_val, depth + 2)
+
+        _visit(obj, 0)
+        return found
+
+    def _register_rust_transfer_descriptors(self, request_id: str, *objects: Any) -> bool:
+        descriptors: list[tuple[str, bytes, int]] = []
+        seen: set[tuple[str, bytes]] = set()
+        for obj in objects:
+            for item in self._extract_rust_transfer_descriptors(obj):
+                if (item[0], item[1]) not in seen:
+                    seen.add((item[0], item[1]))
+                    descriptors.append(item)
+        if not descriptors or (tracker := self._get_rust_lease_tracker(create=True)) is None:
+            return True
+        if request_id in self._aborted_lease_req_ids:
+            tracker.abort_request(request_id)
+        aborted = False
+        for pool_name, desc_bytes, reader_mask in descriptors:
+            try:
+                outcome = tracker.register_descriptor(request_id, pool_name, desc_bytes, reader_mask)
+            except Exception as exc:
+                logger.warning(
+                    "[Orchestrator] Rust lease register failed req=%s pool=%s: %s", request_id, pool_name, exc
+                )
+                continue
+            aborted = aborted or bool(outcome.get("cancelled_late_arrival"))
+        return not aborted
+
+    def _reclaim_rust_leases_on_abort(self, request_ids: list[str]) -> None:
+        if not request_ids:
+            return
+        tracker = self._get_rust_lease_tracker(create=False)
+        for request_id in request_ids:
+            if len(self._aborted_lease_req_ids) >= 4096 and request_id not in self._aborted_lease_req_ids:
+                self._aborted_lease_req_ids.pop(next(iter(self._aborted_lease_req_ids)), None)
+            self._aborted_lease_req_ids[request_id] = None
+            if tracker is not None:
+                try:
+                    tracker.abort_request(request_id)
+                except Exception as exc:
+                    logger.warning("[Orchestrator] Rust lease abort reclaim failed for req=%s: %s", request_id, exc)
+
+    def _complete_rust_leases(self, request_ids: list[str]) -> None:
+        if (tracker := self._get_rust_lease_tracker(create=False)) is None:
+            return
+        for request_id in request_ids:
+            try:
+                tracker.complete_request(request_id)
+            except Exception as exc:
+                logger.warning("[Orchestrator] Rust lease completion cleanup failed for req=%s: %s", request_id, exc)
+
+    def _close_rust_lease_tracker(self) -> None:
+        self._aborted_lease_req_ids.clear()
+        tracker, self._rust_lease_tracker = self._rust_lease_tracker, None
+        if tracker is not None:
+            try:
+                tracker.close()
+            except Exception as exc:
+                logger.warning("[Orchestrator] Failed to close RustLeaseTracker: %s", exc)
 
     def _init_metrics_state(
         self,
@@ -745,6 +872,7 @@ class OrchestratorBase:
                 await self._membership.drain_tasks(timeout=10.0)
                 self._membership.shutdown()
 
+            self._close_rust_lease_tracker()
             self._orch_monitor.flush()
             if self.weight_sharing is not None:
                 if self._shared_requests is not None:
@@ -2482,7 +2610,12 @@ class OrchestratorBase:
                     cleanup_ids.append(cid)
         abort_outputs: list[OutputMessage] = []
         if abort:
+            self._reclaim_rust_leases_on_abort(cleanup_ids)
             abort_outputs = await self._abort_request_ids(cleanup_ids)
+        elif trace_error is not None:
+            self._reclaim_rust_leases_on_abort(cleanup_ids)
+        else:
+            self._complete_rust_leases(cleanup_ids)
         self._release_request_bindings(cleanup_ids)
         self._release_stage_transfer_resources(cleanup_ids)
         for request_id in cleanup_ids:
@@ -2762,6 +2895,10 @@ class OrchestratorBase:
         # CFG companion: stash output so parent can bundle [parent, *companions]
         # into source_outputs for the bridge (e.g. thinker2imagegen).
         if finished and self._cfg_tracker.is_companion(req_id):
+            owner_id = self._cfg_tracker.get_parent_id(req_id) or req_id
+            if not self._register_rust_transfer_descriptors(owner_id, output):
+                await self._cleanup_request_ids([req_id])
+                return
             self._cfg_tracker.set_companion_output(req_id, output)
             await self._handle_cfg_companion_ready(req_id)
             await self._cleanup_request_ids([req_id])
@@ -2846,6 +2983,8 @@ class OrchestratorBase:
                 and self._cfg_tracker.has_companions(req_id)
                 and not self._cfg_tracker.all_companions_done(req_id)
             ):
+                if not self._register_rust_transfer_descriptors(req_id, output):
+                    return
                 self._cfg_tracker.defer_parent(req_id, output, stage_id)
             else:
                 stage_params = req_state.sampling_params_list[stage_id]
@@ -3335,6 +3474,8 @@ class OrchestratorBase:
                 continue
 
             if self._cfg_tracker.has_companions(req_id) and not self._cfg_tracker.all_companions_done(req_id):
+                if not self._register_rust_transfer_descriptors(req_id, raw_output):
+                    return
                 self._cfg_tracker.defer_parent(req_id, raw_output, stage_id)
             else:
                 await self._forward_to_next_stage(req_id, stage_id, raw_output, req_state)
@@ -3477,6 +3618,8 @@ class OrchestratorBase:
     ) -> None:
         """Forward output from the current logical stage to the next data-plane stage."""
         next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
+        if not self._register_rust_transfer_descriptors(req_id, output):
+            return
         next_pool = self.stage_pools[next_logical]
         pinned_replica_id = self._session_route(next_logical, req_state)
         if pinned_replica_id is not None:
@@ -3831,6 +3974,12 @@ class OrchestratorBase:
                     )
                     return
                 request_is_current = self.request_states.get(req_id) is req_state
+                if (not yielding or not request_is_current) and not self._register_rust_transfer_descriptors(
+                    req_id, next_input, request
+                ):
+                    if not self._next_stage_input_is_tokens(next_input):
+                        await asyncio.to_thread(self._clear_stage_input_cache, next_logical)
+                    return
                 if yielding or not request_is_current:
                     # Not sent from here, so the sender cache must not count its media as delivered.
                     if not self._next_stage_input_is_tokens(next_input):
@@ -3913,6 +4062,8 @@ class OrchestratorBase:
         requested_replica_id: int | None = None,
     ) -> None:
         """Submit requests built from the source stage's output to the receiver stage."""
+        if not self._register_rust_transfer_descriptors(req_id, requests, submit_kwargs):
+            return
         if req_state.yield_stage_id == source_stage_id:
             await self._return_next_stage_input_to_caller(
                 req_id,
@@ -4365,6 +4516,7 @@ class OrchestratorBase:
 
     def _shutdown_stages(self) -> None:
         """Shutdown all stage pools."""
+        self._close_rust_lease_tracker()
         if self._stages_shutdown:
             return
 
@@ -4509,6 +4661,7 @@ class Orchestrator(OrchestratorBase):
             yield_stage_output=msg.stage_output,
             request_timestamp=_time.time(),
         )
+        self._begin_rust_lease_request(req_id)
         self.request_states[req_id] = req_state
         self._register_running_request(req_state)
         # Ensure LLM stages update core engine request metadata that's now stale
@@ -4716,10 +4869,12 @@ class Orchestrator(OrchestratorBase):
             request_artifact_dirs=set(msg.request_artifact_dirs or ()),
             trace=RequestTrace(self.tracer, request_id, msg.trace_headers) if self.tracer is not None else None,
         )
+        self._begin_rust_lease_request(request_id)
         self.request_states[request_id] = req_state
         self._maybe_attach_native_kv_transfer_params(req_state, prompt)
         self._register_running_request(req_state)
         for role, companion_id in (msg.cfg_companion_ids or {}).items():
+            self._begin_rust_lease_request(companion_id)
             self._cfg_tracker.register_companion(request_id, role, companion_id)
         req_state.streaming.enabled = bool(getattr(prompt, "resumable", False))
         enqueue_ts = msg.enqueue_ts
@@ -4855,6 +5010,7 @@ class Orchestrator(OrchestratorBase):
             )
             return
 
+        self._begin_rust_lease_request(companion_id)
         self._cfg_tracker.register_companion(parent_id, role, companion_id)
 
         companion_state = OrchestratorRequestState(

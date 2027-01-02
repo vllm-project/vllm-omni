@@ -88,6 +88,126 @@ class TestBufferAllocator:
 
         assert len(errors) == 0, f"Thread safety errors: {errors}"
 
+    def test_defer_free_nonblocking_drain_and_oom_sync_oldest_only(self):
+        """Deferred frees stay pending until ready; OOM syncs ONLY the oldest pending event."""
+
+        class _FakeEvent:
+            def __init__(self, ready: bool = False):
+                self.ready = ready
+                self.sync_calls = 0
+
+            def query(self) -> bool:
+                return self.ready
+
+            def synchronize(self) -> None:
+                self.sync_calls += 1
+                self.ready = True
+
+        allocator = BufferAllocator(total_size=128, alignment=64)
+        off0 = allocator.alloc(64)
+        off1 = allocator.alloc(64)
+        assert (off0, off1) == (0, 64)
+
+        ev0, ev1 = _FakeEvent(ready=False), _FakeEvent(ready=False)
+        allocator.defer_free(off0, 64, ev0)
+        allocator.defer_free(off1, 64, ev1)
+        assert allocator.pending_free_count == 2
+        assert allocator.free_blocks == []
+
+        # OOM: must sync ONLY ev0 (oldest), leaving ev1 untouched and pending.
+        reused0 = allocator.alloc(64)
+        assert reused0 == off0
+        assert ev0.sync_calls == 1
+        assert ev1.sync_calls == 0
+        assert allocator.pending_free_count == 1
+
+        # Once ev1 completes on its own, alloc() drains it non-blockingly without synchronize().
+        ev1.ready = True
+        reused1 = allocator.alloc(64)
+        assert reused1 == off1
+        assert ev1.sync_calls == 0
+        assert allocator.pending_free_count == 0
+
+        allocator.free(reused0, 64)
+        allocator.free(reused1, 64)
+        assert allocator.free_blocks == [(0, 128)]
+
+    def test_defer_free_coalescing_alloc_and_multithreaded_contention(self):
+        """alloc() must keep syncing pending events to satisfy larger coalesced sizes and survive concurrent steals."""
+
+        class _FakeEvent:
+            def __init__(self, ready: bool = False):
+                self.ready = ready
+                self.sync_calls = 0
+
+            def query(self) -> bool:
+                return self.ready
+
+            def synchronize(self) -> None:
+                self.sync_calls += 1
+                self.ready = True
+
+        allocator = BufferAllocator(total_size=128, alignment=64)
+        off0 = allocator.alloc(64)
+        off1 = allocator.alloc(64)
+        ev0, ev1 = _FakeEvent(ready=False), _FakeEvent(ready=False)
+        allocator.defer_free(off0, 64, ev0)
+        allocator.defer_free(off1, 64, ev1)
+
+        # Requesting 128B requires syncing BOTH ev0 and ev1 so (0, 64) + (64, 64) coalesce.
+        big_off = allocator.alloc(128)
+        assert big_off == 0
+        assert ev0.sync_calls == 1 and ev1.sync_calls == 1
+        allocator.free(big_off, 128)
+
+        # Multi-threaded contention with deferred frees must not raise spurious MemoryError.
+        errors: list[Exception] = []
+
+        def _worker() -> None:
+            try:
+                for _ in range(40):
+                    off = allocator.alloc(64)
+                    allocator.defer_free(off, 64, _FakeEvent(ready=False))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        allocator.drain_pending(wait=True)
+        assert allocator.free_blocks == [(0, 128)]
+
+    def test_drain_pending_wait_syncs_all(self):
+        """drain_pending(wait=True) synchronizes and reclaims all pending blocks."""
+
+        class _FakeEvent:
+            def __init__(self):
+                self.ready = False
+                self.sync_calls = 0
+
+            def query(self) -> bool:
+                return self.ready
+
+            def synchronize(self) -> None:
+                self.sync_calls += 1
+                self.ready = True
+
+        allocator = BufferAllocator(total_size=128, alignment=64)
+        off0 = allocator.alloc(64)
+        off1 = allocator.alloc(64)
+        ev0, ev1 = _FakeEvent(), _FakeEvent()
+        allocator.defer_free(off0, 64, ev0)
+        allocator.defer_free(off1, 64, ev1)
+
+        assert allocator.drain_pending(wait=False) == 0
+        assert allocator.drain_pending(wait=True) == 2
+        assert ev0.sync_calls == 1 and ev1.sync_calls == 1
+        assert allocator.pending_free_count == 0
+        assert allocator.free_blocks == [(0, 128)]
+
 
 @pytest.mark.cpu
 class TestAllocatorInvariants:
@@ -260,6 +380,68 @@ class TestManagedBuffer:
             assert buf.to_bytes() == expected
         finally:
             buf.release()
+            allocator.drain_pending(wait=True)
+
+    @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for async GPU release test")
+    def test_cuda_managed_buffer_deferred_release_protects_async_clone(self):
+        """Real GPU test: ManagedBuffer.release() must defer freeing until async clone() completes."""
+        slot_bytes = 64 * 1024
+        # 1) 2-slot pool: releasing slot 0 while consume stream is busy keeps slot 0 pending
+        #    and hands out slot 1 non-blockingly without stalling the consume stream.
+        allocator2 = BufferAllocator(total_size=2 * slot_bytes, alignment=4096)
+        pool2 = torch.zeros(2 * slot_bytes, dtype=torch.uint8, device="cuda:0")
+        s_consume = torch.cuda.Stream()
+        s_overwrite = torch.cuda.Stream()
+        work_a = torch.randn((2048, 2048), device="cuda:0", dtype=torch.float32)
+        work_b = torch.randn((2048, 2048), device="cuda:0", dtype=torch.float32)
+        # Warm up cuBLAS so kernel launch overhead is predictable.
+        _ = work_a @ work_b
+        torch.cuda.current_stream().synchronize()
+
+        off0 = allocator2.alloc(slot_bytes)
+        pool2[off0 : off0 + slot_bytes].fill_(0x3C)
+        torch.cuda.current_stream().synchronize()
+        buf0 = ManagedBuffer(allocator2, off0, slot_bytes, pool2)
+
+        with torch.cuda.stream(s_consume):
+            for _ in range(24):
+                _ = work_a @ work_b
+            cloned0 = buf0.tensor.clone()
+            buf0.release()
+
+        assert allocator2.pending_free_count == 1
+        off1 = allocator2.alloc(slot_bytes)
+        assert off1 != off0
+        s_consume.synchronize()
+        assert torch.all(cloned0 == 0x3C).item()
+        assert allocator2.drain_pending(wait=False) == 1
+        allocator2.free(off1, slot_bytes)
+
+        # 2) 1-slot pool (OOM reuse): overwriting reused slot from another stream MUST NOT corrupt
+        #    in-flight async clone() because alloc() syncs the oldest pending release event first.
+        allocator1 = BufferAllocator(total_size=slot_bytes, alignment=4096)
+        pool1 = torch.zeros(slot_bytes, dtype=torch.uint8, device="cuda:0")
+        off = allocator1.alloc(slot_bytes)
+        pool1[off : off + slot_bytes].fill_(0x5A)
+        torch.cuda.current_stream().synchronize()
+        buf = ManagedBuffer(allocator1, off, slot_bytes, pool1)
+
+        with torch.cuda.stream(s_consume):
+            for _ in range(24):
+                _ = work_a @ work_b
+            cloned1 = buf.tensor.clone()
+            buf.release()
+
+        assert allocator1.pending_free_count == 1
+        reused_off = allocator1.alloc(slot_bytes)
+        assert reused_off == off
+        with torch.cuda.stream(s_overwrite):
+            pool1[reused_off : reused_off + slot_bytes].fill_(0xFF)
+        s_consume.synchronize()
+        s_overwrite.synchronize()
+        assert torch.all(cloned1 == 0x5A).item()
+        allocator1.free(reused_off, slot_bytes)
 
 
 def _make_kv_payload(device: str | torch.device = "cpu") -> tuple[KVCacheTransferData, torch.Tensor, torch.Tensor]:
