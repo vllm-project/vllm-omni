@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Shared Covo-Audio prompt constants and construction helpers."""
 
 from __future__ import annotations
@@ -49,8 +52,17 @@ def build_covo_audio_prompt_token_ids(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_text},
     ]
-    return tokenizer.apply_chat_template(
+    ids = tokenizer.apply_chat_template(
         messages,
         tokenize=True,
         add_generation_prompt=True,
     )
+    # Newer transformers returns a BatchEncoding (optionally batched);
+    # older versions returned a flat list of ints. Normalize to a flat
+    # list of ints so prompt_token_ids always satisfies vLLM's
+    # token-id validation.
+    if hasattr(ids, "input_ids"):
+        ids = ids.input_ids
+    if ids and isinstance(ids[0], (list, tuple)):
+        ids = ids[0]
+    return [int(t) for t in ids]
