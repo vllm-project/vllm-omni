@@ -755,7 +755,7 @@ class DuplexSessionConfig:
             DUPLEX_REALTIME_CAPABILITIES,
             duplex_response_format,
         )
-        from vllm_omni.engine.duplex.turn_detection import normalize_turn_detection_session_payload
+        from vllm_omni.engine.realtime.turn_detection import normalize_turn_detection_session_payload
         from vllm_omni.protocol.duplex import (
             RealtimeInputDefaults,
             input_audio_transcription_config,

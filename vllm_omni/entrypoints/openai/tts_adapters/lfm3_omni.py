@@ -7,11 +7,11 @@ import math
 from vllm.utils.async_utils import make_async
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
+from vllm_omni.entrypoints.openai.tts_adapters.base import MaxNewTokensAdapter, PreparedRequest
 
 
 @register_tts_adapter
-class Lfm3OmniTTSAdapter(ARTTSAdapter):
+class Lfm3OmniTTSAdapter(MaxNewTokensAdapter):
     name = "lfm3_omni"
     stage_keys = frozenset({"lfm3_temporal"})
     model_archs = frozenset({"Lfm3OmniForConditionalGeneration", "Lfm3AudioForConditionalGeneration"})
@@ -72,6 +72,3 @@ class Lfm3OmniTTSAdapter(ARTTSAdapter):
 
     async def build(self, request, sampling_params_list, has_inline_ref_audio):
         return PreparedRequest(prompt=await self._prepare_async(request), tts_params={}, model_type=self.name)
-
-    def apply_sampling_overrides(self, sampling_params_list, request, prompt=None, request_id=None):
-        return apply_max_new_tokens(sampling_params_list, request)

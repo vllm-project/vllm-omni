@@ -12,10 +12,9 @@ from vllm.utils.async_utils import make_async
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     PreparedRequest,
     SpeechServingContext,
-    apply_max_new_tokens,
     resolve_stage_model_path,
 )
 from vllm_omni.model_executor.models.chatterbox.conditioning import (
@@ -31,7 +30,7 @@ from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
 CONTROLS = frozenset({"exaggeration", "cfg_weight"})
 
 
-class ChatterboxAdapter(ARTTSAdapter):
+class ChatterboxAdapter(MaxNewTokensAdapter):
     """Build the same conditioned prompts used by offline inference."""
 
     name = "chatterbox_original"
@@ -212,12 +211,6 @@ class ChatterboxAdapter(ARTTSAdapter):
         controls = {name: requested.get(name, default) for name, default in self.default_controls.items()}
         prompt = await self.build_async(request.input, voice, controls)
         return PreparedRequest(prompt=prompt, model_type=self.name)
-
-    def apply_sampling_overrides(
-        self, sampling_params_list: list, request: OpenAICreateSpeechRequest, prompt=None, request_id=None
-    ) -> list:
-        """Honor a request's speech-token cap through the shared adapter helper."""
-        return apply_max_new_tokens(sampling_params_list, request)
 
     def _load_supported_speakers(self) -> list[str]:
         return ["default"]

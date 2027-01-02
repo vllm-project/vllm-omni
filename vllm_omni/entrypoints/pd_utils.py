@@ -1,25 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """PD (Prefill-Decode) disaggregation helpers.
 
 Mixin for OmniBase — keeps omni.py focused on orchestration.
 """
 
 import logging
-import threading
 from dataclasses import asdict, is_dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vllm import SamplingParams
 
-_DEFAULT_MOONCAKE_BOOTSTRAP_PORT = 25201
-
 logger = logging.getLogger(__name__)
 
 
 class PDDisaggregationMixin:
     """Mixin supplying PD disaggregation helpers to OmniBase."""
+
+    if TYPE_CHECKING:
+        _name: str
+
+        @property
+        def stage_configs(self) -> list: ...
 
     def _get_pd_separation_pair(self) -> tuple[int, int] | None:
         """PD prefill/decode indices when ``_init_pd_state`` ran; else ``None``.
@@ -34,12 +37,8 @@ class PDDisaggregationMixin:
         self._pd_separation_pair: tuple[int, int] | None = self.detect_pd_separation_from_stage_configs(
             self.stage_configs
         )
-        self._pd_connector_info: dict[str, Any] | None = None
-        self._pd_kv_params_by_req: dict[str, dict[str, Any]] = {}
-        self._pd_kv_params_lock = threading.Lock()
         if self._pd_separation_pair is not None:
             self._validate_pd_separation_config()
-            self._pd_connector_info = self._get_pd_connector_info()
             p_id, d_id = self._pd_separation_pair
             logger.info(
                 "[%s] PD disaggregation detected: prefill=stage-%d, decode=stage-%d",
@@ -90,7 +89,7 @@ class PDDisaggregationMixin:
             return default
         if isinstance(obj, dict):
             return obj
-        if is_dataclass(obj):
+        if is_dataclass(obj) and not isinstance(obj, type):
             try:
                 return asdict(obj)
             except Exception:
@@ -173,40 +172,6 @@ class PDDisaggregationMixin:
         if p_tp != d_tp:
             raise ValueError(f"PD stages must have matching tensor_parallel_size: prefill={p_tp}, decode={d_tp}")
 
-    def _get_pd_connector_info(self) -> dict[str, Any] | None:
-        """Extract prefill engine KV connector info."""
-        pair = self._get_pd_separation_pair()
-        if pair is None:
-            return None
-
-        p_id, _ = pair
-        p_stage = self.stage_configs[p_id]
-
-        ea = p_stage.engine_args
-        kv_cfg = getattr(ea, "kv_transfer_config", None)
-        if kv_cfg is None and hasattr(ea, "get"):
-            kv_cfg = ea.get("kv_transfer_config")
-        if kv_cfg is None:
-            return None
-
-        kv_cfg_dict = self._kv_cfg_to_dict(kv_cfg)
-        if not kv_cfg_dict:
-            return None
-
-        kv_connector = str(kv_cfg_dict.get("kv_connector", "") or "")
-        extra_cfg = kv_cfg_dict.get("kv_connector_extra_config", {}) or {}
-        if not isinstance(extra_cfg, dict):
-            extra_cfg = self._kv_cfg_to_dict(extra_cfg)
-
-        info: dict[str, Any] = {}
-
-        if "mooncake" in kv_connector.lower():
-            bootstrap_port = extra_cfg.get("mooncake_bootstrap_port", _DEFAULT_MOONCAKE_BOOTSTRAP_PORT)
-            kv_ip = kv_cfg_dict.get("kv_ip") or "127.0.0.1"
-            info["prefill_bootstrap_addr"] = f"{kv_ip}:{bootstrap_port}"
-
-        return info
-
     def _prepare_prefill_sampling_params(self, req_id: str, sp: "SamplingParams") -> "SamplingParams":
         sp = sp.clone()
         sp.max_tokens = 1
@@ -236,32 +201,6 @@ class PDDisaggregationMixin:
         logger.debug("[PD] prefill SP: req=%s kv_transfer_params=%s", req_id, merged)
         return sp
 
-    def _pop_pd_kv_params(self, req_id: str, fallback: Any | None = None) -> dict[str, Any] | None:
-        kv_params = self._normalize_kv_transfer_params(fallback)
-        with self._pd_kv_params_lock:
-            stored = self._pd_kv_params_by_req.pop(req_id, None)
-        if kv_params is None:
-            kv_params = stored
-        return kv_params
-
-    def _drop_pd_kv_params(self, req_id: str) -> None:
-        with self._pd_kv_params_lock:
-            self._pd_kv_params_by_req.pop(req_id, None)
-
-    def _extract_kv_transfer_params(self, engine_outputs: Any) -> dict[str, Any] | None:
-        """Extract kv_transfer_params from engine outputs (if available)."""
-        outputs = engine_outputs if isinstance(engine_outputs, list) else [engine_outputs]
-        for output in outputs:
-            kv_params = getattr(output, "kv_transfer_params", None)
-            if kv_params is not None:
-                return self._normalize_kv_transfer_params(kv_params)
-        return None
-
-    def _is_pd_routing(self, stage_id: int, next_stage_id: int) -> bool:
-        """True when edge stage_id → next_stage_id is the prefill→decode boundary."""
-        pair = self._get_pd_separation_pair()
-        return pair is not None and pair == (stage_id, next_stage_id)
-
     def _maybe_expand_sampling_params(self, sampling_params_list: list) -> list:
         """Auto-duplicate thinker SP for decode stage when user provides N-1 params."""
         pair = self._get_pd_separation_pair()
@@ -273,78 +212,3 @@ class PDDisaggregationMixin:
         sp_list = list(sampling_params_list)
         sp_list.insert(d_id, sp_list[p_id])
         return sp_list
-
-    def _build_decode_kv_params(
-        self,
-        req_id: str,
-        sp_next: "SamplingParams",
-        prefill_kv_params: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Build decode-side kv_transfer_params dict."""
-        decode_kv_params: dict[str, Any] = {
-            "do_remote_decode": False,
-            "do_remote_prefill": True,
-            "transfer_id": f"xfer-{req_id}",
-        }
-
-        if sp_next.extra_args:
-            existing = self._normalize_kv_transfer_params(sp_next.extra_args.get("kv_transfer_params"))
-            if existing:
-                decode_kv_params.update(existing)
-
-        if self._pd_connector_info:
-            baddr = self._pd_connector_info.get("prefill_bootstrap_addr")
-            if baddr is not None and "remote_bootstrap_addr" not in decode_kv_params:
-                decode_kv_params["remote_bootstrap_addr"] = baddr
-
-        if prefill_kv_params:
-            decode_kv_params.update(prefill_kv_params)
-
-        decode_kv_params["do_remote_prefill"] = True
-        decode_kv_params["do_remote_decode"] = False
-        if not decode_kv_params.get("transfer_id"):
-            decode_kv_params["transfer_id"] = f"xfer-{req_id}"
-
-        return decode_kv_params
-
-    def _prepare_pd_decode_routing(
-        self,
-        req_id: str,
-        prompt: Any,
-        sp_template: "SamplingParams",
-        prefill_kv_fallback: Any | None = None,
-        engine_outputs: Any | None = None,
-    ) -> tuple[list, "SamplingParams"]:
-        """Prepare next_inputs and sampling params for prefill→decode routing.
-
-        Used by both sync (omni.py) and async (async_omni.py) paths.
-
-        Returns:
-            (next_inputs, sp_next) ready to submit to the decode stage.
-        """
-        next_inputs = [prompt] if not isinstance(prompt, list) else prompt
-
-        sp_next = sp_template.clone()
-        if sp_next.extra_args is None:
-            sp_next.extra_args = {}
-
-        if engine_outputs is not None:
-            prefill_kv = self._extract_kv_transfer_params(engine_outputs)
-        else:
-            prefill_kv = self._pop_pd_kv_params(req_id, prefill_kv_fallback)
-
-        decode_kv_params = self._build_decode_kv_params(req_id, sp_next, prefill_kv)
-        sp_next.extra_args["kv_transfer_params"] = decode_kv_params
-
-        logger.debug(
-            "[PD] routing req=%s, remote_request_id=%s",
-            req_id,
-            decode_kv_params.get("remote_request_id", "NOT SET"),
-        )
-        if "remote_request_id" not in decode_kv_params:
-            logger.warning(
-                "[PD] remote_request_id NOT SET for req %s. Apply mooncake_connector.py patch to fix.",
-                req_id,
-            )
-
-        return next_inputs, sp_next

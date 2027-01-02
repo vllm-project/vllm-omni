@@ -24,6 +24,26 @@ from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("arrays_only", [False, True])
+def test_normalize_video_batches_and_frames(arrays_only):
+    batch = np.zeros((2, 4, 8, 8, 3))
+    single = torch.zeros(4, 8, 8, 3)
+    videos = video_api_utils.normalize_video_outputs([batch, single], arrays_only=arrays_only)
+    assert [v.shape for v in videos] == [(4, 8, 8, 3)] * 3
+    assert videos[-1] is single
+    for frames in ([single[0], single[1]], [Image.new("RGB", (8, 8))]):
+        assert video_api_utils.normalize_video_outputs(frames, arrays_only=arrays_only)[0] is frames
+        nested = [frames]
+        assert video_api_utils.normalize_video_outputs(nested, arrays_only=arrays_only) is nested
+
+
+def test_only_http_splits_other_array_like_batches(mocker):
+    batch = mocker.MagicMock(ndim=5, shape=(2, 4, 8, 8, 3))
+    batch.__getitem__.side_effect = ["first", "second"]
+    assert video_api_utils.normalize_video_outputs(batch) == ["first", "second"]
+    assert video_api_utils.normalize_video_outputs(batch, arrays_only=True) == [batch]
+
+
 def _png_bytes(size: tuple[int, int] = (2, 1)) -> bytes:
     buffer = BytesIO()
     Image.new("RGB", size, color=(12, 34, 56)).save(buffer, format="PNG")

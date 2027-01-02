@@ -14,13 +14,22 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.mark.parametrize(
-    ("path", "engine_method"),
+    ("engine_method", "overrides"),
     [
-        ("/start_profile", "start_profile"),
-        ("/stop_profile", "stop_profile"),
+        ("start_profile", {}),
+        ("stop_profile", {}),
+        (
+            "start_profile",
+            {
+                "profile_prefix": "trace",
+                "delay_iterations": 0,
+                "max_iterations": 4,
+                "profiler_kwargs": {"record_shapes": False},
+            },
+        ),
     ],
 )
-def test_profiler_endpoint_forwards_selected_stages(path: str, engine_method: str) -> None:
+def test_profiler_endpoint_forwards_selected_stages(engine_method: str, overrides: dict[str, object]) -> None:
     engine_client = SimpleNamespace(
         start_profile=AsyncMock(),
         stop_profile=AsyncMock(),
@@ -30,11 +39,11 @@ def test_profiler_endpoint_forwards_selected_stages(path: str, engine_method: st
     app.include_router(api_server.profiler_router)
     app.state.engine_client = engine_client
 
-    response = TestClient(app).post(path, json={"stages": [1]})
+    response = TestClient(app).post(f"/{engine_method}", json={"stages": [1], **overrides})
 
     assert response.status_code == 200
     assert response.json() == {"status": "SUCCESS"}
-    getattr(engine_client, engine_method).assert_awaited_once_with(stages=[1])
+    getattr(engine_client, engine_method).assert_awaited_once_with(stages=[1], **overrides)
 
 
 @pytest.mark.parametrize("endpoint", ["start_profile", "stop_profile"])

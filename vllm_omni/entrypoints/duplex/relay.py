@@ -20,8 +20,8 @@ from websockets.asyncio.client import ClientConnection, unix_connect
 from websockets.asyncio.server import ServerConnection, unix_serve
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
-from vllm_omni.entrypoints.duplex.websocket import MAX_EVENT_BYTES, SendJson
+from vllm_omni.entrypoints.openai.realtime.duplex.realtime_input import RealtimeEnvelope
+from vllm_omni.entrypoints.openai.realtime.duplex.websocket import MAX_EVENT_BYTES, SendJson
 from vllm_omni.tracing import capture_trace_headers, use_trace_headers
 
 _ADMISSION_TIMEOUT = 60.0

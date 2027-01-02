@@ -42,5 +42,7 @@ def test_api_server_does_not_import_client_package() -> None:
 
 def test_duplex_serving_stack_does_not_import_client_package() -> None:
     duplex_pkg = _REPO_ROOT / "vllm_omni/entrypoints/duplex"
-    offenders = [path.name for path in sorted(duplex_pkg.glob("*.py")) if _imports_clients_package(path)]
+    realtime = _REPO_ROOT / "vllm_omni/entrypoints/openai/realtime/duplex"
+    sources = [*duplex_pkg.glob("*.py"), *realtime.glob("*.py")]
+    offenders = [path.name for path in sorted(sources) if _imports_clients_package(path)]
     assert not offenders, f"duplex serving modules import the client package: {offenders}"

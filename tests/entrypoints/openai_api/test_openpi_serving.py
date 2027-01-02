@@ -16,6 +16,7 @@ from vllm import SamplingParams
 
 from vllm_omni.entrypoints.openpi import connection as openpi_connection
 from vllm_omni.entrypoints.openpi import serving as openpi_serving
+from vllm_omni.entrypoints.robot import serving as robot_serving
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -593,7 +594,7 @@ class MultiStageEngine:
 
 
 def test_multi_stage_policy_gets_prompt_and_params_for_every_stage(monkeypatch):
-    monkeypatch.setattr(openpi_serving, "resolve_obj_by_qualname", lambda path: FakePromptBuilder)
+    monkeypatch.setattr(robot_serving, "resolve_obj_by_qualname", lambda path: FakePromptBuilder)
     engine = MultiStageEngine()
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=engine)
     assert serving.prompt_builder.model_config is engine.model_config
@@ -613,7 +614,7 @@ def test_multi_stage_policy_gets_prompt_and_params_for_every_stage(monkeypatch):
 
 
 def test_multi_stage_policy_samples_n_on_the_first_stage(monkeypatch):
-    monkeypatch.setattr(openpi_serving, "resolve_obj_by_qualname", lambda path: FakePromptBuilder)
+    monkeypatch.setattr(robot_serving, "resolve_obj_by_qualname", lambda path: FakePromptBuilder)
     engine = MultiStageEngine()
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=engine)
 

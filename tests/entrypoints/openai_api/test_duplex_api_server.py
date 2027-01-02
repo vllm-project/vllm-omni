@@ -16,7 +16,7 @@ from starlette.datastructures import State
 from starlette.websockets import WebSocketDisconnect
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 
-import vllm_omni.entrypoints.duplex.openai as duplex_openai
+import vllm_omni.entrypoints.openai.realtime.turn.serving as turn_serving
 from vllm_omni.config import stage_config
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig, PipelineConfig, StagePipelineConfig
@@ -31,13 +31,34 @@ from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
+
+def test_realtime_adapters_prioritize_translation_then_ming3_then_turn():
+    from starlette.datastructures import State
+
+    from vllm_omni.entrypoints.openai.realtime.adapters.hy_simulmt import HySimulMTRealtimeHandler
+    from vllm_omni.entrypoints.openai.realtime.adapters.ming3 import Ming3RealtimeHandler
+    from vllm_omni.entrypoints.openai.realtime.registry import resolve_turn_handler
+
+    state = State()
+    assert resolve_turn_handler(state) is None
+    state.openai_realtime_handler = object()
+    assert resolve_turn_handler(state) is state.openai_realtime_handler
+    state.openai_serving_chat = SimpleNamespace(_ming3_speech_service=object())
+    handler = resolve_turn_handler(state)
+    assert isinstance(handler, Ming3RealtimeHandler) and handler.chat is state.openai_serving_chat
+    state.openai_serving_transcription = SimpleNamespace(
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=["HYV3SpeechForCausalLM"]))
+    )
+    handler = resolve_turn_handler(state)
+    assert isinstance(handler, HySimulMTRealtimeHandler) and handler.serving is state.openai_serving_transcription
+
+
 # ``app.state`` of a duplex-only server. Presence is not enough: a route whose
 # handler is missing answers "not available", so "not wired" is written as None.
 _DUPLEX_APP_STATE_KEYS = {
     "engine_client",
     "log_stats",
     "args",
-    "sleeping_stages",
     "stage_configs",
     "vllm_config",
     "diffusion_engine",
@@ -75,7 +96,6 @@ _DUPLEX_MUST_BE_NONE = _DUPLEX_APP_STATE_KEYS - {
     "engine_client",
     "log_stats",
     "args",
-    "sleeping_stages",
     "stage_configs",
     "vllm_config",
     "openai_serving_models",
@@ -175,8 +195,8 @@ async def test_realtime_handler_passes_both_vad_providers(monkeypatch) -> None:
     async def _no_warmup(_websocket) -> None:
         return None
 
-    monkeypatch.setattr(realtime_connection, "OpenAIFullDuplexConnection", _RecordingConnection)
-    monkeypatch.setattr(duplex_openai, "wait_for_duplex_warmup", _no_warmup)
+    monkeypatch.setattr(realtime_connection, "TurnRealtimeConnection", _RecordingConnection)
+    monkeypatch.setattr(turn_serving, "wait_for_duplex_warmup", _no_warmup)
     config = DuplexSessionRuntimeConfig(
         server_vad_model_path="/silero.onnx",
         semantic_vad_model_path="/smart-turn.onnx",
@@ -465,7 +485,7 @@ class _RecordingHandler:
     def __init__(self) -> None:
         self.queries: list[dict[str, str]] = []
 
-    async def handle_realtime_session(self, websocket) -> None:
+    async def handle_websocket(self, websocket) -> None:
         await websocket.accept()
         self.queries.append(dict(websocket.query_params))
         await websocket.send_json({"type": "session.created", "session": {"id": "duplex-test"}})
@@ -644,11 +664,12 @@ async def test_duplex_chat_initialization_respects_model_gates(
     chat_ctor = mocker.patch.object(api_server, "OmniOpenAIServingChat")
     engine = _FakeDuplexOmni()
     engine._capabilities = DuplexCapabilities(supports_chat_completions=supports_chat)
-    mocker.patch.object(engine, "get_supported_tasks", return_value=supported_tasks)
+    get_tasks = mocker.patch.object(engine, "get_supported_tasks", return_value=supported_tasks)
     state = State()
 
     await api_server.omni_init_app_state(engine, state, _minimal_args())
 
+    get_tasks.assert_awaited_once_with()
     assert state.openai_serving_chat is None
     assert state.openai_serving_chat_batch is None
     renderer_ctor.assert_not_called()

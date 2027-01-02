@@ -1009,33 +1009,33 @@ async def test_nonpositive_video_start_timeout_expires_immediately(mocker, timeo
     assert ws.sent_json == [{"type": "error", "message": "Timeout waiting for session.start"}]
 
 
+def _two_chunk_app(mocker: MockerFixture, *, stall_timeout: float = 5.0):
+    async def generate(*_args, **_kwargs):
+        for finished in (False, True):
+            if finished:
+                await asyncio.sleep(0.3)
+            yield OmniRequestOutput.from_diffusion(
+                request_id="req-ws",
+                images=[_fake_video_frames(2)],
+                final_output_type="image",
+                finished=finished,
+            )
+
+    return _build_test_app(
+        mocker=mocker,
+        streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
+        mock_generate=generate,
+        stall_timeout=stall_timeout,
+    )
+
+
 class TestStreamingVideoOutputStallTimeout:
     """Stall-timeout and session.ping behavior."""
 
     def test_long_generation_without_client_messages_succeeds(self, mocker: MockerFixture):
         """Engine progress between yields keeps the session alive without client pings."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-            stall_timeout=0.5,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker, stall_timeout=0.5)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime/video") as ws:
@@ -1153,26 +1153,7 @@ class TestStreamingVideoOutputPromptUpdate:
     def test_prompt_update_accepted_during_streaming(self, mocker: MockerFixture):
         """A valid interaction during generation is forwarded to the engine and acknowledged."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime/video") as ws:
@@ -1211,26 +1192,7 @@ class TestStreamingVideoOutputPromptUpdate:
     def test_prompt_update_rejects_duplicate_event_id(self, mocker: MockerFixture):
         """Any repeated event_id is rejected at the session API boundary."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
 
         interaction = {
             "type": "session.interaction",
@@ -1269,26 +1231,7 @@ class TestStreamingVideoOutputPromptUpdate:
     def test_prompt_update_forwards_transition_chunks(self, mocker: MockerFixture):
         """transition_chunks is passed through to the engine client."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime/video") as ws:
@@ -1323,26 +1266,7 @@ class TestStreamingVideoOutputPromptUpdate:
     def test_prompt_update_rejects_empty_prompt(self, mocker: MockerFixture):
         """An empty prompt is rejected before calling the engine."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime/video") as ws:
@@ -1371,26 +1295,7 @@ class TestStreamingVideoOutputPromptUpdate:
     ):
         """Non-integral or negative transition_chunks returns an error."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
 
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime/video") as ws:
@@ -1418,26 +1323,7 @@ class TestStreamingVideoOutputPromptUpdate:
     def test_prompt_update_engine_failure_returns_error(self, mocker: MockerFixture):
         """Engine failures during interaction are surfaced to the client."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
         engine_client.submit_interaction_async.side_effect = RuntimeError("engine unavailable")
 
         with TestClient(app) as client:
@@ -1661,26 +1547,7 @@ class TestStreamingVideoOutputPromptUpdate:
     def test_composite_prompt_and_camera_interaction_forwarded(self, mocker: MockerFixture):
         """Prompt + camera multi_modal_data is admitted and forwarded to the engine."""
 
-        async def mock_generate(*_args, **_kwargs):
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=False,
-            )
-            await asyncio.sleep(0.3)
-            yield OmniRequestOutput.from_diffusion(
-                request_id="req-ws",
-                images=[_fake_video_frames(2)],
-                final_output_type="image",
-                finished=True,
-            )
-
-        app, _handler, engine_client = _build_test_app(
-            mocker=mocker,
-            streaming_chunks=[(b"mp4-chunk-0", False), (b"mp4-chunk-1", True)],
-            mock_generate=mock_generate,
-        )
+        app, _handler, engine_client = _two_chunk_app(mocker)
 
         camera_payload = {
             "mode": "target",
@@ -1748,6 +1615,19 @@ class TestStreamingVideoOutputExtraParams:
 
         assert excinfo.value.status_code == HTTPStatus.BAD_REQUEST.value
         assert "preencode_mp4" in excinfo.value.detail
+
+    async def test_explicit_video_overrides_and_lora_stack(self):
+        request = VideoGenerationRequest(
+            prompt="p",
+            seed=0,
+            guidance_scale=0.0,
+            flow_shift=1.0,
+            lora=[{"name": "a", "path": "/a"}, {"name": "b", "path": "/b", "scale": 0.25}],
+        )
+        _, params, _ = await self._handler()._build_prompt_and_sampling_params(request)
+        assert (params.seed, params.guidance_scale, params.extra_args["flow_shift"]) == (0, 0.0, 1.0)
+        assert [item.lora_name for item in params.lora_request] == ["a", "b"]
+        assert params.lora_scale == [1.0, 0.25]
 
     async def test_other_extra_params_still_reach_the_engine(self):
         request = VideoGenerationRequest(prompt="p", extra_params={"flow_shift": 3.0})

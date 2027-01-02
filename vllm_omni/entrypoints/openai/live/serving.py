@@ -8,7 +8,7 @@ import math
 import threading
 from typing import Any
 
-from fastapi import WebSocket
+from fastapi import APIRouter, WebSocket
 from starlette.datastructures import State
 from vllm.logger import init_logger
 
@@ -19,6 +19,7 @@ from vllm_omni.entrypoints.openai.live.processor import LiveSessionProcessor, Pr
 from vllm_omni.metrics.live import LiveSessionMetrics
 
 logger = init_logger(__name__)
+router = APIRouter()
 
 
 def init_live_app_state(engine_client: Any, state: State) -> None:
@@ -127,3 +128,9 @@ async def serve_live_session(websocket: WebSocket) -> None:
         metrics=LiveSessionMetrics(model_name, log_stats=bool(getattr(state, "log_stats", True))),
     )
     await handler.run()
+
+
+@router.websocket("/v1/live/sessions")
+async def live_sessions_websocket(websocket: WebSocket):
+    """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
+    await serve_live_session(websocket)

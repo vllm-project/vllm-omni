@@ -539,6 +539,37 @@ class ARTTSAdapter(TTSModelAdapter):
 
     backend: ClassVar[str] = "ar"
 
+    def _validate_voice_clone_input(self, request: "OpenAICreateSpeechRequest") -> str | None:
+        """Resolve uploaded speakers and require a transcript when cloning from audio."""
+        server = self.ctx.server
+        err = server._apply_uploaded_speaker(request)
+        if err:
+            return err
+        if not request.input or not request.input.strip():
+            return "Input text cannot be empty"
+
+        if request.ref_audio is not None:
+            fmt_err = server._validate_ref_audio_format(request.ref_audio)
+            if fmt_err:
+                return fmt_err
+            if not request.ref_text or not request.ref_text.strip():
+                return "Voice cloning requires 'ref_text' (transcript of the reference audio)"
+
+        return None
+
+
+class MaxNewTokensAdapter(ARTTSAdapter):
+    """AR speech models whose only sampling override is the first stage's token limit."""
+
+    def apply_sampling_overrides(
+        self,
+        sampling_params_list: list,
+        request: "OpenAICreateSpeechRequest",
+        prompt: dict[str, Any] | None = None,
+        request_id: str | None = None,
+    ) -> list:
+        return apply_max_new_tokens(sampling_params_list, request)
+
 
 class DiffusionTTSAdapter(TTSModelAdapter):
     """Adapter for pure-diffusion pipelines served through the diffusion engine.

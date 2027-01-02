@@ -3,16 +3,15 @@
 """Higgs-Audio v2 serving adapter."""
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 from vllm.inputs import tokens_input
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     PreparedRequest,
-    apply_max_new_tokens,
     conditioning_cache_salt,
     resolve_stage_model_path,
 )
@@ -22,7 +21,7 @@ if TYPE_CHECKING:
 
 
 @register_tts_adapter
-class HiggsAudioV2Adapter(ARTTSAdapter):
+class HiggsAudioV2Adapter(MaxNewTokensAdapter):
     @property
     def engine_client(self):
         return self.ctx.engine_client
@@ -49,6 +48,8 @@ class HiggsAudioV2Adapter(ARTTSAdapter):
             input_ids_to_python_list,
         )
 
+        if isinstance(request.ref_audio, list):
+            raise ValueError("higgs_audio_v2 requires a single ref_audio string")
         processor = await self._resolve_higgs_audio_v2_processor()
 
         if request.ref_audio is None:
@@ -95,8 +96,6 @@ class HiggsAudioV2Adapter(ARTTSAdapter):
         processor = AutoProcessor.from_pretrained(model_path)
         self._higgs_audio_v2_processor = processor
         return processor
-
-    # ---- higgs-audio v3 ----
 
     stage_keys = frozenset({"higgs_audio_v2"})
     name = "higgs_audio_v2"
@@ -173,9 +172,9 @@ class HiggsAudioV2Adapter(ARTTSAdapter):
         if MULTI_SPEAKER_TAG_PATTERN.search(request.input):
             return "higgs_audio_v2 v1 does not support multi-speaker [SPEAKERn] tags; remove the tag from the input"
 
-        if request.max_new_tokens is not None:
-            if request.max_new_tokens < self.max_new_tokens_min:
-                return f"max_new_tokens must be at least {self.max_new_tokens_min}"
+        if request.max_new_tokens is not None and request.max_new_tokens < self.max_new_tokens_min:
+            return f"max_new_tokens must be at least {self.max_new_tokens_min}"
+        return None
 
     async def build(
         self, request: "OpenAICreateSpeechRequest", sampling_params_list: list, has_inline_ref_audio: bool
@@ -189,12 +188,3 @@ class HiggsAudioV2Adapter(ARTTSAdapter):
                 additional["voice_name"] = voice_lower
                 additional["voice_created_at"] = server._voice_created_at(voice_lower)
         return PreparedRequest(prompt=prompt, tts_params={}, model_type="higgs_audio_v2")
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: "OpenAICreateSpeechRequest",
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        return apply_max_new_tokens(sampling_params_list, request)

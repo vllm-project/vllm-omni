@@ -48,6 +48,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
 from vllm_omni.entrypoints.openai.serving_video import EncodedVideoResult, OmniOpenAIServingVideo, ReferenceImage
 from vllm_omni.entrypoints.openai.storage import LocalStorageManager, LocalStorageTTLManager
 from vllm_omni.entrypoints.openai.stores import AsyncDictStore, TaskRegistry
+from vllm_omni.entrypoints.openai.video.generation import api_router as video_router
 from vllm_omni.entrypoints.openai.video.generation import helpers as video_generation_helpers
 from vllm_omni.entrypoints.openai.video.generation.helpers import (
     MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES,
@@ -157,10 +158,7 @@ def test_raw_and_base64_encoders_receive_persistent_converter(mocker: MockerFixt
         model_name="test-model",
     )
     assert handler._video_frame_converter.max_workers == 8
-    raw_encoder = mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"encoded-video",
-    )
+    raw_encoder = _mock_encode_video_bytes(mocker, b"encoded-video")
     base64_encoder = mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video.encode_video_base64",
         return_value="encoded-video",
@@ -198,10 +196,7 @@ def test_remote_diffusion_stage_enables_borrowed_frames_for_both_video_responses
     engine = FakeAsyncOmni()
     engine.stage_configs = [stage]
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model", stage_configs=engine.stage_configs)
-    raw_encoder = mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"encoded-video",
-    )
+    raw_encoder = _mock_encode_video_bytes(mocker, b"encoded-video")
     base64_encoder = mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video.encode_video_base64",
         return_value="encoded-video",
@@ -243,7 +238,7 @@ def test_preencode_rejects_invalid_batch_frames_before_generation(batch_frames, 
 
 
 def test_preencode_opt_out_skips_batch_frame_validation(mocker: MockerFixture):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = FakeAsyncOmni()
     engine.model_class_name = "MiniMaxH3Pipeline"
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
@@ -315,7 +310,7 @@ def test_h3_default_preencode_keeps_the_requested_frame_rate(
 
 @pytest.mark.parametrize("interpolate", [False, True])
 def test_h3_default_preencode_skips_frame_interpolation_requests(mocker: MockerFixture, interpolate):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = FakeAsyncOmni()
     engine.model_class_name = "MiniMaxH3Pipeline"
     handler = OmniOpenAIServingVideo.for_diffusion(engine, model_name="test-model")
@@ -688,6 +683,7 @@ def isolated_video_backends(tmp_path, monkeypatch):
     monkeypatch.setattr(stores, "JOB_STORE", store)
     monkeypatch.setattr(stores, "JOB_TASKS", tasks)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
     return store, tasks, storage
 
@@ -758,7 +754,7 @@ async def test_server_worker_keeps_engine_alive_until_http_shutdown(monkeypatch,
         del engine_client
         return None
 
-    async def fake_init_app_state(engine_client, state, args):
+    async def fake_init_app_state(engine_client, state, args, *, engine_tasks):
         del engine_client, state, args
         events.append("init_app_state")
 
@@ -846,7 +842,7 @@ def test_vidu_s3_rejects_http_video_generation(
         if typed_stage
         else StageConfigFactory.create_default_diffusion(options)
     )
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"encoded-video")
+    _mock_encode_video_bytes(mocker, b"encoded-video")
 
     response = test_client.post(endpoint, data={"prompt": "A person speaking."})
 
@@ -920,6 +916,14 @@ def _cosmos3_stage_configs():
     ]
 
 
+def _mock_encode_video_bytes(mocker: MockerFixture, return_value: bytes = b"fake-video-bytes"):
+    """Mock the raw-bytes encoder used by both video endpoints."""
+    return mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=return_value,
+    )
+
+
 def _wait_for_status(client: TestClient, video_id: str, status: str, timeout_s: float = 30.0):
     deadline = time.monotonic() + timeout_s
     last_payload = None
@@ -945,10 +949,7 @@ def test_async_video_generation_bypasses_base64(test_client, mocker: MockerFixtu
     """Regression test: Ensure async video generation saves raw bytes directly
     without bouncing through base64 encoding."""
     # We mock _encode_video_bytes (the correct path)
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"raw-mp4-bytes",
-    )
+    _mock_encode_video_bytes(mocker, b"raw-mp4-bytes")
 
     # We assert that encode_video_base64 is never called
     mock_base64 = mocker.patch(
@@ -982,10 +983,7 @@ def test_lance_custom_video_frames_override_placeholder_images(endpoint, test_cl
         yield result
 
     engine.generate = _generate
-    encoder = mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"encoded-video",
-    )
+    encoder = _mock_encode_video_bytes(mocker, b"encoded-video")
 
     response = test_client.post(
         endpoint,
@@ -1030,10 +1028,7 @@ def test_empty_custom_video_frames_do_not_fall_back_to_placeholder_images():
 def test_async_video_generation_with_audio_bypasses_base64(test_client, mocker: MockerFixture):
     """Regression test: Ensure async video generation passes audio through
     generate_video_bytes without bouncing through base64 encoding."""
-    mock_encode = mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"raw-mp4-bytes",
-    )
+    mock_encode = _mock_encode_video_bytes(mocker, b"raw-mp4-bytes")
 
     mock_base64 = mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video.encode_video_base64",
@@ -1106,10 +1101,7 @@ def test_t2v_video_generation_form(test_client, mocker: MockerFixture):
 def test_i2v_video_generation_form(test_client, mocker: MockerFixture):
     image_bytes = _make_test_image_bytes((48, 32))
 
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={"prompt": "A bear playing with yarn."},
@@ -1132,10 +1124,7 @@ def test_i2v_video_generation_form(test_client, mocker: MockerFixture):
 def test_i2v_video_generation_resizes_input_to_requested_dimensions(test_client, mocker: MockerFixture):
     image_bytes = _make_test_image_bytes((48, 32))
 
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -1261,10 +1250,7 @@ def test_i2v_cosmos3_reference_geometry_reaches_pipeline(model_class_name, expec
 
 def test_i2v_extra_params_dimensions_preserve_input_image_geometry(test_client, mocker: MockerFixture):
     image_bytes = _make_test_image_bytes((48, 48))
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -1331,10 +1317,7 @@ def test_video_generation_bridges_request_fields(generation_request, expected_nu
 
 def test_magi2_i2v_preserves_reference_geometry_for_model_preprocessing(test_client, mocker: MockerFixture):
     image_bytes = _make_test_image_bytes((48, 32))
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "Magi2Pipeline"
 
@@ -1406,7 +1389,7 @@ def test_r1_http_rejects_mixed_references_before_decode(endpoint, kind, test_cli
 
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
 def test_r1_http_preserves_ordered_images(endpoint, test_client, mocker):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "TaoMateR1Pipeline"
     sizes = [(48, 32), (32, 48)]
@@ -1703,10 +1686,7 @@ def test_kandinsky6_serving_defers_checkpoint_defaults_and_preserves_explicit_va
 
 
 def test_i2v_video_generation_with_image_reference_form(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -1772,10 +1752,7 @@ def test_i2v_video_generation_follows_allowed_image_redirect(test_client, mocker
 
     monkeypatch.setattr(envs, "VLLM_MEDIA_URL_ALLOW_REDIRECTS", True)
     monkeypatch.setattr(video_api_utils.httpx, "AsyncClient", _client_factory)
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
 
     response = test_client.post(
         "/v1/videos",
@@ -1799,10 +1776,7 @@ def test_i2v_video_generation_follows_allowed_image_redirect(test_client, mocker
 def test_v2v_video_generation_form(test_client, mocker: MockerFixture):
     video_bytes = _make_test_video_bytes((32, 24), num_frames=3)
 
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={"prompt": "Continue this motion."},
@@ -1824,10 +1798,7 @@ def test_v2v_video_generation_form(test_client, mocker: MockerFixture):
 
 
 def test_r9_typed_video_reference_form(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -1850,10 +1821,7 @@ def test_r9_typed_video_reference_form(test_client, mocker: MockerFixture):
 
 
 def test_r5_mixed_image_video_audio_references_and_fanout(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     test_client.app.state.openai_serving_video._engine_client.model_class_name = "MiniMaxH3Pipeline"
     response = test_client.post(
         "/v1/videos",
@@ -1897,10 +1865,7 @@ def test_multi_video_generation_preserves_uploaded_files_until_generation(
     test_client,
     mocker: MockerFixture,
 ):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     test_client.app.state.openai_serving_video._engine_client.model_class_name = "MiniMaxH3Pipeline"
     response = test_client.post(
         endpoint,
@@ -1990,7 +1955,7 @@ def _prepare_captured_h3_references(monkeypatch, engine):
     ],
 )
 def test_h3_multipart_references_pack_in_upload_order(test_client, mocker: MockerFixture, monkeypatch, uploads, labels):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
     files = {
@@ -2029,7 +1994,7 @@ def test_h3_multipart_references_pack_in_upload_order(test_client, mocker: Mocke
 def test_h3_multipart_references_place_audio_reference_last(
     test_client, mocker: MockerFixture, monkeypatch, uploads, labels
 ):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
     files = {
@@ -2054,7 +2019,7 @@ def test_h3_multipart_references_place_audio_reference_last(
 
 
 def test_h3_typed_references_pack_images_videos_then_audio(test_client, mocker: MockerFixture, monkeypatch):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
     images = [
@@ -2195,10 +2160,7 @@ def test_typed_stage_drives_video_capability_checks():
 def test_latent_edit_uploads_reach_generation_and_are_cleaned(
     model_class, endpoint, test_client, mocker: MockerFixture
 ):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = model_class
     video_mask: object = [[[0.0, 1.0], [0.5, 1.0]]]
@@ -2247,7 +2209,7 @@ def test_latent_edit_uploads_reach_generation_and_are_cleaned(
     "fields, output", [({}, "2560x1440"), ({"seconds": "15", "output_size": "3840x2160"}, "3840x2160")]
 )
 def test_ic_output_size_keeps_the_source_canvas(test_client, mocker, path, fields, output):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "RegenerateH3Pipeline"
     response = test_client.post(
@@ -2276,10 +2238,7 @@ def test_ic_rejects_invalid_delivery_size(test_client, fields):
 
 
 def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
 
@@ -2308,10 +2267,7 @@ def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixt
 def test_complete_mp4_requests_preencode_by_model_default(
     test_client, mocker: MockerFixture, model_class_name, extra_params, expected
 ):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     if model_class_name is not None:
         engine.model_class_name = model_class_name
@@ -2439,10 +2395,7 @@ def _guide_files():
 
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
 def test_h3_timeline_guides_reach_generation_and_are_cleaned(endpoint, test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
     captured_bytes = {}
@@ -2595,10 +2548,7 @@ def test_create_video_cleans_timeline_guides_when_job_never_starts(test_client, 
 
 
 def test_h3_latent_edit_masks_without_sources_are_forwarded_to_stage0(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
 
@@ -2775,10 +2725,7 @@ def test_s2v_video_generation_with_audio_reference_form(test_client, mocker: Moc
     audio_b64 = base64.b64encode(audio_bytes).decode()
     audio_ref = json.dumps({"audio_url": f"data:audio/mp3;base64,{audio_b64}"})
 
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -2846,7 +2793,7 @@ def test_sim_auto_video_duration_and_encoding_fps(
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "Cosmos3NanoSimAutoPipeline"
     engine.default_sampling_params_list[0].num_frames = 201
-    encoder = mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-mp4")
+    encoder = _mock_encode_video_bytes(mocker, b"fake-mp4")
 
     async def generate(prompt, request_id, sampling_params_list):
         sp = sampling_params_list[0]
@@ -2899,10 +2846,7 @@ def test_model_reported_fps_wins_when_request_fps_omitted(test_client, mocker: M
 
 
 def test_size_param_sets_width_height(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -2921,10 +2865,7 @@ def test_size_param_sets_width_height(test_client, mocker: MockerFixture):
 
 
 def test_sampling_params_pass_through(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -2957,10 +2898,7 @@ def test_sampling_params_pass_through(test_client, mocker: MockerFixture):
 
 def test_frame_interpolation_params_pass_to_diffusion_sampling_params(test_client, mocker: MockerFixture):
     """Frame interpolation parameters should be forwarded to diffusion worker sampling params."""
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -2985,11 +2923,10 @@ def test_frame_interpolation_params_pass_to_diffusion_sampling_params(test_clien
     assert captured.frame_interpolation_model_path == "local-rife"
 
 
-def test_default_sampling_params_apply_to_video_requests(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize("override", [False, True], ids=["defaults", "explicit"])
+def test_video_sampling_params(endpoint, test_client, mocker, override):
+    _mock_encode_video_bytes(mocker)
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.default_sampling_params_list = [
         OmniDiffusionSamplingParams(
@@ -3003,106 +2940,53 @@ def test_default_sampling_params_apply_to_video_requests(test_client, mocker: Mo
             frame_interpolation_model_path="default-rife",
         )
     ]
-
-    response = test_client.post(
-        "/v1/videos",
-        data={
-            "prompt": "default param pass-through",
-        },
-    )
-
+    data = {"prompt": "sampling defaults"}
+    if endpoint == "/v1/videos/sync":
+        data["fps"] = "8"
+    if override:
+        data.update(
+            num_inference_steps="8",
+            enable_frame_interpolation="false",
+            frame_interpolation_exp="1",
+            frame_interpolation_scale="1.0",
+            frame_interpolation_model_path="custom-rife",
+        )
+    response = test_client.post(endpoint, data=data)
     assert response.status_code == 200
-    video_id = response.json()["id"]
-    _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
+    if endpoint == "/v1/videos":
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
 
     captured = engine.captured_sampling_params_list[0]
-    assert captured.num_inference_steps == 4
+    assert captured.num_inference_steps == (8 if override else 4)
     assert captured.guidance_scale == 7.5
     assert captured.quality == "high"
     assert captured.generator_device == "cpu"
-    assert captured.enable_frame_interpolation is True
-    assert captured.frame_interpolation_exp == 2
-    assert captured.frame_interpolation_scale == 0.5
-    assert captured.frame_interpolation_model_path == "default-rife"
+    assert captured.enable_frame_interpolation is (not override)
+    assert captured.frame_interpolation_exp == (1 if override else 2)
+    assert captured.frame_interpolation_scale == (1.0 if override else 0.5)
+    assert captured.frame_interpolation_model_path == ("custom-rife" if override else "default-rife")
 
 
-def test_request_params_override_default_video_sampling_params(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_worker_fps_multiplier_is_applied_to_encoding(endpoint, test_client, mocker):
     engine = test_client.app.state.openai_serving_video._engine_client
-    engine.default_sampling_params_list = [
-        OmniDiffusionSamplingParams(
-            num_inference_steps=4,
-            guidance_scale=7.5,
-            enable_frame_interpolation=True,
-            frame_interpolation_exp=2,
-            frame_interpolation_scale=0.5,
-            frame_interpolation_model_path="default-rife",
-        )
-    ]
-
-    response = test_client.post(
-        "/v1/videos",
-        data={
-            "prompt": "explicit override",
-            "num_inference_steps": "8",
-            "enable_frame_interpolation": "false",
-            "frame_interpolation_exp": "1",
-            "frame_interpolation_scale": "1.0",
-            "frame_interpolation_model_path": "custom-rife",
-        },
-    )
-
-    assert response.status_code == 200
-    video_id = response.json()["id"]
-    _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
-
-    captured = engine.captured_sampling_params_list[0]
-    assert captured.num_inference_steps == 8
-    assert captured.guidance_scale == 7.5
-    assert captured.enable_frame_interpolation is False
-    assert captured.frame_interpolation_exp == 1
-    assert captured.frame_interpolation_scale == 1.0
-    assert captured.frame_interpolation_model_path == "custom-rife"
-
-
-def test_worker_fps_multiplier_is_applied_to_async_encoding(test_client, mocker: MockerFixture):
-    fps_values = []
-    engine = test_client.app.state.openai_serving_video._engine_client
+    frames = [np.zeros((1, 64, 64, 3), dtype=np.uint8)]
 
     async def _generate(prompt, request_id, sampling_params_list):
-        engine.captured_prompt = prompt
-        engine.captured_sampling_params_list = sampling_params_list
-        import numpy as np
-
         yield MockVideoResult(
-            [np.zeros((1, 64, 64, 3), dtype=np.uint8)],
-            multimodal_output={
-                "video": [np.zeros((1, 64, 64, 3), dtype=np.uint8)],
-                "metadata": {"video": {"video_fps_multiplier": 2}},
-            },
+            frames, multimodal_output={"video": frames, "metadata": {"video": {"video_fps_multiplier": 2}}}
         )
 
     engine.generate = _generate
-
-    def _fake_encode(video, fps, **kwargs):
-        del video, kwargs
-        fps_values.append(fps)
-        return b"fake-video"
-
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        side_effect=_fake_encode,
-    )
-
-    response = test_client.post("/v1/videos", data={"prompt": "fps multiplier", "fps": "8"})
-
+    encoder = _mock_encode_video_bytes(mocker, b"fps-multiplied")
+    response = test_client.post(endpoint, data={"prompt": "fps multiplier", "fps": "8"})
     assert response.status_code == 200
-    video_id = response.json()["id"]
-    _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
-    assert fps_values == [16]
+    if endpoint == "/v1/videos":
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
+    else:
+        assert response.content == b"fps-multiplied"
+    encoder.assert_called_once()
+    assert encoder.call_args.kwargs["fps"] == 16
 
 
 def test_audio_sample_rate_comes_from_model_config(test_client, mocker: MockerFixture):
@@ -3167,10 +3051,7 @@ def test_video_job_persists_profiler_metadata(test_client, mocker: MockerFixture
         )
 
     engine.generate = _generate
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
 
     response = test_client.post("/v1/videos", data={"prompt": "profile me"})
     assert response.status_code == 200
@@ -3256,10 +3137,7 @@ def test_video_job_persists_action_metadata(test_client, mocker: MockerFixture):
         )
 
     engine.generate = _generate
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
 
     response = test_client.post("/v1/videos", data={"prompt": "profile me"})
     assert response.status_code == 200
@@ -3332,7 +3210,8 @@ def test_action_extraction_accepts_multimodal_actions_payload():
     assert actions[0].domain_id == 7
 
 
-def test_missing_handler_returns_503():
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_missing_handler_returns_503(endpoint):
     app = FastAPI()
     app.state.api_server_count = 1
     app.include_router(router)
@@ -3340,16 +3219,17 @@ def test_missing_handler_returns_503():
     client = TestClient(app)
 
     response = client.post(
-        "/v1/videos",
+        endpoint,
         data={"prompt": "no handler"},
     )
     assert response.status_code == 503
     assert "not initialized" in response.json()["detail"].lower()
 
 
-def test_missing_prompt_returns_422(test_client):
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_missing_prompt_returns_422(endpoint, test_client):
     response = test_client.post(
-        "/v1/videos",
+        endpoint,
         data={"size": "320x240"},
     )
     assert response.status_code == 422
@@ -3379,9 +3259,10 @@ def test_invalid_size_parse_returns_422(test_client):
     assert body["detail"][0]["input"] == "640x"
 
 
-def test_rejects_input_reference_and_image_reference_together(test_client):
+@pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
+def test_rejects_input_reference_and_image_reference_together(endpoint, test_client):
     response = test_client.post(
-        "/v1/videos",
+        endpoint,
         data={
             "prompt": "bad refs",
             "image_reference": '{"image_url": "https://example.com/cat.png"}',
@@ -3393,10 +3274,7 @@ def test_rejects_input_reference_and_image_reference_together(test_client):
 
 
 def test_r10_typed_image_and_video_reference_form(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     test_client.app.state.openai_serving_video._engine_client.model_class_name = "MiniMaxH3Pipeline"
     response = test_client.post(
         "/v1/videos",
@@ -3756,10 +3634,7 @@ def test_video_request_rejects_invalid_flow_shift(flow_shift: float):
 
 
 def test_negative_prompt_and_seed_pass_through(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -3969,10 +3844,7 @@ def test_async_create_accepts_fractional_fps(test_client, mocker: MockerFixture)
 
 
 def test_list_videos_supports_order_after_and_limit(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     ids = []
     for i in range(3):
         create_resp = test_client.post("/v1/videos", data={"prompt": f"video-{i}"})
@@ -4047,8 +3919,9 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
         sweep_interval_seconds=3600,
     )
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"stored-video")
+    _mock_encode_video_bytes(mocker, b"stored-video")
 
     async def start_storage():
         await storage.start(on_expire=store.remove_many)
@@ -4093,10 +3966,7 @@ def test_ttl_expiration_removes_video_from_metadata_and_content_endpoints(
 
 
 def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     create_resp = test_client.post("/v1/videos", data={"prompt": "Delete this video"})
     assert create_resp.status_code == 200
     video_id = create_resp.json()["id"]
@@ -4104,7 +3974,7 @@ def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: Moc
     final = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
     file_name = final["file_name"]
     assert file_name is not None
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = os.path.join(video_router.STORAGE_MANAGER.storage_path, video_id)
     assert os.path.exists(file_path)
 
     delete_resp = test_client.delete(f"/v1/videos/{video_id}")
@@ -4117,10 +3987,7 @@ def test_delete_completed_job_removes_file_and_metadata(test_client, mocker: Moc
 
 def test_download_completed_job_uses_storage_open_and_download_name(test_client, mocker: MockerFixture):
     video_bytes = b"stored-video-data"
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=video_bytes,
-    )
+    _mock_encode_video_bytes(mocker, video_bytes)
     create_resp = test_client.post("/v1/videos", data={"prompt": "Download this video"})
     assert create_resp.status_code == 200
     video_id = create_resp.json()["id"]
@@ -4129,7 +3996,7 @@ def test_download_completed_job_uses_storage_open_and_download_name(test_client,
     file_name = final["file_name"]
     assert file_name == f"{video_id}.mp4"
 
-    storage_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    storage_path = os.path.join(video_router.STORAGE_MANAGER.storage_path, video_id)
     assert os.path.exists(storage_path)
 
     response = test_client.get(f"/v1/videos/{video_id}/content")
@@ -4184,7 +4051,7 @@ def test_download_variant_serves_lidar_sidecar_and_delete_removes_it(
 
 
 def test_download_lidar_variant_requires_lidar_output(test_client, mocker: MockerFixture):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"mp4")
+    _mock_encode_video_bytes(mocker, b"mp4")
     video_id = test_client.post("/v1/videos", data={"prompt": "Camera only."}).json()["id"]
     final = _wait_for_status(test_client, video_id, VideoGenerationStatus.COMPLETED.value)
     assert final["lidar"] is None
@@ -4241,7 +4108,7 @@ def test_async_video_stays_queued_until_scheduler_admission(test_client):
 
 
 def test_delete_times_out_engine_abort_and_still_cancels(test_client, monkeypatch):
-    monkeypatch.setattr(api_server, "VIDEO_ABORT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(video_router, "VIDEO_ABORT_TIMEOUT_S", 0.05)
     handler = HangingAbortHandler()
     test_client.app.state.openai_serving_video = handler
 
@@ -4267,7 +4134,7 @@ def test_delete_removes_artifact_if_job_completes_during_abort(test_client):
     assert handler.started.wait(timeout=2.0)
 
     assert test_client.delete(f"/v1/videos/{video_id}").status_code == 200
-    file_path = os.path.join(api_server.STORAGE_MANAGER.storage_path, video_id)
+    file_path = os.path.join(video_router.STORAGE_MANAGER.storage_path, video_id)
     assert not os.path.exists(file_path)
     assert asyncio.run(stores.JOB_STORE.get(video_id)) is None
 
@@ -4372,7 +4239,7 @@ def test_delete_failed_job_removes_unpublished_partial_artifact(test_client):
     job = VideoResponse(model="test-model", prompt="Fail after partial save", status=VideoGenerationStatus.FAILED)
     assert job.file_name is None
     asyncio.run(stores.JOB_STORE.upsert(job.id, job))
-    file_path = api_server.STORAGE_MANAGER.get_full_file_path(job.id)
+    file_path = video_router.STORAGE_MANAGER.get_full_file_path(job.id)
     Path(file_path).write_bytes(b"partial-video")
 
     delete_resp = test_client.delete(f"/v1/videos/{job.id}")
@@ -4407,7 +4274,7 @@ async def test_cancelled_delete_does_not_interrupt_job_cancellation_cleanup():
         app=SimpleNamespace(state=SimpleNamespace(openai_serving_video=BlockingVideoHandler()))
     )
 
-    delete = asyncio.create_task(api_server.delete_video(ref.id, raw_request))
+    delete = asyncio.create_task(video_router.delete_video(ref.id, raw_request))
     await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
     # A client disconnect cancels DELETE; the job's own cleanup must still finish.
     delete.cancel()
@@ -4447,10 +4314,7 @@ def test_video_response_file_extension_is_robust():
 
 def test_extra_params_merged_into_extra_args(test_client, mocker: MockerFixture):
     """extra_params JSON object is merged into sampling_params.extra_args."""
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     extra_params = {
         "is_enable_stage2": True,
         "pyramid_num_stages": 3,
@@ -4480,10 +4344,7 @@ def test_extra_params_merged_into_extra_args(test_client, mocker: MockerFixture)
 
 def test_extra_params_none_by_default(test_client, mocker: MockerFixture):
     """When extra_params is omitted, extra_args stays empty."""
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={"prompt": "A calm river."},
@@ -4521,10 +4382,7 @@ def test_extra_params_invalid_json(test_client):
 
 def test_extra_params_merged_with_existing_extra_args(test_client, mocker: MockerFixture):
     """extra_params is merged on top of existing extra_args (e.g. flow_shift)."""
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -4546,10 +4404,7 @@ def test_extra_params_merged_with_existing_extra_args(test_client, mocker: Mocke
 
 def test_sample_solver_forwarded_via_extra_params(test_client, mocker: MockerFixture):
     """sample_solver can be passed through existing extra_params for Wan2.2 online serving."""
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     response = test_client.post(
         "/v1/videos",
         data={
@@ -4569,10 +4424,7 @@ def test_sample_solver_forwarded_via_extra_params(test_client, mocker: MockerFix
 def test_extra_params_allows_inline_action(test_client, mocker: MockerFixture):
     """Inline ``action`` data is accepted and forwarded verbatim to
     ``extra_args`` (the supported way to pass forward-dynamics actions)."""
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     action = [[0.1, 0.2], [0.3, 0.4]]
     response = test_client.post(
         "/v1/videos",
@@ -4594,14 +4446,6 @@ def test_extra_params_allows_inline_action(test_client, mocker: MockerFixture):
 # ---------------------------------------------------------------------------
 # Sync endpoint tests (POST /v1/videos/sync)
 # ---------------------------------------------------------------------------
-
-
-def _mock_encode_video_bytes(mocker: MockerFixture, return_value: bytes = b"fake-video-bytes"):
-    """Mock the raw-bytes encoder used by the sync video path."""
-    return mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=return_value,
-    )
 
 
 @pytest.mark.asyncio
@@ -4629,7 +4473,7 @@ async def test_sync_disconnect_cancels_generation_and_cleans_resources(test_clie
     raw = SimpleNamespace(app=test_client.app, state=SimpleNamespace(), receive=receive)
     resources = SimpleNamespace(cleanup=cleaned.set)
     ctx = (request, handler, "test", None, None, None, resources, None)
-    await asyncio.wait_for(api_server.create_video_sync(raw_request=raw, ctx=ctx), 3)
+    await asyncio.wait_for(video_router.create_video_sync(raw_request=raw, ctx=ctx), 3)
     await asyncio.wait_for(cleaned.wait(), 3)
     assert cancelled.is_set()
 
@@ -4896,42 +4740,6 @@ def test_cosmos3_control_upload_rejects_invalid_size(control_bytes, message, tes
     assert test_client.app.state.openai_serving_video._engine_client.captured_prompt is None
 
 
-def test_sync_missing_handler_returns_503():
-    app = FastAPI()
-    app.state.api_server_count = 1
-    app.include_router(router)
-    app.state.openai_serving_video = None
-    client = TestClient(app)
-
-    response = client.post(
-        "/v1/videos/sync",
-        data={"prompt": "no handler"},
-    )
-    assert response.status_code == 503
-    assert "not initialized" in response.json()["detail"].lower()
-
-
-def test_sync_missing_prompt_returns_422(test_client):
-    response = test_client.post(
-        "/v1/videos/sync",
-        data={"size": "320x240"},
-    )
-    assert response.status_code == 422
-
-
-def test_sync_rejects_both_references(test_client):
-    response = test_client.post(
-        "/v1/videos/sync",
-        data={
-            "prompt": "bad refs",
-            "image_reference": '{"image_url": "https://example.com/cat.png"}',
-        },
-        files={"input_reference": ("input.png", _make_test_image_bytes(), "image/png")},
-    )
-    assert response.status_code == 400
-    assert "only one of input_reference, image_reference, or video_reference" in response.json()["detail"].lower()
-
-
 def test_sync_generation_error_returns_500(test_client, mocker: MockerFixture):
     """If the underlying generation raises, the sync endpoint should return 500."""
     mocker.patch.object(
@@ -5105,80 +4913,8 @@ def test_sync_frame_interpolation_params_pass_to_sampling_params(test_client, mo
     assert kwargs["fps"] == 8
 
 
-def test_sync_default_sampling_params_apply_to_video_requests(test_client, mocker: MockerFixture):
-    _mock_encode_video_bytes(mocker)
-    engine = test_client.app.state.openai_serving_video._engine_client
-    engine.default_sampling_params_list = [
-        OmniDiffusionSamplingParams(
-            num_inference_steps=4,
-            guidance_scale=7.5,
-            quality="high",
-            enable_frame_interpolation=True,
-            frame_interpolation_exp=2,
-            frame_interpolation_scale=0.5,
-            frame_interpolation_model_path="default-rife",
-        )
-    ]
-
-    response = test_client.post(
-        "/v1/videos/sync",
-        data={
-            "prompt": "sync default param pass-through",
-            "fps": "8",
-        },
-    )
-
-    assert response.status_code == 200
-    engine = test_client.app.state.openai_serving_video._engine_client
-    captured = engine.captured_sampling_params_list[0]
-    assert captured.num_inference_steps == 4
-    assert captured.guidance_scale == 7.5
-    assert captured.quality == "high"
-    assert captured.enable_frame_interpolation is True
-    assert captured.frame_interpolation_exp == 2
-    assert captured.frame_interpolation_scale == 0.5
-    assert captured.frame_interpolation_model_path == "default-rife"
-
-
-def test_worker_fps_multiplier_is_applied_to_sync_encoding(test_client, mocker: MockerFixture):
-    engine = test_client.app.state.openai_serving_video._engine_client
-    fps_values = []
-
-    async def _generate(prompt, request_id, sampling_params_list):
-        engine.captured_prompt = prompt
-        engine.captured_sampling_params_list = sampling_params_list
-        yield MockVideoResult(
-            [object()],
-            multimodal_output={
-                "video": [object()],
-                "metadata": {"video": {"video_fps_multiplier": 2}},
-            },
-        )
-
-    engine.generate = _generate
-
-    def _fake_encode(video, fps, **kwargs):
-        del video, kwargs
-        fps_values.append(fps)
-        return b"fps-multiplied"
-
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        side_effect=_fake_encode,
-    )
-
-    response = test_client.post("/v1/videos/sync", data={"prompt": "fps multiplier", "fps": "8"})
-
-    assert response.status_code == 200
-    assert response.content == b"fps-multiplied"
-    assert fps_values == [16]
-
-
 def test_h3_latent_continuation_chains_completed_jobs(test_client, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "MiniMaxH3Pipeline"
     first = test_client.post(
@@ -5239,10 +4975,7 @@ def test_h3_latent_continuation_chains_completed_jobs(test_client, mocker: Mocke
 def test_latent_continuation_rejects_invalid_sources(
     key, endpoint, model_class_name, source, detail, test_client, mocker: MockerFixture
 ):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
+    _mock_encode_video_bytes(mocker, b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = model_class_name
     response = test_client.post(
@@ -5364,6 +5097,7 @@ def test_ttl_expiration_removes_the_latents_of_expired_videos(
     _serve_latent_directory(handler._engine_client, latents)
     storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
 
     async def start_storage():
@@ -5409,6 +5143,7 @@ def test_ttl_expiration_that_cannot_remove_the_latents_keeps_the_job_for_a_delet
     _serve_latent_directory(handler._engine_client, latents)
     storage = LocalStorageTTLManager(storage_path=str(tmp_path / "ttl"), ttl_seconds=60, sweep_interval_seconds=3600)
     monkeypatch.setattr(api_server, "STORAGE_MANAGER", storage)
+    monkeypatch.setattr(video_router, "STORAGE_MANAGER", storage)
     monkeypatch.setattr(video_generation_helpers, "STORAGE_MANAGER", storage)
 
     async def start_storage():
@@ -5549,7 +5284,7 @@ def test_a_continue_into_source_is_held_from_acceptance_until_the_job_ends(
         started.append(video_id)
         await asyncio.Future()
 
-    monkeypatch.setattr(api_server, "_run_video_generation_job", not_started)
+    monkeypatch.setattr(video_router, "_run_video_generation_job", not_started)
     data = {"prompt": "Continue.", "extra_params": json.dumps({"continue_into": source})}
     queued = test_client.post("/v1/videos", data=data).json()["id"]
     _wait_until(lambda: started == [queued])
@@ -6385,7 +6120,7 @@ def test_h3_inpaint_timeout_releases_uploads(test_client, mocker, monkeypatch):
             raise
 
     mocker.patch.object(OmniOpenAIServingVideo, "generate_video_bytes", side_effect=block)
-    monkeypatch.setattr(api_server, "VIDEO_SYNC_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(video_router, "VIDEO_SYNC_TIMEOUT_S", 0.01)
     response = test_client.post(
         "/v1/videos/sync",
         data={"prompt": "Timeout.", "control_type": "inpaint"},
@@ -6562,8 +6297,8 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
             cleaned.set()
             raise
 
-    monkeypatch.setattr(api_server, "VIDEO_ABORT_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(api_server, "VIDEO_DELETE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(video_router, "VIDEO_ABORT_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(video_router, "VIDEO_DELETE_TIMEOUT_S", 0.01)
     job = VideoResponse(model="test-model", prompt="Slow cleanup", status=VideoGenerationStatus.IN_PROGRESS)
     await stores.JOB_STORE.upsert(job.id, job)
     task = asyncio.create_task(work())
@@ -6574,7 +6309,7 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
         # A timed-out DELETE can be retried while output cleanup is still running.
         for _ in range(2):
             with pytest.raises(HTTPException) as pending:
-                await api_server.delete_video(job.id, request)
+                await video_router.delete_video(job.id, request)
             assert pending.value.status_code == 409
             assert cleanup_started.is_set()
             assert not task.done()
@@ -6582,7 +6317,7 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
         with pytest.raises(asyncio.CancelledError):
             await task
         assert cleaned.is_set()
-        assert (await api_server.delete_video(job.id, request)).deleted
+        assert (await video_router.delete_video(job.id, request)).deleted
     finally:
         release_cleanup.set()
         if not task.done():

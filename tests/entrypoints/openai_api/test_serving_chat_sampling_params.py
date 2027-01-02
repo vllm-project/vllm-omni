@@ -25,63 +25,17 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 @pytest.fixture
-def mock_comprehension_stage(mocker: MockerFixture):
-    """Create a mock comprehension stage with is_comprehension=True."""
-    stage = mocker.MagicMock()
-    stage.is_comprehension = True
-    stage.model_stage = "comprehension"
-    return stage
-
-
-@pytest.fixture
-def mock_other_stage(mocker: MockerFixture):
-    """Create a mock non-comprehension stage."""
-    stage = mocker.MagicMock()
-    stage.is_comprehension = False
-    stage.model_stage = "other"
-    return stage
-
-
-@pytest.fixture
-def default_comprehension_params():
-    """Default sampling params for comprehension stage (from YAML)."""
-    return SamplingParams(
-        temperature=0.4,
-        top_p=0.9,
-        top_k=1,
-        max_tokens=4353,
-        seed=42,
-        repetition_penalty=1.05,
-    )
-
-
-@pytest.fixture
-def default_other_params():
-    """Default sampling params for non-comprehension stage (from YAML)."""
-    return SamplingParams(
-        temperature=0.9,
-        top_k=50,
-        max_tokens=4096,
-        seed=42,
-    )
-
-
-@pytest.fixture
-def mock_engine_client(
-    mock_comprehension_stage,
-    mock_other_stage,
-    default_comprehension_params,
-    default_other_params,
-    mocker: MockerFixture,
-):
-    """Create mock engine client with stage_configs and default_sampling_params_list."""
-    engine_client = mocker.MagicMock()
-    engine_client.stage_configs = [mock_comprehension_stage, mock_other_stage]
-    engine_client.default_sampling_params_list = [
-        default_comprehension_params,
-        default_other_params,
+def mock_engine_client(mocker: MockerFixture):
+    engine = mocker.MagicMock()
+    engine.stage_configs = [
+        SimpleNamespace(is_comprehension=True, model_stage="comprehension"),
+        SimpleNamespace(is_comprehension=False, model_stage="other"),
     ]
-    return engine_client
+    engine.default_sampling_params_list = [
+        SamplingParams(temperature=0.4, top_p=0.9, top_k=1, max_tokens=4353, seed=42, repetition_penalty=1.05),
+        SamplingParams(temperature=0.9, top_k=50, max_tokens=4096, seed=42),
+    ]
+    return engine
 
 
 def test_serving_boundary_normalizes_declared_root_and_nested_extras(mock_engine_client):
@@ -262,10 +216,8 @@ def test_out_of_range_common_args_return_bad_request_before_dispatch(
     pure_dispatch.assert_not_awaited()
 
 
-@pytest.mark.parametrize("sampling_params_list", [1, True, None])
-def test_mixed_chat_rejects_non_list_sampling_params_list(
-    mock_engine_client, mocker: MockerFixture, sampling_params_list: object
-):
+@pytest.fixture
+def mixed_chat(mock_engine_client, mocker: MockerFixture):
     mock_engine_client.stage_configs = [
         SimpleNamespace(stage_type="llm", is_comprehension=True),
         SimpleNamespace(stage_type="diffusion", is_comprehension=False),
@@ -287,14 +239,20 @@ def test_mixed_chat_rejects_non_list_sampling_params_list(
         _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
         _base_request_id=mocker.Mock(return_value="test"),
         _log_inputs=mocker.Mock(),
+        chat_completion_full_generator=mocker.AsyncMock(return_value="done"),
     )
+    return serving_chat
+
+
+@pytest.mark.parametrize("sampling_params_list", [1, True, None])
+def test_mixed_chat_rejects_non_list_sampling_params_list(mock_engine_client, mixed_chat, sampling_params_list: object):
     request = ChatCompletionRequest(
         model="test",
         messages=[{"role": "user", "content": "prompt"}],
         sampling_params_list=sampling_params_list,
     )
 
-    response = asyncio.run(serving_chat._create_chat_completion(request))
+    response = asyncio.run(mixed_chat._create_chat_completion(request))
 
     assert response.error.code == 400
     assert response.error.message == "sampling_params_list must be a list."
@@ -378,54 +336,15 @@ def test_pure_consumer_preserves_defaults_and_separate_cfg_owners(mock_engine_cl
     ],
 )
 def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
-    mock_engine_client, mocker: MockerFixture, seed_fields, expected_seed
+    mock_engine_client, mixed_chat, mocker, seed_fields, expected_seed
 ):
-    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-
-    mock_engine_client.stage_configs = [
-        SimpleNamespace(stage_type="llm", is_comprehension=True),
-        SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-    ]
     mock_engine_client.default_sampling_params_list = [
         SamplingParams(),
         OmniDiffusionSamplingParams(seed=52),
     ]
     mock_engine_client.output_modalities = ["image"]
-    mock_engine_client.errored = False
-    # Upstream's OpenAIServingChat.__init__ reads renderer.tokenizer when
-    # composing the tool/reasoning parser; None is its skip-validation value.
-    mock_engine_client.renderer = SimpleNamespace(get_tokenizer=lambda: object(), tokenizer=None)
-
-    captured: dict[str, object] = {}
-
-    async def results():
-        if False:
-            yield None
-
-    def generate(**kwargs):
-        captured.update(kwargs)
-        return results()
-
-    mock_engine_client.generate = generate
-    serving_chat = build_serving_chat(
-        engine_client=mock_engine_client,
-        models=SimpleNamespace(model_name=lambda _: "test"),
-        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
-        trust_request_chat_template=True,
-    )
-    serving_chat._diffusion_mode = False
-    serving_chat._diffusion_extra_body_params = frozenset()
-    mocker.patch.multiple(
-        serving_chat,
-        _check_model=mocker.AsyncMock(return_value=None),
-        _maybe_get_adapters=mocker.Mock(return_value=None),
-        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
-        _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
-        _base_request_id=mocker.Mock(return_value="test"),
-        _extract_diffusion_prompt_and_images_from_messages=mocker.Mock(return_value=("prompt", [])),
-        _log_inputs=mocker.Mock(),
-        chat_completion_full_generator=mocker.AsyncMock(return_value="done"),
-    )
+    mixed_chat._diffusion_mode = False
+    mocker.patch.object(mixed_chat, "_extract_diffusion_prompt_and_images_from_messages", return_value=("prompt", []))
     request = ChatCompletionRequest(
         model="test",
         messages=[{"role": "user", "content": "prompt"}],
@@ -436,8 +355,9 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
         **{"extra_body": {"extra_args": {"solver": "euler"}}, **seed_fields},
     )
 
-    assert asyncio.run(serving_chat._create_chat_completion(request)) == "done"
+    assert asyncio.run(mixed_chat._create_chat_completion(request)) == "done"
 
+    captured = mock_engine_client.generate.call_args.kwargs
     sampling_params_list = cast(list[SamplingParams | OmniDiffusionSamplingParams], captured["sampling_params_list"])
     assert sampling_params_list[0].extra_args == {"target_h": 512, "target_w": 768}
     diffusion_params = sampling_params_list[1]
@@ -451,52 +371,14 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(
     assert cast(dict[str, str], captured["prompt"])["negative_prompt"] == "avoid blur"
 
 
-def test_text_only_request_reaches_engine_with_comprehension_task_mode(mock_engine_client, mocker: MockerFixture):
+def test_text_only_request_reaches_engine_with_comprehension_task_mode(mock_engine_client, mixed_chat):
     """Exercise the production chat path, not only the tagging helper."""
-    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-
-    mock_engine_client.stage_configs = [
-        SimpleNamespace(stage_type="llm", is_comprehension=True),
-        SimpleNamespace(stage_type="diffusion", is_comprehension=False),
-    ]
     mock_engine_client.default_sampling_params_list = [
         SamplingParams(),
         OmniDiffusionSamplingParams(),
     ]
     mock_engine_client.output_modalities = ["text", "image"]
-    mock_engine_client.errored = False
-    # Upstream's OpenAIServingChat.__init__ reads renderer.tokenizer when
-    # composing the tool/reasoning parser; None is its skip-validation value.
-    mock_engine_client.renderer = SimpleNamespace(get_tokenizer=lambda: object(), tokenizer=None)
-    captured: dict[str, object] = {}
-
-    async def results():
-        if False:
-            yield None
-
-    def generate(**kwargs):
-        captured.update(kwargs)
-        return results()
-
-    mock_engine_client.generate = generate
-    serving_chat = build_serving_chat(
-        engine_client=mock_engine_client,
-        models=SimpleNamespace(model_name=lambda _: "test"),
-        online_renderer=SimpleNamespace(validate_chat_template=lambda **_: None),
-        trust_request_chat_template=True,
-    )
-    serving_chat._diffusion_mode = False
-    serving_chat._diffusion_extra_body_params = frozenset()
-    mocker.patch.multiple(
-        serving_chat,
-        _check_model=mocker.AsyncMock(return_value=None),
-        _maybe_get_adapters=mocker.Mock(return_value=None),
-        _effective_chat_template_kwargs=mocker.Mock(return_value={}),
-        _preprocess_chat=mocker.AsyncMock(return_value=([], [{"prompt": "raw"}])),
-        _base_request_id=mocker.Mock(return_value="test"),
-        _log_inputs=mocker.Mock(),
-        chat_completion_full_generator=mocker.AsyncMock(return_value="done"),
-    )
+    mixed_chat._diffusion_mode = False
     request = ChatCompletionRequest(
         model="test",
         messages=[{"role": "user", "content": "describe this image"}],
@@ -504,42 +386,14 @@ def test_text_only_request_reaches_engine_with_comprehension_task_mode(mock_engi
         watermarking=False,
     )
 
-    assert asyncio.run(serving_chat._create_chat_completion(request)) == "done"
+    assert asyncio.run(mixed_chat._create_chat_completion(request)) == "done"
 
+    captured = mock_engine_client.generate.call_args.kwargs
     sampling_params_list = cast(list[Any], captured["sampling_params_list"])
     assert sampling_params_list[0].extra_args == {"ar_task_mode": "comprehension"}
     assert sampling_params_list[1].extra_args == {}
     assert captured["output_modalities"] == ["text"]
     assert captured["watermarking"] is False
-
-
-@pytest.fixture
-def mock_request(mocker: MockerFixture):
-    """Create a mock request with all OpenAI sampling params set to None."""
-    request = mocker.MagicMock()
-    # OpenAI standard sampling fields
-    request.temperature = None
-    request.top_p = None
-    request.top_k = None
-    request.max_tokens = None
-    request.min_tokens = None
-    request.seed = None
-    request.ignore_eos = None
-    request.stop = None
-    request.stop_token_ids = None
-    request.frequency_penalty = None
-    request.presence_penalty = None
-    request.n = None
-    # Must be real Python objects (not MagicMock) so the code's explicit-field
-    # and extra_body checks work correctly.
-    request.model_fields_set = set()
-    request.extra_body = {}
-    return request
-
-
-# =============================================================================
-# Tests for _OPENAI_SAMPLING_FIELDS constant
-# =============================================================================
 
 
 def test_openai_sampling_fields_contains_expected_fields():
@@ -568,148 +422,38 @@ def test_openai_sampling_fields_contains_expected_fields():
 # =============================================================================
 
 
-def test_preserves_yaml_defaults_when_no_request_params(mock_engine_client, mock_request):
-    """Test that YAML defaults are preserved when request has no params."""
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"temperature": 0.8},
+        {"top_p": 0.95},
+        {"max_tokens": 100},
+        {"seed": 123},
+        {"frequency_penalty": 0.5},
+        {"presence_penalty": 0.3},
+        {"n": 3},
+        {"max_tokens": 200, "temperature": 0.7, "top_p": 0.85, "seed": 999},
+    ],
+    ids=["defaults", "temperature", "top-p", "max-tokens", "seed", "frequency", "presence", "n", "combined"],
+)
+def test_chat_request_overrides_only_comprehension_stage(mock_engine_client, overrides):
     serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
+    request = ChatCompletionRequest(model="test", messages=[], **overrides)
+    first, other = serving_chat._build_sampling_params_list_from_request(request)
 
-    assert len(result) == 2
-    comprehension_params = result[0]
-    assert comprehension_params.temperature == 0.4
-    assert comprehension_params.top_p == 0.9
-    assert comprehension_params.top_k == 1  # YAML custom param preserved
-    assert comprehension_params.max_tokens == 4353
-    assert comprehension_params.seed == 42
-    assert comprehension_params.repetition_penalty == 1.05  # YAML custom param preserved
-
-
-def test_request_temperature_overrides_yaml_default(mock_engine_client, mock_request):
-    """Test that request temperature overrides YAML default."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.temperature = 0.8
-    mock_request.model_fields_set = {"temperature"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    comprehension_params = result[0]
-    assert comprehension_params.temperature == 0.8  # Overridden
-    assert comprehension_params.seed == 42  # Preserved from YAML
-    assert comprehension_params.top_k == 1  # YAML custom param preserved
-
-
-def test_request_top_p_overrides_yaml_default(mock_engine_client, mock_request):
-    """Test that request top_p overrides YAML default."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.top_p = 0.95
-    mock_request.model_fields_set = {"top_p"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    comprehension_params = result[0]
-    assert comprehension_params.top_p == 0.95  # Overridden
-    assert comprehension_params.temperature == 0.4  # Preserved from YAML
-
-
-def test_request_max_tokens_overrides_yaml_default(mock_engine_client, mock_request):
-    """Test that request max_tokens overrides YAML default."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.max_tokens = 100
-    mock_request.model_fields_set = {"max_tokens"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    assert result[0].max_tokens == 100
-
-
-def test_max_tokens_uses_yaml_default_when_not_specified(mock_engine_client, mock_request):
-    """Test that max_tokens falls back to YAML default when not in request."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    assert result[0].max_tokens == 4353
-
-
-def test_request_seed_overrides_yaml_default(mock_engine_client, mock_request):
-    """Test that request seed overrides YAML default."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.seed = 123
-    mock_request.model_fields_set = {"seed"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    comprehension_params = result[0]
-    assert comprehension_params.seed == 123  # Overridden
-    assert comprehension_params.temperature == 0.4  # Preserved from YAML
-
-
-def test_request_frequency_penalty_overrides(mock_engine_client, mock_request):
-    """Test that request frequency_penalty is applied."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.frequency_penalty = 0.5
-    mock_request.model_fields_set = {"frequency_penalty"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    assert result[0].frequency_penalty == 0.5
-
-
-def test_request_presence_penalty_overrides(mock_engine_client, mock_request):
-    """Test that request presence_penalty is applied."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.presence_penalty = 0.3
-    mock_request.model_fields_set = {"presence_penalty"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    assert result[0].presence_penalty == 0.3
-
-
-def test_request_n_overrides(mock_engine_client, mock_request):
-    """Test that request n is forwarded to SamplingParams for parallel completions."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.n = 3
-    mock_request.model_fields_set = {"n"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    assert result[0].n == 3
-
-
-def test_non_comprehension_stages_use_cloned_defaults(mock_engine_client, mock_request):
-    """Test that non-comprehension stages always use cloned YAML defaults."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.max_tokens = 50
-    mock_request.temperature = 0.1
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    other_params = result[1]
-    assert other_params.temperature == 0.9  # YAML default (not affected by request)
-    assert other_params.max_tokens == 4096  # YAML default (not affected by request)
-    assert other_params.top_k == 50  # YAML default
-    assert other_params.seed == 42  # YAML default
-
-
-def test_multiple_params_override_together(mock_engine_client, mock_request):
-    """Test that multiple request params can override together."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.max_tokens = 200
-    mock_request.temperature = 0.7
-    mock_request.top_p = 0.85
-    mock_request.seed = 999
-    mock_request.model_fields_set = {"max_tokens", "temperature", "top_p", "seed"}
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    comprehension_params = result[0]
-    # Overridden by request
-    assert comprehension_params.temperature == 0.7
-    assert comprehension_params.top_p == 0.85
-    assert comprehension_params.max_tokens == 200
-    assert comprehension_params.seed == 999
-    # Preserved from YAML (not in _OPENAI_SAMPLING_FIELDS)
-    assert comprehension_params.top_k == 1
-    assert comprehension_params.repetition_penalty == 1.05
+    defaults = {
+        "temperature": 0.4,
+        "top_p": 0.9,
+        "top_k": 1,
+        "max_tokens": 4353,
+        "seed": 42,
+        "repetition_penalty": 1.05,
+    }
+    for field, value in (defaults | overrides).items():
+        assert getattr(first, field) == value
+    assert other is not mock_engine_client.default_sampling_params_list[1]
+    assert (other.temperature, other.top_k, other.max_tokens, other.seed) == (0.9, 50, 4096, 42)
 
 
 @pytest.mark.parametrize(
@@ -782,19 +526,12 @@ def test_chat_selected_logprob_ids_and_prompt_cache_policy(mock_engine_client):
     assert params.skip_reading_prefix_cache
 
 
-def test_build_sampling_params_list_empty_stop_preserves_yaml(mock_engine_client, mock_request):
-    """Test that empty stop list in request preserves YAML defaults via
-    _build_sampling_params_list_from_request."""
-    serving_chat = build_serving_chat(engine_client=mock_engine_client)
-    mock_request.stop = []
-    mock_request.stop_token_ids = []
-
-    result = serving_chat._build_sampling_params_list_from_request(mock_request)
-
-    comprehension_params = result[0]
-    # Empty lists should NOT override — YAML defaults are preserved
-    assert comprehension_params.stop == []
-    assert comprehension_params.stop_token_ids == []
+def test_empty_stop_lists_without_deploy_filters(mock_engine_client):
+    chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[], stop=[], stop_token_ids=[])
+    first = chat._build_sampling_params_list_from_request(request)[0]
+    assert first.stop == []
+    assert first.stop_token_ids == []
 
 
 def test_to_sampling_params_list_pads_missing_tail_stage_with_defaults(mocker: MockerFixture):
@@ -869,49 +606,21 @@ def test_get_comprehension_stage_index_raises_when_not_found(mocker: MockerFixtu
 # =============================================================================
 
 
-class TestResolveHeightWidth:
-    def test_explicit_height_width(self):
-        from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+@pytest.mark.parametrize(
+    ("extra_body", "expected"),
+    [
+        ({"height": 512, "width": 768}, (512, 768)),
+        ({"size": "768x512"}, (512, 768)),
+        ({"size": "768X512"}, (512, 768)),
+        ({"size": "512x512", "width": 1024}, (512, 512)),
+        ({}, (None, None)),
+        ({"size": "invalid"}, (None, None)),
+    ],
+)
+def test_resolve_height_width(extra_body, expected):
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
-        h, w = OmniOpenAIServingChat._resolve_height_width_from_extra_body({"height": 512, "width": 768})
-        assert h == 512
-        assert w == 768
-
-    def test_size_string(self):
-        from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-        h, w = OmniOpenAIServingChat._resolve_height_width_from_extra_body({"size": "768x512"})
-        assert w == 768
-        assert h == 512
-
-    def test_size_string_uppercase(self):
-        from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-        h, w = OmniOpenAIServingChat._resolve_height_width_from_extra_body({"size": "768X512"})
-        assert w == 768
-        assert h == 512
-
-    def test_size_fallback_when_height_missing(self):
-        from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-        h, w = OmniOpenAIServingChat._resolve_height_width_from_extra_body({"size": "512x512", "width": 1024})
-        # height is None -> size fallback fires and sets BOTH width and height
-        assert h == 512
-        assert w == 512
-
-    def test_empty_extra_body(self):
-        from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-        h, w = OmniOpenAIServingChat._resolve_height_width_from_extra_body({})
-        assert h is None
-        assert w is None
-
-    def test_invalid_size_format_ignored(self):
-        from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-
-        h, w = OmniOpenAIServingChat._resolve_height_width_from_extra_body({"size": "invalid"})
-        assert h is None
-        assert w is None
+    assert OmniOpenAIServingChat._resolve_height_width_from_extra_body(extra_body) == expected
 
 
 # Tests for _apply_text_chat_ar_task_mode (#6088)
@@ -1295,3 +1004,75 @@ def test_multistage_diffusion_preserves_each_stage_defaults(
         assert stage_params.seed == default.seed
         assert stage_params.num_outputs_per_prompt == default.num_outputs_per_prompt
         assert stage_params is not default
+
+
+def test_diffusion_chat_lora_parsed_once(mock_engine_client, mocker: MockerFixture) -> None:
+    from vllm_omni.entrypoints.openai import utils
+
+    defaults = [OmniDiffusionSamplingParams(), OmniDiffusionSamplingParams()]
+    captured: list[OmniDiffusionSamplingParams] = []
+
+    async def generate(**kwargs):
+        captured.extend(kwargs["sampling_params_list"])
+        if False:
+            yield None
+
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_model_name = "test"
+    server._diffusion_engine = SimpleNamespace(
+        stage_configs=[SimpleNamespace(stage_type="diffusion"), SimpleNamespace(stage_type="diffusion")],
+        default_sampling_params_list=defaults,
+        generate=generate,
+    )
+    server._extract_diffusion_prompt_and_media = mocker.Mock(return_value=("cat", [], [], []))
+    parse_spy = mocker.spy(utils, "parse_lora_request")
+
+    adapter = {"name": "adapter-a", "path": "/tmp/adapter-a", "scale": 0.4}
+    asyncio.run(
+        server._create_diffusion_chat_completion(
+            ChatCompletionRequest(model="test", messages=[]),
+            normalized_extra_args={},
+            diffusion_request_args={"lora": adapter},
+        )
+    )
+    parse_spy.assert_called_once_with(adapter)
+    assert len(captured) == 2
+    assert captured[0].lora_request.lora_name == "adapter-a"
+    assert captured[1].lora_request.lora_name == "adapter-a"
+    assert captured[0].lora_request is not captured[1].lora_request
+    assert captured[0].lora_scale == captured[1].lora_scale == 0.4
+    assert defaults[0].lora_request is None
+
+
+@pytest.mark.parametrize(
+    ("adapter", "message"),
+    [
+        ({"name": "missing-path"}, "both name and path"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": {}}, "scale"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": []}, "int_id"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": True}, "int_id"),
+        ({"name": "edit", "path": "/tmp/edit", "int_id": 0}, "int_id"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": "inf"}, "scale"),
+        ({"name": "edit", "path": "/tmp/edit", "scale": False}, "scale"),
+    ],
+)
+def test_diffusion_chat_invalid_lora_returns_400(mock_engine_client, mocker, adapter, message):
+    from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+
+    server = build_serving_chat(engine_client=mock_engine_client)
+    server._diffusion_engine = mocker.Mock(stage_configs=[{}, {}])
+    server._extract_diffusion_prompt_and_media = mocker.Mock(return_value=("cat", [], [], []))
+    invalid_response = asyncio.run(
+        server._create_diffusion_chat_completion(
+            ChatCompletionRequest(model="test", messages=[]),
+            normalized_extra_args={},
+            diffusion_request_args={"lora": adapter},
+        )
+    )
+    server._diffusion_engine.generate.assert_not_called()
+    assert isinstance(invalid_response, ErrorResponse)
+    assert invalid_response.error.code == 400
+    assert message in invalid_response.error.message
+
+    with pytest.raises(ValueError, match=message):
+        server._prepare_diffusion_image_request(prompt="cat", extra_body={"lora": adapter})

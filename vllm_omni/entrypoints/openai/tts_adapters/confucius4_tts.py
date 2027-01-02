@@ -12,9 +12,8 @@ from vllm.inputs import tokens_input
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
-    ARTTSAdapter,
+    MaxNewTokensAdapter,
     PreparedRequest,
-    apply_max_new_tokens,
 )
 from vllm_omni.model_executor.models.confucius4_tts.configuration_confucius4_tts import (
     DEFAULT_MAX_TEXT_TOKENS,
@@ -56,7 +55,7 @@ def confucius4_conditioning_cache_salt(
 
 
 @register_tts_adapter
-class Confucius4TTSAdapter(ARTTSAdapter):
+class Confucius4TTSAdapter(MaxNewTokensAdapter):
     name = "confucius4_tts"
     stage_keys = frozenset({"confucius4_tts_talker"})
     model_archs = frozenset({"Confucius4TTSTalkerForConditionalGeneration"})
@@ -178,18 +177,6 @@ class Confucius4TTSAdapter(ARTTSAdapter):
             tts_params=params,
             model_type=self.name,
         )
-
-    def apply_sampling_overrides(
-        self,
-        sampling_params_list: list,
-        request: OpenAICreateSpeechRequest,
-        prompt: dict[str, Any] | None = None,
-        request_id: str | None = None,
-    ) -> list:
-        del prompt, request_id
-        if request.max_new_tokens is None:
-            return sampling_params_list
-        return apply_max_new_tokens(sampling_params_list, request)
 
     def collect_response_metadata(self, audio_output: Mapping[str, Any], collect: dict) -> None:
         """Reject a request whose Stage 0 produced no semantic code.

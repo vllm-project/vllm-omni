@@ -23,6 +23,12 @@ from dataclasses import dataclass, field
 from typing import ClassVar
 
 
+def client_event_id(event: Mapping[str, object]) -> str | None:
+    """Extract a string event ID even when validation of other fields failed."""
+    value = event.get("event_id")
+    return value if isinstance(value, str) else None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RealtimeCommand:
     """One decoded OpenAI Realtime client event.

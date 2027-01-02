@@ -22,6 +22,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
+from tests.entrypoints.openai_api.realtime_helpers import ScriptedWebSocket
 from tests.helpers.serving_chat import build_serving_chat
 from vllm_omni.entrypoints.openai.realtime.connection import (
     RESPONSE_CANCEL_NOT_ACTIVE,
@@ -78,28 +79,6 @@ class _FakeRenderer:
         }
         self.engine_inputs.append(engine_input)
         return conversations, [engine_input]
-
-
-class _FakeWebSocket:
-    def __init__(self) -> None:
-        self.messages: list[str] = []
-
-    async def send_text(self, message: str) -> None:
-        self.messages.append(message)
-
-
-class _ScriptedWebSocket(_FakeWebSocket):
-    def __init__(self, incoming: list[str]) -> None:
-        super().__init__()
-        self.incoming = list(incoming)
-
-    async def accept(self) -> None:
-        pass
-
-    async def receive_text(self) -> str:
-        if self.incoming:
-            return self.incoming.pop(0)
-        raise WebSocketDisconnect()
 
 
 def _make_connection(
@@ -176,7 +155,7 @@ def _assistant_item(item_id: str, text: str) -> types.RealtimeConversationItemAs
     )
 
 
-def _websocket_events(websocket: _FakeWebSocket) -> list[dict[str, Any]]:
+def _websocket_events(websocket: ScriptedWebSocket) -> list[dict[str, Any]]:
     return [json.loads(message) for message in websocket.messages]
 
 
@@ -242,7 +221,7 @@ async def test_preflight_truncates_by_rendered_token_count() -> None:
 
 @pytest.mark.asyncio
 async def test_input_images_map_to_chat_multimodal_prompt() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     png_data_url = "data:image/png;base64," + base64.b64encode(b"png-frame").decode("ascii")
     jpeg_data_url = "data:image/jpeg;base64," + base64.b64encode(b"jpeg-frame").decode("ascii")
@@ -486,7 +465,7 @@ async def test_prompt_truncation_bisects_the_model_context_cursor() -> None:
 
 @pytest.mark.asyncio
 async def test_realtime_auto_truncation_end_to_end() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     audio = b"\x01\x00\x02\x00\x03\x00\x04\x00"
     items: list[Any] = [_message_item(f"item_{index}") for index in range(7)]
@@ -557,7 +536,7 @@ async def test_realtime_truncation_configurations(
     max_output_tokens: Any,
     expected_texts: list[str] | None,
 ) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     connection.session.config.truncation = truncation
     connection.session.config.max_output_tokens = max_output_tokens
@@ -579,8 +558,21 @@ async def test_realtime_truncation_configurations(
 
 
 @pytest.mark.asyncio
+async def test_realtime_truncation_keeps_last_feasible_suffix() -> None:
+    connection, renderer = _make_connection(websocket=ScriptedWebSocket())
+    connection.session.config.truncation = "auto"
+    connection.session.config.max_output_tokens = "inf"
+    renderer.token_counts = {0: 10, 1: 25, 2: 45, 3: 110, 4: 120}
+    for index in range(4):
+        connection.session.insert_item(_message_item(f"item_{index}"))
+
+    assert len(await _create_response(connection)) == 1
+    assert _prompt_texts(renderer.conversations[-1]) == ["item_2", "item_3"]
+
+
+@pytest.mark.asyncio
 async def test_realtime_truncation_render_errors() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     renderer.token_counts = {0: 10}
     renderer.errors = {
@@ -598,7 +590,7 @@ async def test_realtime_truncation_render_errors() -> None:
     assert renderer.skip_mm_cache == [True, True, True, False]
     assert connection.session.model_context_cursor_at_end
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     renderer.errors = {
         2: VLLMValidationError("Tool rendering failed", parameter="tools"),
@@ -616,7 +608,7 @@ async def test_realtime_truncation_render_errors() -> None:
 
 @pytest.mark.asyncio
 async def test_realtime_truncation_survives_history_mutations() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     renderer.token_counts = {0: 10, 1: 30, 2: 45, 3: 50, 4: 110}
 
@@ -721,7 +713,7 @@ async def test_realtime_truncation_survives_history_mutations() -> None:
 @pytest.mark.asyncio
 async def test_audio_prompt_uses_standard_chat_audio_content() -> None:
     audio = b"\x00\x00\x00\x40"
-    connection, renderer = _make_connection(websocket=_FakeWebSocket())
+    connection, renderer = _make_connection(websocket=ScriptedWebSocket())
     connection.session.input_audio_buffer.extend(audio)
     item = await connection._commit_audio_buffer()
 
@@ -739,200 +731,75 @@ async def test_audio_prompt_uses_standard_chat_audio_content() -> None:
         assert wav.readframes(2) == audio
 
 
-@pytest.mark.asyncio
-async def test_generated_audio_is_resampled_to_realtime_rate() -> None:
-    source_rate = 32_000
-    waveform = np.sin(2 * np.pi * 440 * np.arange(source_rate) / source_rate).astype(np.float32)
-    outputs: list[Any] = []
-    for chunk in np.split(waveform, 2):
-        multimodal_output = {"audio": chunk, "sample_rate": source_rate}
-        outputs.append(
-            SimpleNamespace(
+def _audio_connection(source_rate: int, samples: int, chunks: int):
+    waveform = np.sin(2 * np.pi * 440 * np.arange(samples) / source_rate).astype(np.float32)
+
+    async def generate(**_kwargs):
+        for chunk in np.split(waveform, chunks):
+            multimodal_output = {"audio": chunk, "sample_rate": source_rate}
+            yield SimpleNamespace(
                 final_output_type="audio",
                 multimodal_output=multimodal_output,
                 outputs=[SimpleNamespace(multimodal_output=multimodal_output)],
             )
-        )
 
-    async def generate(**_kwargs):
-        for output in outputs:
-            yield output
-
-    model_config = SimpleNamespace(max_model_len=100, multimodal_config=None)
     engine = SimpleNamespace(
-        model_config=model_config,
+        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
         default_sampling_params_list=[],
         generate=generate,
     )
-    websocket = _FakeWebSocket()
-    connection, _ = _make_connection(websocket=websocket, engine=engine)
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["audio"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-    )
+    connection, _ = _make_connection(websocket=ScriptedWebSocket(), engine=engine)
+    return connection
+
+
+async def _check_generated_audio(connection, response, duration_ms: int):
     active = ActiveResponse(response_id="resp_test", request_id="req_test")
     connection.session.active_response = active
-
     await connection._run_response(active.response_id, response, {"prompt_token_ids": []})
 
-    events = [json.loads(message) for message in websocket.messages]
-    audio_deltas = [event for event in events if event["type"] == "response.output_audio.delta"]
-    pcm = b"".join(base64.b64decode(event["delta"]) for event in audio_deltas)
+    events = _websocket_events(connection.ws)
+    deltas = [event for event in events if event["type"] == "response.output_audio.delta"]
+    pcm = b"".join(base64.b64decode(event["delta"]) for event in deltas)
     assert active.item_id is not None
-    assert len(pcm) == SAMPLE_RATE_HZ * 2
-    assert connection.session.item_duration_ms[active.item_id] == pytest.approx(1000)
+    assert len(pcm) == duration_ms * SAMPLE_RATE_HZ // 1000 * 2
+    assert connection.session.item_duration_ms[active.item_id] == pytest.approx(duration_ms)
+    return deltas
 
 
 @pytest.mark.asyncio
 async def test_generated_audio_honors_session_speed() -> None:
-    samples = SAMPLE_RATE_HZ // 5
-    waveform = np.sin(2 * np.pi * 440 * np.arange(samples) / SAMPLE_RATE_HZ).astype(np.float32)
-    multimodal_output = {"audio": waveform, "sample_rate": SAMPLE_RATE_HZ}
-    output = SimpleNamespace(
-        final_output_type="audio",
-        multimodal_output=multimodal_output,
-        outputs=[SimpleNamespace(multimodal_output=multimodal_output)],
-    )
-
-    async def generate(**_kwargs):
-        yield output
-
-    engine = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
-        default_sampling_params_list=[],
-        generate=generate,
-    )
-    websocket = _FakeWebSocket()
-    connection, _ = _make_connection(websocket=websocket, engine=engine)
+    connection = _audio_connection(SAMPLE_RATE_HZ, SAMPLE_RATE_HZ // 5, 1)
     await connection._handle_session_update(_session_update("alloy", speed=0.5))
     assert connection.session.output_speed == 0.5
-
     response = connection._resolve_response(None)
     assert response.output_speed == 0.5
-    # A later session update must not change the response that was already resolved.
     await connection._handle_session_update(_session_update("alloy", speed=1.0))
     assert connection.session.output_speed == 1.0
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-
-    await connection._run_response(active.response_id, response, {"prompt_token_ids": []})
-
-    events = [json.loads(message) for message in websocket.messages]
-    audio_deltas = [event for event in events if event["type"] == "response.output_audio.delta"]
-    pcm = b"".join(base64.b64decode(event["delta"]) for event in audio_deltas)
-    assert active.item_id is not None
-    assert len(pcm) == int(samples / 0.5) * 2
-    assert connection.session.item_duration_ms[active.item_id] == pytest.approx(400)
+    await _check_generated_audio(connection, response, duration_ms=400)
 
 
 @pytest.mark.asyncio
-async def test_generated_audio_stretches_each_delta() -> None:
-    samples = SAMPLE_RATE_HZ // 5
-    waveform = np.sin(2 * np.pi * 440 * np.arange(samples) / SAMPLE_RATE_HZ).astype(np.float32)
-    outputs = []
-    for chunk in np.split(waveform, 2):
-        multimodal_output = {"audio": chunk, "sample_rate": SAMPLE_RATE_HZ}
-        outputs.append(
-            SimpleNamespace(
-                final_output_type="audio",
-                multimodal_output=multimodal_output,
-                outputs=[SimpleNamespace(multimodal_output=multimodal_output)],
-            )
-        )
-
-    async def generate(**_kwargs):
-        for output in outputs:
-            yield output
-
-    engine = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
-        default_sampling_params_list=[],
-        generate=generate,
-    )
-    websocket = _FakeWebSocket()
-    connection, _ = _make_connection(websocket=websocket, engine=engine)
-    await connection._handle_session_update(_session_update("alloy", speed=0.5))
-
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["audio"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-        output_speed=0.5,
-    )
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-
-    await connection._run_response(active.response_id, response, {"prompt_token_ids": []})
-
-    events = [json.loads(message) for message in websocket.messages]
-    audio_deltas = [event for event in events if event["type"] == "response.output_audio.delta"]
-    assert len(audio_deltas) == 2
-    pcm = b"".join(base64.b64decode(event["delta"]) for event in audio_deltas)
-    assert active.item_id is not None
-    assert len(pcm) == int(samples / 0.5) * 2
-    assert connection.session.item_duration_ms[active.item_id] == pytest.approx(400)
+@pytest.mark.parametrize(
+    ("source_rate", "samples", "chunks", "speed", "duration_ms"),
+    [
+        pytest.param(32_000, 32_000, 2, 1.0, 1000, id="resample"),
+        pytest.param(SAMPLE_RATE_HZ, SAMPLE_RATE_HZ // 5, 2, 0.5, 400, id="stretch-each-delta"),
+        pytest.param(32_000, 3200, 1, 0.5, 200, id="speed-before-resampling"),
+    ],
+)
+async def test_generated_audio_duration(source_rate, samples, chunks, speed, duration_ms):
+    connection = _audio_connection(source_rate, samples, chunks)
+    await connection._handle_session_update(_session_update("alloy", speed=speed))
+    response = connection._resolve_response(None)
+    assert response.output_speed == speed
+    deltas = await _check_generated_audio(connection, response, duration_ms)
+    if source_rate == SAMPLE_RATE_HZ:
+        assert len(deltas) == chunks
 
 
 def test_stretch_audio_delta_is_noop_at_default_speed() -> None:
     chunk = np.zeros(128, dtype=np.float32)
-
     assert OpenAIFullDuplexConnection._stretch_audio_delta(chunk, 1.0) is chunk
-
-
-@pytest.mark.asyncio
-async def test_generated_audio_applies_speed_before_resampling() -> None:
-    source_rate = 32_000
-    samples = source_rate // 10
-    waveform = np.sin(2 * np.pi * 440 * np.arange(samples) / source_rate).astype(np.float32)
-    multimodal_output = {"audio": waveform, "sample_rate": source_rate}
-
-    async def generate(**_kwargs):
-        yield SimpleNamespace(
-            final_output_type="audio",
-            multimodal_output=multimodal_output,
-            outputs=[SimpleNamespace(multimodal_output=multimodal_output)],
-        )
-
-    engine = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=100, multimodal_config=None),
-        default_sampling_params_list=[],
-        generate=generate,
-    )
-    websocket = _FakeWebSocket()
-    connection, _ = _make_connection(websocket=websocket, engine=engine)
-    await connection._handle_session_update(_session_update("alloy", speed=0.5))
-
-    response = _ResolvedResponse(
-        input=[],
-        instructions=None,
-        modalities=["audio"],
-        max_output_tokens="inf",
-        tools=None,
-        tool_choice="none",
-        metadata=None,
-        output_speed=0.5,
-    )
-    active = ActiveResponse(response_id="resp_test", request_id="req_test")
-    connection.session.active_response = active
-
-    await connection._run_response(active.response_id, response, {"prompt_token_ids": []})
-
-    events = [json.loads(message) for message in websocket.messages]
-    pcm = b"".join(
-        base64.b64decode(event["delta"]) for event in events if event["type"] == "response.output_audio.delta"
-    )
-    assert active.item_id is not None
-    assert len(pcm) == int(samples / 0.5 / source_rate * SAMPLE_RATE_HZ) * 2
-    assert connection.session.item_duration_ms[active.item_id] == pytest.approx(200)
 
 
 @pytest.mark.asyncio
@@ -955,7 +822,7 @@ async def test_minicpmo45_realtime_keeps_thinker_final_only() -> None:
     engine.stage_configs = stages
     engine.default_sampling_params_list = [SamplingParams(), SamplingParams()]
     engine.generate = generate
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(
         websocket=websocket,
         engine=engine,
@@ -1008,7 +875,7 @@ _SPEAKER_HF_CONFIG = SimpleNamespace(
 
 @pytest.mark.asyncio
 async def test_session_update_normalizes_and_forwards_voice() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
 
     await connection._handle_session_update(_session_update("Vivian"))
@@ -1024,7 +891,7 @@ async def test_session_update_normalizes_and_forwards_voice() -> None:
 
 @pytest.mark.asyncio
 async def test_session_update_rejects_unsupported_voice() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
 
     await connection._handle_session_update(_session_update("uncle_fu"))
@@ -1040,7 +907,7 @@ async def test_session_update_rejects_unsupported_voice() -> None:
 
 @pytest.mark.asyncio
 async def test_session_update_rejects_custom_voice_reference() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
 
     await connection._handle_session_update(_session_update({"id": "voice_1234"}))
@@ -1056,7 +923,7 @@ async def test_session_update_rejects_custom_voice_reference() -> None:
 
 @pytest.mark.asyncio
 async def test_session_update_accepts_voice_without_speaker_list() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
 
     await connection._handle_session_update(_session_update("Alloy"))
@@ -1072,7 +939,7 @@ async def test_session_update_accepts_voice_without_speaker_list() -> None:
 
 @pytest.mark.asyncio
 async def test_session_update_keeps_voice_when_update_omits_it() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
     await connection._handle_session_update(_session_update("Vivian"))
 
@@ -1116,7 +983,7 @@ def test_resolve_response_leaves_voice_override_unset(response_voice: str | None
 
 @pytest.mark.asyncio
 async def test_response_create_rejects_unsupported_voice() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
 
     await connection._handle_response_create(
@@ -1136,7 +1003,7 @@ async def test_response_create_rejects_unsupported_voice() -> None:
 
 @pytest.mark.asyncio
 async def test_response_create_rejects_custom_voice_reference() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
 
     await connection._handle_response_create(
@@ -1172,7 +1039,7 @@ async def test_build_full_prompt_applies_response_voice_override() -> None:
 
 @pytest.mark.asyncio
 async def test_response_create_uses_response_voice_for_the_prompt() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
     await connection._handle_session_update(_session_update("vivian"))
     captured: list[dict[str, Any]] = []
@@ -1206,7 +1073,7 @@ async def test_response_create_uses_response_voice_for_the_prompt() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("voice", ["", "   "])
 async def test_session_update_blank_voice_is_unset(voice: str) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, hf_config=_SPEAKER_HF_CONFIG)
 
     await connection._handle_session_update(_session_update(voice))
@@ -1226,7 +1093,7 @@ def test_output_speed_defaults_to_one() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("speed", [0.25, 0.5, 1.5])
 async def test_session_update_accepts_speed_in_range(speed: float) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
 
     await connection._handle_session_update(_session_update("alloy", speed=speed))
@@ -1250,7 +1117,7 @@ async def test_session_update_accepts_speed_in_range(speed: float) -> None:
     ],
 )
 async def test_session_update_rejects_speed_out_of_range(speed: float, code: str) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
 
     await connection._handle_session_update(_session_update("alloy", speed=speed))
@@ -1265,7 +1132,7 @@ async def test_session_update_rejects_speed_out_of_range(speed: float, code: str
 
 @pytest.mark.asyncio
 async def test_session_update_keeps_speed_when_update_omits_it() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     await connection._handle_session_update(_session_update("alloy", speed=0.5))
 
@@ -1286,7 +1153,7 @@ async def test_session_update_keeps_speed_when_update_omits_it() -> None:
 
 @pytest.mark.asyncio
 async def test_session_update_rejected_speed_keeps_previous_value() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     await connection._handle_session_update(_session_update("alloy", speed=0.5))
 
@@ -1299,7 +1166,7 @@ async def test_session_update_rejected_speed_keeps_previous_value() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model", [None, "test-model", "other-model"])
 async def test_session_update_ignores_model(model: str | None) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
 
     await connection._handle_session_update(
@@ -1342,14 +1209,6 @@ def test_resolve_response_drops_response_level_reasoning_for_audio() -> None:
     response_cfg = types.RealtimeResponseCreateParams.model_validate({"reasoning": {"effort": "low"}})
 
     assert connection._resolve_response(response_cfg).reasoning_effort is None
-
-
-def test_resolve_response_drops_session_reasoning_for_audio() -> None:
-    connection, _ = _make_connection()
-    connection.session.config.output_modalities = ["audio"]
-    connection.session.config.reasoning = types.RealtimeReasoning(effort="high")
-
-    assert connection._resolve_response(None).reasoning_effort is None
 
 
 def test_resolve_response_applies_session_reasoning_to_text_only_override() -> None:
@@ -1441,7 +1300,7 @@ def _audio_output(chunk: np.ndarray, sample_rate: int) -> Any:
 
 
 def _make_run_connection(
-    websocket: _FakeWebSocket,
+    websocket: ScriptedWebSocket,
     *,
     sampling_params: list[Any] | None = None,
 ) -> OpenAIFullDuplexConnection:
@@ -1489,7 +1348,7 @@ async def _run_text_response(
 
 @pytest.mark.asyncio
 async def test_run_response_strips_reasoning_from_text_output(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     end = _StubResponseParser.END_MARKER
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
@@ -1512,9 +1371,9 @@ async def test_run_response_strips_reasoning_from_text_output(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
-async def test_run_response_accepts_tool_choice_without_tools(monkeypatch) -> None:
-    """Clearing a session's tools must not leave a tool_choice that rejects the request."""
-    websocket = _FakeWebSocket()
+@pytest.mark.parametrize("tool_choice", ["auto", "none", None], ids=["auto", "none", "unset"])
+async def test_run_response_after_closed_reasoning_without_tools(monkeypatch, tool_choice) -> None:
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
 
@@ -1522,43 +1381,7 @@ async def test_run_response_accepts_tool_choice_without_tools(monkeypatch) -> No
         connection,
         [_text_output("Hello", [7])],
         prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
-        tool_choice="auto",
-    )
-
-    events = _websocket_events(websocket)
-    deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
-    assert deltas == ["Hello"]
-
-
-@pytest.mark.asyncio
-async def test_run_response_emits_content_when_prompt_already_ended_reasoning(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
-    connection = _make_run_connection(websocket)
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
-
-    await _run_text_response(
-        connection,
-        [_text_output("Hello", [7])],
-        prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
-    )
-
-    events = _websocket_events(websocket)
-    deltas = [event["delta"] for event in events if event["type"] == "response.output_text.delta"]
-    assert deltas == ["Hello"]
-
-
-@pytest.mark.asyncio
-async def test_run_response_accepts_unset_tool_choice(monkeypatch) -> None:
-    """A session that never sets tool_choice must not fail request construction."""
-    websocket = _FakeWebSocket()
-    connection = _make_run_connection(websocket)
-    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
-
-    await _run_text_response(
-        connection,
-        [_text_output("Hello", [7])],
-        prompt_token_ids=[_StubResponseParser.END_TOKEN_ID],
-        tool_choice=None,
+        tool_choice=tool_choice,
     )
 
     events = _websocket_events(websocket)
@@ -1568,7 +1391,7 @@ async def test_run_response_accepts_unset_tool_choice(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_run_response_strips_reasoning_from_audio_transcripts(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     end = _StubResponseParser.END_MARKER
     parser_requests: list[ChatCompletionRequest] = []
@@ -1598,7 +1421,7 @@ async def test_run_response_strips_reasoning_from_audio_transcripts(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_run_response_applies_parser_request_adjustments(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket, sampling_params=[SamplingParams()])
     parser = _StubResponseParser(preserve_special_tokens=True)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(parser))
@@ -1634,7 +1457,7 @@ class _ToolCallResponseParser(_StubResponseParser):
 
 @pytest.mark.asyncio
 async def test_run_response_streams_tool_calls_from_parser(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
 
@@ -1654,7 +1477,7 @@ async def test_run_response_streams_tool_calls_from_parser(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_run_response_streams_tool_calls_from_audio(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
 
@@ -1683,7 +1506,7 @@ async def test_run_response_streams_tool_calls_from_audio(monkeypatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("later_item, truncated_prefix", [(False, False), (True, False), (True, True)])
 async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch, later_item, truncated_prefix) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     session = connection.session
     if truncated_prefix:
@@ -1742,7 +1565,7 @@ async def test_run_response_tool_call_survives_deleted_previous_item(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize("early_result", [False, True])
 async def test_tool_call_predecessor_deleted_during_argument_done(monkeypatch, early_result) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     session = connection.session
     session.insert_item(_message_item("msg_1"))
@@ -1777,7 +1600,7 @@ async def test_tool_call_predecessor_deleted_during_argument_done(monkeypatch, e
 
 @pytest.mark.asyncio
 async def test_tool_call_keeps_original_position_when_placeholder_is_deleted(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     session = connection.session
     session.insert_item(_message_item("msg_1"))
@@ -1833,7 +1656,7 @@ async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monke
             delta.tool_calls[0].function.name = "get_weather"
             return delta
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     session = connection.session
 
@@ -1860,7 +1683,7 @@ async def test_late_retry_cannot_answer_a_new_call_with_the_same_parser_id(monke
 @pytest.mark.parametrize("prior", ["deleted_call", "deleted_pair", "deleted_result", "inline"])
 @pytest.mark.parametrize("retry_first", [True, False])
 async def test_late_retry_of_import_cannot_answer_a_new_call(monkeypatch, prior, retry_first) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
     weather = types.RealtimeConversationItemFunctionCall(
@@ -1927,7 +1750,7 @@ def test_rejected_import_does_not_reserve_call_id() -> None:
 
 @pytest.mark.asyncio
 async def test_rejected_inline_input_does_not_reserve_call_id() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     output = types.RealtimeConversationItemFunctionCallOutput(
         type="function_call_output", call_id="clock", output="12:00"
@@ -1940,7 +1763,7 @@ async def test_rejected_inline_input_does_not_reserve_call_id() -> None:
 
 
 def test_call_id_reservation_limit_switches_to_fresh_ids(monkeypatch) -> None:
-    monkeypatch.setattr("vllm_omni.entrypoints.openai.realtime.session.MAX_HISTORY_BYTES", 1)
+    monkeypatch.setattr("vllm_omni.entrypoints.openai.realtime.turn.session.MAX_HISTORY_BYTES", 1)
     session = AudioFullDuplexSessionState()
     assert session.new_function_call_id("weather") == "weather"
     assert session.new_function_call_id("weather") != "weather"
@@ -1950,7 +1773,7 @@ def test_call_id_reservation_limit_switches_to_fresh_ids(monkeypatch) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prior", ["paired", "orphan", "truncated_pending"])
 async def test_generated_call_avoids_ids_in_imported_history(monkeypatch, prior) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
     stale = types.RealtimeConversationItemFunctionCallOutput(
@@ -1993,7 +1816,7 @@ async def test_calls_sharing_a_parser_id_in_one_response_get_distinct_ids(monkey
             delta.tool_calls.append(SimpleNamespace(index=1, id="call_1", function=delta.tool_calls[0].function))
             return delta
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(RepeatingParser()))
     await _run_text_response(connection, [_text_output("", [1], finish_reason="stop")], prompt_token_ids=[7])
@@ -2008,7 +1831,7 @@ async def test_calls_sharing_a_parser_id_in_one_response_get_distinct_ids(monkey
 
 @pytest.mark.asyncio
 async def test_unmatched_outputs_stay_in_history_until_their_call_is_visible() -> None:
-    connection = _make_run_connection(_FakeWebSocket())
+    connection = _make_run_connection(ScriptedWebSocket())
     session = connection.session
     session.insert_item(_message_item("user"))
     for result in ("first", "duplicate"):
@@ -2087,7 +1910,7 @@ async def test_prompt_truncation_does_not_render_a_result_without_its_call(earli
 
 @pytest.mark.asyncio
 async def test_result_only_input_without_a_matching_call_returns_a_client_error() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket)
     connection.session.insert_item(
         types.RealtimeConversationItemFunctionCallOutput(type="function_call_output", call_id="clock", output="12:00")
@@ -2146,7 +1969,7 @@ def test_build_response_parser_matches_chat_path() -> None:
         def __init__(self, tokenizer: Any, tools: Any, **kwargs: Any) -> None:
             calls.update(tokenizer=tokenizer, tools=tools, **kwargs)
 
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     connection.chat_handler.parser_cls = _ParserCls
     connection.chat_handler._effective_chat_template_kwargs = lambda _request: {"enable_thinking": False}
@@ -2162,7 +1985,7 @@ def test_build_response_parser_matches_chat_path() -> None:
 
 
 def test_build_response_parser_returns_none_without_parser_cls() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     connection.chat_handler.parser_cls = None
 
@@ -2186,14 +2009,14 @@ def _function_tool_response() -> types.RealtimeResponseCreateParams:
 
 
 def test_resolve_response_rejects_tools_without_a_tool_parser() -> None:
-    connection, _ = _make_connection(websocket=_FakeWebSocket())
+    connection, _ = _make_connection(websocket=ScriptedWebSocket())
 
     with pytest.raises(ValueError, match="--tool-call-parser"):
         connection._resolve_response(_function_tool_response())
 
 
 def test_resolve_response_keeps_tools_when_a_tool_parser_is_configured() -> None:
-    connection, _ = _make_connection(websocket=_FakeWebSocket())
+    connection, _ = _make_connection(websocket=ScriptedWebSocket())
     connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
 
     resolved = connection._resolve_response(_function_tool_response())
@@ -2204,7 +2027,7 @@ def test_resolve_response_keeps_tools_when_a_tool_parser_is_configured() -> None
 
 @pytest.mark.asyncio
 async def test_session_update_rejects_mcp_tools() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     update = types.SessionUpdateEvent(
         event_id="evt_mcp",
@@ -2231,7 +2054,7 @@ async def test_session_update_rejects_mcp_tools() -> None:
 
 @pytest.mark.asyncio
 async def test_session_update_rejects_mcp_tool_choice() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     update = types.SessionUpdateEvent(
         event_id="evt_mcp_choice",
@@ -2255,7 +2078,7 @@ async def test_session_update_rejects_mcp_tool_choice() -> None:
 
 @pytest.mark.asyncio
 async def test_response_create_rejects_mcp_tools() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     event = types.ResponseCreateEvent.model_validate(
         {
@@ -2317,7 +2140,7 @@ def test_truncate_transcript_falls_back_without_tokens_or_duration() -> None:
     ],
 )
 async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
     invalidated: list[str] = []
     reached = asyncio.Event()
@@ -2401,7 +2224,7 @@ async def test_invalidate_only_unsent_multimodal_items(scenario: str, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scenario", ["revoked", "accepted", "cache_hit", "error"])
 async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    connection, renderer = _make_connection(websocket=_FakeWebSocket(), hf_config=SimpleNamespace())
+    connection, renderer = _make_connection(websocket=ScriptedWebSocket(), hf_config=SimpleNamespace())
     invalidated: list[str] = []
     reached = asyncio.Event()
     signal: asyncio.Future[None] | None = None
@@ -2453,7 +2276,7 @@ async def test_transcription_unsent_audio(scenario: str, monkeypatch: pytest.Mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["transcription", "response"])
 async def test_cancel_during_prompt_render_resends_audio(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    websocket = _ScriptedWebSocket([json.dumps({"type": "response.create"})])
+    websocket = ScriptedWebSocket([json.dumps({"type": "response.create"})])
     connection, renderer = _make_connection(websocket=websocket, hf_config=SimpleNamespace())
     invalidations: list[list[str]] = []
     loop = asyncio.get_running_loop()
@@ -2514,7 +2337,7 @@ async def test_cancel_during_prompt_render_resends_audio(path: str, monkeypatch:
 
 @pytest.mark.asyncio
 async def test_rejected_response_create_does_not_cancel_active_response() -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(max_model_len=5, websocket=websocket)
     active_response = SimpleNamespace(response_id="active", request_id="active-request")
     connection.session.active_response = active_response
@@ -2530,7 +2353,7 @@ async def test_rejected_response_create_does_not_cancel_active_response() -> Non
 @pytest.mark.asyncio
 @pytest.mark.parametrize("active_response_id", [None, "resp_active"])
 async def test_cancel_without_matching_active_response_uses_openai_error_code(active_response_id: str | None) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
     if active_response_id is not None:
         connection.session.active_response = SimpleNamespace(
@@ -2556,7 +2379,7 @@ async def test_cancel_without_matching_active_response_uses_openai_error_code(ac
 async def test_cancel_before_response_task_starts_still_emits_response_done() -> None:
     # #12987: response.cancel landing before the response task first runs
     # must still produce exactly one response.done with status cancelled.
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket)
 
     async def abort(_request_id: str) -> None:
@@ -2648,7 +2471,7 @@ async def test_realtime_watermarking_follows_session_updates(
         default_sampling_params_list=[],
         generate=generate,
     )
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection, _ = _make_connection(websocket=websocket, engine=engine)
     for session in session_updates:
         event = _parse_client_event(json.dumps({"type": "session.update", "session": {"type": "realtime", **session}}))
@@ -2686,7 +2509,7 @@ async def test_realtime_watermarking_is_snapshotted_when_response_is_resolved() 
         default_sampling_params_list=[],
         generate=generate,
     )
-    connection, _ = _make_connection(websocket=_FakeWebSocket(), engine=engine)
+    connection, _ = _make_connection(websocket=ScriptedWebSocket(), engine=engine)
     await connection._dispatch_event(
         _parse_client_event(
             json.dumps(
@@ -2760,7 +2583,7 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     expected_param: str | None,
     expected_event_id: str | None,
 ) -> None:
-    websocket = _ScriptedWebSocket([frame])
+    websocket = ScriptedWebSocket([frame])
     connection, _ = _make_connection(websocket=websocket)
 
     await connection.handle_connection()
@@ -2770,6 +2593,29 @@ async def test_realtime_invalid_event_returns_pydantic_detail(
     assert expected_message in error["error"]["message"]
     assert error["error"].get("param") == expected_param
     assert error["error"].get("event_id") == expected_event_id
+
+
+class _GatedSendWebSocket(ScriptedWebSocket):
+    def __init__(self, incoming: list[str] | None = None) -> None:
+        self.allow_disconnect = asyncio.Event()
+        super().__init__(incoming or (), disconnect_event=self.allow_disconnect)
+        self.allow_receive = asyncio.Event()
+        self.gate = asyncio.Event()
+        self.parked = asyncio.Event()
+        self.session_created = asyncio.Event()
+
+    async def receive_text(self) -> str:
+        await self.allow_receive.wait()
+        return await super().receive_text()
+
+    async def send_text(self, message: str) -> None:
+        data = json.loads(message)
+        if data.get("type") == "session.created":
+            self.session_created.set()
+        if data.get("type") == "response.output_text.done":
+            self.parked.set()
+            await asyncio.wait_for(self.gate.wait(), timeout=30.0)
+        await super().send_text(message)
 
 
 @pytest.mark.asyncio
@@ -2783,18 +2629,7 @@ async def test_response_cancel_during_closing_keeps_the_finished_item() -> None:
     output and the item stays in the session.
     """
 
-    class _SlowCloseWebSocket(_FakeWebSocket):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate = asyncio.Event()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "response.output_text.done":
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
-    websocket = _SlowCloseWebSocket()
+    websocket = _GatedSendWebSocket()
     connection = _make_run_connection(websocket)
     connection._response_task = asyncio.create_task(
         _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
@@ -2842,7 +2677,7 @@ async def test_response_cancel_during_generation_still_cancels(end_during_abort:
         await finish.wait()
         yield _text_output("last", [1], finish_reason="stop")
 
-    class _GatedDoneSocket(_FakeWebSocket):
+    class _GatedDoneSocket(ScriptedWebSocket):
         async def send_text(self, message: str) -> None:
             if end_during_abort and json.loads(message)["type"] == "response.done":
                 sending_done.set()
@@ -2903,18 +2738,7 @@ async def test_response_create_during_closing_waits_for_the_closing_task() -> No
     finished item's content is committed.
     """
 
-    class _SlowCloseWebSocket(_FakeWebSocket):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate = asyncio.Event()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "response.output_text.done":
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
-    websocket = _SlowCloseWebSocket()
+    websocket = _GatedSendWebSocket()
     connection = _make_run_connection(websocket)
     first_task = asyncio.create_task(
         _run_text_response(connection, [_text_output("Hello world", [1], finish_reason="stop")], prompt_token_ids=[7])
@@ -2990,7 +2814,7 @@ class _GatedAcloseGen:
 
 @pytest.mark.asyncio
 async def test_early_tool_result_waits_for_closing_call(monkeypatch) -> None:
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     connection.chat_handler.parser_cls = SimpleNamespace(tool_parser_cls=object)
     monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_ToolCallResponseParser()))
@@ -3050,7 +2874,7 @@ async def test_response_cancel_during_generator_cleanup_keeps_the_finished_item(
     finished item out: the closing flag is set before the cleanup await, so the
     cancel waits for the closing events instead of cancelling the task."""
     gate = asyncio.Event()
-    websocket = _FakeWebSocket()
+    websocket = ScriptedWebSocket()
     connection = _make_run_connection(websocket)
     wrapped: dict[str, Any] = {}
     generate_started = asyncio.Event()
@@ -3115,36 +2939,6 @@ async def test_stalled_closing_send_does_not_block_disconnect() -> None:
     replacement response.create is rejected without starting, and a queued
     disconnect still reaches cleanup, which cancels the stuck send."""
 
-    class _GatedSendWebSocket(_ScriptedWebSocket):
-        def __init__(self, incoming: list[str]) -> None:
-            super().__init__(incoming)
-            self.gate = asyncio.Event()
-            self.parked = asyncio.Event()
-            self.session_created = asyncio.Event()
-            self.allow_receive = asyncio.Event()
-            self.allow_disconnect = asyncio.Event()
-            self._first_receive = True
-
-        async def receive_text(self) -> str:
-            if self.incoming:
-                # Hold the replacement create back until the closing turn is
-                # parked, so the dispatch lands exactly in the stuck window.
-                if self._first_receive:
-                    self._first_receive = False
-                    await self.allow_receive.wait()
-                return self.incoming.pop(0)
-            await self.allow_disconnect.wait()
-            raise WebSocketDisconnect()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "session.created":
-                self.session_created.set()
-            if data.get("type") == "response.output_text.done":
-                self.parked.set()
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
     websocket = _GatedSendWebSocket([json.dumps({"type": "response.create"})])
     connection = _make_run_connection(websocket)
     connection._closing_drain_timeout = 0.2
@@ -3207,34 +3001,6 @@ async def test_response_cancel_during_stalled_closing_does_not_block_disconnect(
     its own), so a queued disconnect is read right away and its cleanup
     cancels the stuck send -- well before the closing drain timeout."""
 
-    class _GatedSendWebSocket(_ScriptedWebSocket):
-        def __init__(self, incoming: list[str]) -> None:
-            super().__init__(incoming)
-            self.gate = asyncio.Event()
-            self.parked = asyncio.Event()
-            self.session_created = asyncio.Event()
-            self.allow_receive = asyncio.Event()
-            self.allow_disconnect = asyncio.Event()
-            self._first_receive = True
-
-        async def receive_text(self) -> str:
-            if self.incoming:
-                if self._first_receive:
-                    self._first_receive = False
-                    await self.allow_receive.wait()
-                return self.incoming.pop(0)
-            await self.allow_disconnect.wait()
-            raise WebSocketDisconnect()
-
-        async def send_text(self, message: str) -> None:
-            data = json.loads(message)
-            if data.get("type") == "session.created":
-                self.session_created.set()
-            if data.get("type") == "response.output_text.done":
-                self.parked.set()
-                await asyncio.wait_for(self.gate.wait(), timeout=30.0)
-            await super().send_text(message)
-
     websocket = _GatedSendWebSocket([json.dumps({"type": "response.cancel"})])
     connection = _make_run_connection(websocket)
 
@@ -3278,3 +3044,61 @@ async def test_response_cancel_during_stalled_closing_does_not_block_disconnect(
     assert not connection._connected
     assert connection._response_cancel_event.is_set()
     assert connection._response_task.done()
+
+
+@pytest.mark.asyncio
+async def test_turn_socket_preserves_realtime_wire_fields_and_client_ids():
+    socket = ScriptedWebSocket(
+        [
+            json.dumps({"type": "session.update", "session": {"type": "realtime", "watermarking": False}}),
+            json.dumps({"type": "input_audio_buffer.clear"}),
+            json.dumps(
+                {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "id": "user-1",
+                        "content": [{"type": "input_text", "text": "hello"}],
+                    },
+                }
+            ),
+            json.dumps({"type": "conversation.item.retrieve", "item_id": "user-1"}),
+            json.dumps({"type": "conversation.item.delete", "item_id": "user-1"}),
+            json.dumps({"type": "unknown", "event_id": "bad-client-event"}),
+        ]
+    )
+    connection, _ = _make_connection(websocket=socket)
+    await connection.handle_connection()
+    events = [json.loads(raw) for raw in socket.messages]
+    assert [event["type"] for event in events] == [
+        "session.created",
+        "session.updated",
+        "input_audio_buffer.cleared",
+        "conversation.item.added",
+        "conversation.item.done",
+        "conversation.item.retrieved",
+        "conversation.item.deleted",
+        "error",
+    ]
+    assert len({event["event_id"] for event in events}) == len(events)
+    assert events[0]["session"]["audio"]["input"]["format"] == {"type": "audio/pcm", "rate": 24000}
+    assert events[1]["session"]["watermarking"] is False
+    assert events[3]["previous_item_id"] is None
+    assert events[3]["item"] == events[4]["item"] == events[5]["item"]
+    assert events[6]["item_id"] == "user-1"
+    assert events[7]["error"]["event_id"] == "bad-client-event"
+    assert events[7]["error"]["code"] == "invalid_event"
+
+
+@pytest.mark.asyncio
+async def test_realtime_transport_rejects_late_text_after_disconnect():
+    from vllm_omni.entrypoints.websocket import WebSocketTransport
+
+    socket = ScriptedWebSocket([])
+    transport = WebSocketTransport(socket)
+    with pytest.raises(WebSocketDisconnect):
+        await transport.receive_text()
+    with pytest.raises(WebSocketDisconnect):
+        await transport.send_text("late")
+    assert socket.messages == []

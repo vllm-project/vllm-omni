@@ -28,6 +28,8 @@ from dataclasses import dataclass, field, fields
 from typing import ClassVar
 from uuid import uuid4
 
+from vllm_omni.protocol.realtime.errors import error_details
+
 
 def new_event_id() -> str:
     return f"event_{uuid4().hex}"
@@ -414,12 +416,13 @@ class ErrorEvent(RealtimeEvent):
 
     @property
     def error(self) -> dict[str, object]:
-        error: dict[str, object] = {"type": self.error_type, "code": self.code, "message": self.message}
-        if self.related_event_id:
-            error["event_id"] = self.related_event_id
-        if self.param:
-            error["param"] = self.param
-        return error
+        return error_details(
+            self.message,
+            code=self.code,
+            error_type=self.error_type,
+            event_id=self.related_event_id or None,
+            param=self.param or None,
+        )
 
     @property
     def text(self) -> str | None:

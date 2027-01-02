@@ -23,7 +23,7 @@ from tests.entrypoints.duplex.test_duplex_serving import FakeOmni, _handler
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.session import manager as session_manager
 from vllm_omni.entrypoints.duplex import relay
-from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope
+from vllm_omni.entrypoints.openai.realtime.duplex.realtime_input import RealtimeEnvelope
 from vllm_omni.tracing import capture_trace_headers
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
