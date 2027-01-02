@@ -158,7 +158,7 @@ def _advance(
         # decode again.
         return OmniPayloadStruct(
             codes=CodesStruct(audio=torch.empty((NUM_CODEBOOKS, 0), dtype=torch.long)),
-            meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)),
+            meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool), next_stage_prompt_ids=[]),
         )
     end = total if finished else emitted + window
     context = min(emitted, left_context)
@@ -186,6 +186,7 @@ def _advance(
         codes=CodesStruct(audio=codes),
         meta=MetaStruct(
             left_context_size=context,
+            next_stage_prompt_ids=[0],
             chunk_seq=seq,
             finished=torch.tensor(done, dtype=torch.bool),
         ),

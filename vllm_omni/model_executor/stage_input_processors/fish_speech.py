@@ -54,6 +54,15 @@ def _ready_codec_requests(transfer_manager: Any, min_frames: int) -> int:
     return sum(1 for value in transfer_manager.code_prompt_token_ids.values() if len(value) >= min_frames)
 
 
+def _scheduler_capacity(transfer_manager: Any) -> int:
+    capacity = getattr(transfer_manager, "scheduler_max_num_seqs", None)
+    if capacity is None:
+        # The MRV2 data plane has no scheduler handle; read the stage config.
+        scheduler_config = getattr(getattr(transfer_manager, "vllm_config", None), "scheduler_config", None)
+        capacity = getattr(scheduler_config, "max_num_seqs", None)
+    return max(1, int(capacity or 1))
+
+
 def _select_backlog_chunk_size(
     transfer_manager: Any,
     cfg: dict[str, Any],
@@ -68,7 +77,7 @@ def _select_backlog_chunk_size(
     if backlog_chunk_size <= base_chunk_size:
         return base_chunk_size
 
-    capacity = max(1, int(getattr(transfer_manager, "scheduler_max_num_seqs", 1)))
+    capacity = _scheduler_capacity(transfer_manager)
     active = _active_codec_requests(transfer_manager)
     load_factor = min(active / capacity, 1.0)
     threshold = _cfg_float(
@@ -224,7 +233,8 @@ def slow_ar_to_dac_decoder_async_chunk(
     # a single placeholder token and consumes the real codes from runtime info.
     stacked_frames = torch.stack(window_frames, dim=0)
     codes_qf = stacked_frames.transpose(0, 1).contiguous()
-    if _use_tensor_code_payload(transfer_manager):
+    tensor_payload = _use_tensor_code_payload(transfer_manager)
+    if tensor_payload:
         code_predictor_codes = codes_qf
     else:
         code_predictor_codes = codes_qf.reshape(-1)
@@ -235,6 +245,7 @@ def slow_ar_to_dac_decoder_async_chunk(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=MetaStruct(
             left_context_size=left_context_size,
+            next_stage_prompt_ids=[0] if tensor_payload else None,
             finished=torch.tensor(finished, dtype=torch.bool),
         ),
     )

@@ -129,8 +129,8 @@ class FishSpeechDACDecoder(nn.Module):
         # Opt-in, CUDA only: the decoder runs channels-last (no NCHW<->NHWC
         # reformatting, fast dilated convs, a fused Snake), its window
         # transformer compiled, as its own CUDA graphs per (batch, frames)
-        # bucket of the streaming windows (captured during the profiling run,
-        # where the codec loads). Otherwise the module decoder runs.
+        # bucket of the streaming windows (captured when the codec loads).
+        # Otherwise the module decoder runs.
         self._channels_last = None
         self._cuda_graphs = bool(extra_cfg.get("fish_speech_dac_cuda_graphs", False))
         # Keep every request's convolution history and window-transformer
@@ -720,8 +720,8 @@ class FishSpeechDACDecoder(nn.Module):
 
     @torch.inference_mode()
     def capture_auxiliary_graphs(self) -> None:
-        """Warm the first streaming window before admitting duplex requests."""
-        if self._codec is not None or getattr(self.vllm_config.model_config, "session_mode", None) != "duplex":
+        """Load the codec before serving and warm the first window for duplex."""
+        if self._codec is not None:
             return
         load_cfg = getattr(self.vllm_config, "load_config", None)
         if getattr(load_cfg, "load_format", None) == "dummy":
@@ -729,8 +729,8 @@ class FishSpeechDACDecoder(nn.Module):
         # The generation worker skips the random-id profiling forward. Load
         # after the model loader's dtype/allocator context has been restored.
         self._ensure_codec_loaded()
-        if self._graphs is not None:
-            return  # Graph capture already warmed the decoder.
+        if self._graphs is not None or getattr(self.vllm_config.model_config, "session_mode", None) != "duplex":
+            return
         frames = _get_int_config(self._extra_cfg, 0, "initial_codec_chunk_frames")
         if not frames:
             return
