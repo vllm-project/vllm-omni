@@ -332,7 +332,7 @@ steps:
         - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
         - export VLLM_ROCM_USE_AITER=0
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 164
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 165
           tests/diffusion/attention/test_block_selection.py
           tests/diffusion/attention/test_flash_attn_compile.py
           tests/diffusion/attention/test_flashinfer_attn.py
