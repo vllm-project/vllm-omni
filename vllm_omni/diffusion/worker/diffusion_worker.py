@@ -1762,8 +1762,26 @@ class DiffusionWorker:
         if is_unified(self.od_config):
             if wake_tags is not None and "weights" in wake_tags and "weight_slots" not in wake_tags:
                 wake_tags = [*wake_tags, "weight_slots"]
+        # CuMem marks a block mapped before copying its contents. Only retire
+        # backups restored by this call, never a previous failed wake's copy.
+        sleeping_weights = []
+        if (
+            os.environ.get("VLLM_OMNI_RELEASE_SLEEP_BACKUP_ON_WAKE") == "1"
+            and (wake_tags is None or "weights" in wake_tags)
+            and current_omni_platform.is_cuda()
+        ):
+            sleeping_weights = [
+                data
+                for data in allocator.pointer_to_data.values()
+                if data.tag == "weights" and data.is_asleep and data.cpu_backup_tensor is not None
+            ]
         allocator.wake_up(wake_tags)
         current_omni_platform.synchronize()
+        for data in sleeping_weights:
+            if not data.is_asleep and data.cpu_backup_tensor is not None:
+                # CuMem owns the pinned storage. Dropping the tensor alone leaks it.
+                allocator._release_cpu_backup(data.cpu_backup_tensor)
+                data.cpu_backup_tensor = None
         if self.model_runner is not None and (tags is None or "kv_cache" in tags):
             self.model_runner.refresh_diffusion_kv_block_table_layout()
         if len(self._sleep_saved_buffers) and self.model_runner is not None:

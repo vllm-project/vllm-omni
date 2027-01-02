@@ -205,6 +205,59 @@ class TestDiffusionWorkerSleep:
 class TestDiffusionWorkerWakeUp:
     """Test DiffusionWorker.wake_up method."""
 
+    @pytest.fixture
+    def sleeping_weight(self, mocker: MockerFixture):
+        from vllm.device_allocator import AllocationData
+        from vllm.device_allocator.cumem import CuMemAllocator
+
+        allocator = CuMemAllocator.__new__(CuMemAllocator)
+        data = AllocationData((0, 1, 1234, 0), "weights", torch.ones(1, dtype=torch.uint8), is_asleep=True)
+        allocator.pointer_to_data = {data.handle[2]: data}
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker._get_mem_allocator_instance", return_value=allocator)
+        mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.is_cuda", return_value=True)
+        mocker.patch.object(allocator, "_create_and_map")
+        mocker.patch.object(allocator, "_copy")
+        mocker.patch("torch.accelerator.empty_cache")
+        release = mocker.patch.object(CuMemAllocator, "_release_cpu_backup")
+        return data, release
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_weight_backup_release_on_wake(self, mock_gpu_worker, sleeping_weight, monkeypatch, enabled):
+        key = "VLLM_OMNI_RELEASE_SLEEP_BACKUP_ON_WAKE"
+        if enabled:
+            monkeypatch.setenv(key, "1")
+        else:
+            monkeypatch.delenv(key, raising=False)
+        data, release = sleeping_weight
+        backup = data.cpu_backup_tensor
+
+        mock_gpu_worker.wake_up(["kv_cache"])
+        assert data.is_asleep and data.cpu_backup_tensor is backup
+        release.assert_not_called()
+
+        mock_gpu_worker.wake_up(["weights"])
+        assert not data.is_asleep
+        if enabled:
+            release.assert_called_once_with(backup)
+            assert data.cpu_backup_tensor is None
+        else:
+            release.assert_not_called()
+            assert data.cpu_backup_tensor is backup
+
+    def test_failed_wake_preserves_weight_backup(self, mock_gpu_worker, sleeping_weight, monkeypatch):
+        from vllm_omni.diffusion.worker.diffusion_worker import current_omni_platform
+
+        monkeypatch.setenv("VLLM_OMNI_RELEASE_SLEEP_BACKUP_ON_WAKE", "1")
+        data, release = sleeping_weight
+        backup = data.cpu_backup_tensor
+        current_omni_platform.synchronize.side_effect = [RuntimeError("sync failed"), None]
+        with pytest.raises(RuntimeError, match="sync failed"):
+            mock_gpu_worker.wake_up()
+        # CuMem already mapped the block, so a second wake skips the copy.
+        mock_gpu_worker.wake_up()
+        release.assert_not_called()
+        assert data.cpu_backup_tensor is backup
+
     def test_wake_up_without_buffers(self, mocker: MockerFixture, mock_gpu_worker):
         """Test wake_up without saved buffers (level 1 sleep)."""
         mock_allocator = patch_cumem_allocator(mocker)
