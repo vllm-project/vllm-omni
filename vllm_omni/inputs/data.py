@@ -521,14 +521,15 @@ def _extra_args_values_equal(existing_val: Any, value: Any) -> bool:
         if not (existing_is_tensor and value_is_tensor):
             return False
         if (
-            existing_val.shape != value.shape
+            existing_val.is_nested
+            or value.is_nested
+            or existing_val.is_meta
+            or value.is_meta
+            or existing_val.layout != torch.strided
+            or value.layout != torch.strided
+            or existing_val.shape != value.shape
             or existing_val.dtype != value.dtype
             or existing_val.device != value.device
-            or existing_val.layout != value.layout
-            or existing_val.layout != torch.strided
-            or existing_val.is_meta
-            or existing_val.is_nested
-            or value.is_nested
         ):
             return False
         return bool(torch.equal(existing_val, value))

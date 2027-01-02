@@ -229,6 +229,7 @@ def test_from_params_rejects_conflicting_extra_args(nested_val: Any, flat_val: A
     "kind",
     [
         "same_tensor",
+        "same_nested_tensor",
         "equal_tensors",
         "same_nan_tensor",
         "equal_scalar_tensors",
@@ -239,10 +240,19 @@ def test_from_params_rejects_conflicting_extra_args(nested_val: Any, flat_val: A
     ],
 )
 def test_from_params_accepts_equal_duplicate_tensor_and_array_extra_args(kind: str) -> None:
-    same_object = kind in {"same_tensor", "same_nan_tensor", "same_ndarray", "same_nan_ndarray"}
+    same_object = kind in {
+        "same_tensor",
+        "same_nested_tensor",
+        "same_nan_tensor",
+        "same_ndarray",
+        "same_nan_ndarray",
+    }
     if kind == "same_tensor":
         nested_val: Any = torch.zeros((1, 4, 32), dtype=torch.float32)
         flat_val: Any = nested_val
+    elif kind == "same_nested_tensor":
+        nested_val = torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], dtype=torch.float32)
+        flat_val = nested_val
     elif kind == "equal_tensors":
         nested_val = torch.zeros((1, 4, 32), dtype=torch.float32)
         flat_val = torch.zeros((1, 4, 32), dtype=torch.float32)
@@ -278,14 +288,16 @@ def test_from_params_accepts_equal_duplicate_tensor_and_array_extra_args(kind: s
     result = converted.extra_args["noise"]
     if isinstance(flat_val, torch.Tensor):
         assert isinstance(result, torch.Tensor)
-        assert result.shape == flat_val.shape
         assert result.dtype == flat_val.dtype
         assert result.device == flat_val.device
         if same_object:
             assert result is nested_val
+            if not result.is_nested:
+                assert result.shape == flat_val.shape
         else:
             assert result is flat_val
             assert result is not nested_val
+            assert result.shape == flat_val.shape
             assert torch.equal(result, nested_val)
     else:
         assert isinstance(result, np.ndarray)
@@ -327,6 +339,41 @@ def test_from_params_accepts_equal_duplicate_tensor_and_array_extra_args(kind: s
     ],
 )
 def test_from_params_rejects_conflicting_tensor_and_array_extra_args(nested_val: Any, flat_val: Any) -> None:
+    params = _sampling_params(extra_args={"extra_args": {"noise": nested_val}, "noise": flat_val})
+
+    with pytest.raises(ValueError, match="conflicting 'noise' values in extra_args"):
+        OmniDiffusionSamplingParams.from_params(params)
+
+
+@pytest.mark.parametrize(
+    ("nested_val", "flat_val"),
+    [
+        (
+            torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], dtype=torch.float32),
+            torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], dtype=torch.float32),
+        ),
+        (
+            torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], dtype=torch.float32),
+            torch.zeros((2,), dtype=torch.float32),
+        ),
+        (
+            torch.zeros((2,), dtype=torch.float32),
+            torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], dtype=torch.float32),
+        ),
+        (
+            torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], layout=torch.jagged),
+            torch.nested.nested_tensor([torch.zeros(2), torch.zeros(3)], layout=torch.jagged),
+        ),
+        (
+            torch.tensor([[0.0, 1.0], [1.0, 0.0]]).to_sparse_coo(),
+            torch.tensor([[0.0, 1.0], [1.0, 0.0]]).to_sparse_coo(),
+        ),
+    ],
+)
+def test_from_params_rejects_conflicting_nested_and_non_strided_tensor_extra_args(
+    nested_val: torch.Tensor, flat_val: torch.Tensor
+) -> None:
+    assert nested_val is not flat_val
     params = _sampling_params(extra_args={"extra_args": {"noise": nested_val}, "noise": flat_val})
 
     with pytest.raises(ValueError, match="conflicting 'noise' values in extra_args"):
