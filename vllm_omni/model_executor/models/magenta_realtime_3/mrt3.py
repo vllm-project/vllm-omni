@@ -70,8 +70,8 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         parallel = vllm_config.parallel_config
         if (parallel.tensor_parallel_size, parallel.pipeline_parallel_size) != (1, 1):
             raise ValueError("MRT3 requires a single GPU per replica")
-        if cfg.dtype is not torch.float32 or cfg.quantization is not None:
-            raise ValueError("MRT3 requires an unquantized FP32 checkpoint for parity")
+        if cfg.dtype not in (torch.float32, torch.bfloat16) or cfg.quantization is not None:
+            raise ValueError("MRT3 requires an unquantized checkpoint served in FP32 or BF16")
         if cfg.session_mode != "duplex" or vllm_config.speculative_config is not None:
             raise ValueError("MRT3 requires duplex MRv2 and no speculative decoding")
         if vllm_config.cache_config.enable_prefix_caching or vllm_config.scheduler_config.async_scheduling:
