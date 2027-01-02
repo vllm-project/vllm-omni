@@ -308,6 +308,37 @@ class Example:
         return content
 
 
+def replace_examples_block(text: str, block: str) -> str | None:
+    """Replace the ``Examples`` entry of a nav document with ``block``, re-indented.
+
+    The entry runs from its ``- Examples:`` line to the next line that is a sibling of it,
+    so everything above and below keeps its exact bytes. Returns None when the document
+    has no such entry, which leaves the caller to fall back on a full rewrite.
+    """
+    lines = text.splitlines(keepends=True)
+    start = end = None
+    indent = 0
+    offset = 0
+    for line in lines:
+        lead = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+        if start is None:
+            if stripped in ("- Examples:", "Examples:"):
+                start, indent = offset, lead
+        elif stripped and lead <= indent:
+            end = offset
+            break
+        offset += len(line)
+    if start is None:
+        return None
+    if end is None:
+        end = len(text)
+    body = "".join((" " * indent + line) if line.strip() else line for line in block.splitlines(keepends=True))
+    if not body.endswith("\n"):
+        body += "\n"
+    return text[:start] + body + text[end:]
+
+
 def update_nav_file(examples: list[Example]):
     """
     Update the .nav.yml file to include all generated examples.
@@ -381,11 +412,20 @@ def update_nav_file(examples: list[Example]):
 
     # Update the nav structure
     nav_list[user_guide_idx]["User Guide"][examples_idx]["Examples"] = examples_section
-
-    # Write back to file
     nav_data["nav"] = nav_list
-    with open(NAV_FILE, "w", encoding="utf-8") as f:
-        yaml.dump(nav_data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
+
+    # Write back the Examples block only. yaml.dump over the whole document reformats every
+    # other section and drops their comments, so an unrelated edit to the nav turns into a
+    # conflict when pre-commit restores the stash it took before this hook ran.
+    block = yaml.dump([{"Examples": examples_section}], default_flow_style=False, sort_keys=False, allow_unicode=True)
+    raw = NAV_FILE.read_text(encoding="utf-8")
+    updated = replace_examples_block(raw, block)
+    if updated is None:
+        logger.warning("Could not find the 'Examples' block; rewriting the whole nav file")
+        with open(NAV_FILE, "w", encoding="utf-8") as f:
+            yaml.dump(nav_data, f, default_flow_style=False, sort_keys=False, allow_unicode=True)
+    else:
+        NAV_FILE.write_text(updated, encoding="utf-8")
     logger.info("Updated navigation file: %s", NAV_FILE.relative_to(ROOT_DIR))
 
 

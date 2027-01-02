@@ -91,6 +91,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
 | `check-buildkite` | Buildkite schema, CUDA step dependencies and hardware limits, and source dependency registry references | runs |
 | `check-environment-variables` | Statically resolvable `os.getenv` / `os.environ` accesses in `vllm_omni/` are classified in `environment_variable_inventory.py`, transitional rows remain referenced, and `PUBLIC_OMNI` variables are documented | runs |
+| `sync-example-docs` | Regenerates `docs/user_guide/examples/` and the `User Guide -> Examples` nav block from `examples/`, stages the pages it wrote, and removes a page whose example is gone. With nothing staged under `examples/`, it rejects a staged edit of a generated page or of that nav block | runs, over the index only — a no-op on a clean checkout, see `--check` above |
 
 CUDA Ready and Merge jobs must not newly target B200 through a hardware
 preset or inferred pytest markers. Outside AMD's separate pipeline flow, new
@@ -140,6 +141,28 @@ runnable `vllm serve` examples. Use `--deploy-config` instead. The hook also
 rejects new `runtime.max_batch_size` entries under
 `vllm_omni/deploy/`. Use the stage's `max_num_seqs` field in deploy
 configuration, or `engine_args.max_num_seqs` in a legacy stage config.
+
+!!! warning
+    `sync-example-docs` is the one hook here that rewrites staged content: it
+    writes the example pages and their nav block, then stages what it wrote. If
+    your commit fails because of it, `SKIP=sync-example-docs git commit …`
+    commits without it — useful mid-rebase, or when it conflicts with an
+    unstaged edit to `docs/.nav.yml`.
+
+    In CI that hook sees an empty index (`pre-commit/action` runs
+    `--all-files` on a clean checkout, and the hook reads `git diff --cached`),
+    so it returns without doing anything. A hand edit of a generated page
+    therefore reaches `main` and the docs build overwrites it. To check a tree
+    the way CI cannot, run it in drift mode:
+
+    ```bash
+    python tools/pre_commit/sync_example_docs.py --check
+    ```
+
+    It regenerates from the committed tree, prints the pages that would change,
+    and puts the working tree back before exiting. It needs a clean tree and
+    exits 1 on drift, so it can be added to CI once the committed pages are in
+    sync.
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
