@@ -31,6 +31,7 @@ from safetensors.torch import load_file
 from torch import nn
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion import envs as diffusion_envs
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.platforms.interface import pause_gc_during_capture
@@ -45,6 +46,27 @@ _ENCODER_CH_MULT = (1, 2, 2, 4, 4, 8)
 _ENCODER_SPACE_DOWN = (2, 2, 2, 2, 1, 1)
 _ENCODER_TIME_DOWN = (1, 2, 2, 1, 1, 1)
 _ENCODER_RES_BLOCKS = 2
+_UNSET = object()
+_CACHED_NPU_SWIGLU: Any = _UNSET
+
+
+def _try_npu_swiglu(x: torch.Tensor) -> torch.Tensor | None:
+    """Opt-in dispatch to torch_npu.npu_swiglu on NPU BF16/FP16 tensors."""
+    global _CACHED_NPU_SWIGLU
+    if not diffusion_envs.VLLM_OMNI_NPU_IMAGE_VAE_SWIGLU:
+        return None
+    if x.device.type != "npu" or x.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if _CACHED_NPU_SWIGLU is _UNSET:
+        try:
+            import torch_npu
+
+            _CACHED_NPU_SWIGLU = getattr(torch_npu, "npu_swiglu", None)
+        except ImportError:
+            _CACHED_NPU_SWIGLU = None
+    if _CACHED_NPU_SWIGLU is None:
+        return None
+    return _CACHED_NPU_SWIGLU(x, dim=-1)
 
 
 # ---------------------------------------------------------------------------
@@ -230,8 +252,12 @@ class _FeedForward(nn.Module):
         self.w2 = nn.Linear(inner, dim)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gate, up = self.w1(x).chunk(2, dim=-1)
-        return self.w2(F.silu(gate).mul_(up))
+        hidden = self.w1(x)
+        activated = _try_npu_swiglu(hidden)
+        if activated is None:
+            gate, up = hidden.chunk(2, dim=-1)
+            activated = F.silu(gate).mul_(up)
+        return self.w2(activated)
 
 
 class _TransformerBlock(nn.Module):
