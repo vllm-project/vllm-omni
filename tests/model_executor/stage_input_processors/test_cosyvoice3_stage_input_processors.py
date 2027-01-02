@@ -317,6 +317,32 @@ def test_talker2code2wav_async_chunk_final_flush_uses_previous_token_offset():
     assert payload_final.meta.left_context_size == 2
 
 
+@pytest.mark.parametrize("aborted", [False, True])
+def test_talker2code2wav_flushes_pending_frames_only_on_normal_finish(aborted: bool):
+    from vllm_omni.worker.omni_data_plane import _NativeRequestState
+
+    manager = _transfer_manager(pre_lookahead_frames=1)
+    state = _NativeRequestState(request_id="req", external_req_id="req", prompt_token_ids=[0])
+    state.accept_tokens([3, 4, 5])
+    reference = torch.tensor([[8, 9]])
+    conditioning = {"embed": {"speech_token": reference}}
+    first = talker2code2wav_async_chunk(manager, conditioning, state.snapshot(include_token_history=True))
+    assert first is not None
+    assert first.meta.finished.item() is False
+
+    state.finished = True
+    state.aborted = aborted
+    final = talker2code2wav_async_chunk(manager, None, state.snapshot(include_token_history=True))
+    if aborted:
+        assert final is None
+    else:
+        assert final is not None
+        assert final.meta.finished.item() is True
+        assert final.meta.left_context_size == 2
+        assert final.codes.audio.tolist() == [3, 4, 5]
+        assert torch.equal(final.embed.speech_token, reference)
+
+
 def test_talker2code2wav_async_chunk_respects_prompt_token_pad_on_first_chunk():
     transfer_manager = _transfer_manager(pre_lookahead_frames=1)
     request = SimpleNamespace(
