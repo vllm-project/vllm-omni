@@ -101,6 +101,10 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
         return self._segments[kv_branch]
 
     @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
     def kv_branch_names(self) -> tuple[str, ...]:
         return tuple(self.adapters)
 
@@ -347,9 +351,6 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             for memory in self._worldkv_memories.values():
                 memory.close()
             self._worldkv_memories.clear()
-            for segments in self._segments.values():
-                segments.close()
-            self._segments.clear()
             self.kv_cache.release_cross_attention(self.session_id)
             self.conditioning_kv.close()
             self._paged_pending = dict.fromkeys(self.adapters)
@@ -357,8 +358,17 @@ class ARDiffusionKVState(KVBackend[PagedKVTask, list[ARDiffusionPagedLayerContex
             self._closed = True
             self._pending_release.extend(self.adapters.values())
 
-        # A closed session cannot serve requests, but still owns refused adapters.
-        error = None
+        # A closed session cannot serve requests, but still owns refused
+        # segmented branches and adapters until their retry succeeds.
+        error: Exception | None = None
+        for kv_branch, segments in tuple(self._segments.items()):
+            try:
+                segments.close()
+            except Exception as exc:  # noqa: BLE001 - attempt every branch before reporting failure
+                if error is None:
+                    error = exc
+            else:
+                del self._segments[kv_branch]
         for adapter in tuple(self._pending_release):
             try:
                 self.kv_cache.release_history(adapter)
