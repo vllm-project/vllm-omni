@@ -13,7 +13,6 @@ from vllm_omni.platforms import current_omni_platform
 
 from ._common import (
     FASTH3_HEIGHT,
-    FASTH3_SUPPORTED,
     FASTH3_WIDTH,
     assert_h3_video,
     fasth3_form,
@@ -40,7 +39,6 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
-@pytest.mark.skipif(not FASTH3_SUPPORTED, reason="requires FastH3 support from MiniMax-H3 PR #6714")
 @pytest.mark.parametrize(
     "omni_server",
     [

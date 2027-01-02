@@ -11,7 +11,6 @@ from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer, OpenAIClientHandler
 
 from ._common import (
-    TURBO_SUPPORTED,
     assert_h3_video,
     fl2va_files,
     post_sync,
@@ -38,10 +37,6 @@ def omni_server(request: pytest.FixtureRequest, run_level: str):
     yield from iter_omni_server(request, run_level, omni_fixture_lock)
 
 
-@pytest.mark.skipif(
-    not TURBO_SUPPORTED,
-    reason="requires the MiniMax-H3 Turbo loader from PR #6550",
-)
 @pytest.mark.parametrize(
     "omni_server",
     [
