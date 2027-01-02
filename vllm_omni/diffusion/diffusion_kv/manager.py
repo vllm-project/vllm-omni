@@ -4,18 +4,22 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
-from vllm_omni.core.sched.utils import free_kv_blocks_in_physical_order
 from vllm_omni.diffusion.diffusion_kv.metadata import (
     DiffusionKVMetadata,
     DiffusionKVSequenceMetadata,
 )
+from vllm_omni.diffusion.diffusion_kv.policy import DiffusionKVPolicy, MoTKVPolicy
 from vllm_omni.diffusion.diffusion_kv.request import DiffusionKVRequest
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
 
 
 class DiffusionKVAdmissionError(ValueError):
@@ -35,6 +39,7 @@ class DiffusionKVCacheManager:
         max_in_flight_tokens: int | None = None,
         enable_prefix_caching: bool = False,
         prefix_caching_hash_algo: str = "sha256",
+        policy: DiffusionKVPolicy | None = None,
     ) -> None:
         if max_model_len <= 0:
             raise ValueError(f"max_model_len must be positive, got {max_model_len}")
@@ -45,6 +50,7 @@ class DiffusionKVCacheManager:
         if max_in_flight_tokens is not None and max_in_flight_tokens <= 0:
             raise ValueError(f"max_in_flight_tokens must be positive when provided, got {max_in_flight_tokens}")
         self._hash_function = get_hash_fn_by_name(prefix_caching_hash_algo)
+        self.policy = MoTKVPolicy() if policy is None else policy
         self.native_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=max_model_len,
@@ -59,10 +65,12 @@ class DiffusionKVCacheManager:
         # Native vLLM may reserve a null block, so an idle BlockPool does not
         # necessarily report ``kv_cache_config.num_blocks`` free blocks.
         self._empty_pool_num_free_blocks = self.native_manager.block_pool.get_num_free_blocks()
-        self._requests: dict[str, tuple[DiffusionKVRequest, ...]] = {}
-        self._metadata: dict[str, DiffusionKVMetadata] = {}
+        self._requests: dict[str, tuple[tuple[DiffusionKVRequest, ...], DiffusionKVMetadata]] = {}
         self._internal_request_ids: set[str] = set()
         self._next_allocation_generation = 1
+
+    def schedule(self, output: DiffusionSchedulerOutput) -> None:
+        self.policy.schedule(self, output)
 
     def _prepare_block_hashes(self, requests: Sequence[DiffusionKVRequest]) -> None:
         if not self.enable_prefix_caching:
@@ -220,20 +228,10 @@ class DiffusionKVCacheManager:
             # execution boundary. Pin every distinct hit until each native
             # allocation has taken its own reference; otherwise an earlier
             # branch's miss allocation could evict a later branch's hit.
-            self.native_manager.block_pool.touch(pinned_blocks)
+            self.policy.retain_blocks(self.native_manager, pinned_blocks)
         try:
             for request, request_computed_blocks in zip(requests, computed_blocks, strict=True):
-                blocks = self.native_manager.allocate_slots(
-                    request,
-                    num_new_tokens=request.seq_len - cached_prefix_len,
-                    num_new_computed_tokens=cached_prefix_len,
-                    new_computed_blocks=request_computed_blocks,
-                    delay_cache_blocks=True,
-                    full_sequence_must_fit=True,
-                )
-                if blocks is None:
-                    self._rollback(allocated)
-                    allocated.clear()
+                if not self.policy.allocate(self.native_manager, request, request_computed_blocks, cached_prefix_len):
                     return None
                 allocated.append(request)
                 request.num_computed_tokens = cached_prefix_len
@@ -243,27 +241,24 @@ class DiffusionKVCacheManager:
                         prefix_len=request.prefix_len,
                         target_len=request.target_len,
                         seq_len=request.seq_len,
-                        block_ids=self.native_manager.get_block_ids(request.request_id),
+                        block_ids=self.policy.block_ids(self.native_manager, request),
                         cached_prefix_len=cached_prefix_len,
                     )
                 )
-        except Exception:
-            self._rollback(allocated)
-            raise
+            metadata = DiffusionKVMetadata(
+                request_id=public_request_id,
+                allocation_generation=self._next_allocation_generation,
+                sequences=tuple(sequence_metadata),
+            )
+            self._requests[public_request_id] = (requests, metadata)
+            self._internal_request_ids.update(internal_ids)
+            self._next_allocation_generation += 1
+            return metadata
         finally:
+            if public_request_id not in self._requests:
+                self.policy.release_history(self.native_manager, allocated)
             if pinned_blocks:
-                self.native_manager.block_pool.free_blocks(reversed(pinned_blocks))
-
-        metadata = DiffusionKVMetadata(
-            request_id=public_request_id,
-            allocation_generation=self._next_allocation_generation,
-            sequences=tuple(sequence_metadata),
-        )
-        self._next_allocation_generation += 1
-        self._requests[public_request_id] = requests
-        self._metadata[public_request_id] = metadata
-        self._internal_request_ids.update(internal_ids)
-        return metadata
+                self.policy.release_blocks(self.native_manager, reversed(pinned_blocks))
 
     def publish_request(self, public_request_id: str) -> None:
         """Publish successfully materialized, block-aligned stable prefixes."""
@@ -271,38 +266,25 @@ class DiffusionKVCacheManager:
         if not self.enable_prefix_caching:
             return
         try:
-            requests = self._requests[public_request_id]
+            requests, _ = self._requests[public_request_id]
         except KeyError as exc:
             raise KeyError(f"Diffusion KV request {public_request_id!r} is not allocated") from exc
-        for request in requests:
-            publishable_prefix_len = min(
-                request.prefix_len // self.hash_block_size * self.hash_block_size,
-                len(request.block_hashes) * self.hash_block_size,
-            )
-            if publishable_prefix_len > 0:
-                self.native_manager.cache_blocks(request, publishable_prefix_len)
+        self.policy.update(self.native_manager, requests)
 
     def get_metadata(self, public_request_id: str) -> DiffusionKVMetadata:
         try:
-            return self._metadata[public_request_id]
+            return self._requests[public_request_id][1]
         except KeyError as exc:
             raise KeyError(f"Diffusion KV request {public_request_id!r} is not allocated") from exc
 
     def free_request(self, public_request_id: str) -> None:
-        requests = self._requests.pop(public_request_id, ())
-        self._metadata.pop(public_request_id, None)
-        for request in reversed(requests):
-            free_kv_blocks_in_physical_order(self.native_manager, request)
-            request.num_computed_tokens = 0
-            request.shared_prefix_boundary = 0
-            self._internal_request_ids.discard(request.request_id)
+        allocation = self._requests.pop(public_request_id, None)
+        if allocation is None:
+            return
+        requests, _ = allocation
+        self.policy.release_history(self.native_manager, requests)
+        self._internal_request_ids.difference_update(request.request_id for request in requests)
 
     def close(self) -> None:
         for public_request_id in tuple(self._requests):
             self.free_request(public_request_id)
-
-    def _rollback(self, requests: Sequence[DiffusionKVRequest]) -> None:
-        for request in reversed(requests):
-            free_kv_blocks_in_physical_order(self.native_manager, request)
-            request.num_computed_tokens = 0
-            request.shared_prefix_boundary = 0

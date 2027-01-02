@@ -31,7 +31,7 @@ For operator-facing configuration and examples, see the
 Scheduler-managed paged KV provides a page-based memory and data-movement
 foundation for diffusion DiT stages. It makes KV capacity explicit, preserves
 stable prefixes across denoising steps, and defines page-granular destinations
-for future AR-to-DiT transfer. HunyuanImage-3.0 is the current request-mode
+for AR-to-DiT transfer. HunyuanImage-3.0 is the current request-mode
 reference on CUDA and Ascend NPU; the supported boundaries and follow-up work
 are described below.
 
@@ -45,17 +45,15 @@ Paged KV is introduced for three related goals:
    memory utilization, and can increase request concurrency and throughput when
    the dense path would otherwise reserve separate full tensors.
 2. **Transfer optimization:** give a DiT stage stable destination page slots so
-   a future AR-to-DiT connector can transfer missing KV blocks directly,
+   an AR-to-DiT connector can transfer missing KV blocks directly,
    instead of gathering a complete tensor into a temporary receiver buffer.
 3. **Prefix reuse:** keep the stable prompt/reference prefix resident while
    only the timestep/image target is rewritten at each denoising step. The same
    page-level contract also provides the foundation for canonical prefix-cache
    reuse when a model supplies cacheable block identities.
 
-Request-local memory management and prefix reuse are implemented by the local
-request path. Cross-stage transfer and cross-request canonical prefix caching
-use the same page interfaces but require model/connector integration that is
-outside the current Hunyuan implementation.
+Cross-request reuse requires canonical prefix identities. Cross-stage transfer
+requires a configured connector and transfer parameters for each CFG row.
 
 The legacy dense path keeps complete model-owned tensors for each request. The
 paged path instead maps requests to Scheduler blocks and reuses a Worker page
@@ -73,8 +71,11 @@ backend.
 flowchart LR
     subgraph CP[Control plane]
         R[Diffusion request] --> P[Model preprocessing<br/>layout, CFG rows, spans]
-        P --> S[Diffusion Scheduler<br/>logical sequences and blocks]
-        S --> M[DiffusionKVMetadata]
+        P --> S[Diffusion Scheduler]
+        S --> K[DiffusionKVCacheManager]
+        K -->|reserve all CFG rows| B[Native KVCacheManager]
+        K -->|dispatch| T[MoTKVPolicy]
+        T --> M[DiffusionKVMetadata]
     end
     M -->|immutable snapshot| X[Executor / RPC]
     subgraph DP[Data plane: each Worker rank]
@@ -98,20 +99,26 @@ flowchart LR
 | Paged attention adapter | Layout translation, slot metadata, and backend dispatch | Capacity management or request admission |
 | Platform backend | Native page geometry, metadata construction, and kernel selection | Model-specific token semantics |
 
-`DiffusionKVCacheManager` is the request-facing Scheduler facade: it groups and
-atomically allocates the internal sequences for one request, then publishes
-`DiffusionKVMetadata` over the Worker-owned physical pool.
+The Scheduler owns one `DiffusionKVCacheManager` and decides when a request
+can run or retire. The manager holds the native vLLM block pool and records
+each request's CFG rows and metadata together. `DiffusionKVPolicy` provides
+the shared block operations. Its MoT implementation, `MoTKVPolicy`, attaches
+the reservation to each new request, publishes stable prefixes on success,
+and releases rows in reverse allocation order on rollback or retirement.
 
 ### Request lifecycle
 
 1. **Admission:** preprocessing creates one logical sequence per CFG branch;
-   the Scheduler reserves all required blocks atomically.
+   the Scheduler reserves all rows atomically before connector registration.
+   A deferred request can give its pages back before registration. A prefetched
+   request reuses its reservation and transfer progress when it runs.
 2. **Activation:** the Worker validates the metadata generation, binds rows,
    stages block tables, and installs native attention metadata.
 3. **Execution:** the first denoising step writes the complete sequence once;
    later steps write only the changing target span and read retained pages.
-4. **Release:** completion, cancellation, errors, and reinitialization release
-   Scheduler blocks and clear Worker rows.
+4. **Release:** after a successful forward the Scheduler can publish complete
+   prefix blocks. Errors and cancellations skip publication. The Scheduler
+   drains in-flight receives before releasing destination pages.
 
 Dense requests do not install paged metadata. Paged requests reject legacy
 dense KV payloads or stale/incomplete native metadata instead of silently
@@ -124,10 +131,10 @@ model-owned transfer commonly gathers and flattens a complete KV tensor into a
 temporary receiver buffer before the DiT model can use it.
 
 The Scheduler-managed contract gives the DiT Worker a destination page layout
-before transfer. The current feature implements this DiT-side destination
-contract (reservation, layout, and generation/readiness metadata); it does not
-execute connector transfers or import AR KV. A future connector can target the
-reserved slots directly:
+before transfer. Once all CFG rows fit and pass the batch compatibility
+check, the Scheduler can register their destinations with the connector.
+If registration fails and rollback cannot be confirmed, the Engine keeps
+the pages reserved until Worker shutdown.
 
 ```mermaid
 flowchart LR
@@ -136,9 +143,6 @@ flowchart LR
     X --> D
     D --> F[Native DiT attention]
 ```
-
-The diagram is a target connector boundary, not an enabled runtime path in this
-feature. The expected benefits of a future connector using this contract are:
 
 | Concern | Previous model-owned transfer | Page-native destination contract |
 | --- | --- | --- |
@@ -149,11 +153,7 @@ feature. The expected benefits of a future connector using this contract are:
 | Denoising reuse | Reassemble the stable prefix in the model | Native attention reads resident pages |
 | Cleanup | Transfer and model-cache lifetimes are coupled | Source lease, destination reservation, and request release are explicit |
 
-Reserving destination pages up front supplies stable physical targets and an
-explicit generation/ready state, so a future connector can move only missing
-blocks and pass the same metadata to native attention. Imported AR KV is not
-enabled for `paged_scheduler` in this PR; DreamZero and LingBot-World use the
-separate `ar_diffusion_kv` contract.
+DreamZero and LingBot-World use the separate `ar_diffusion_kv` contract.
 
 ## Execution Modes
 
@@ -230,10 +230,11 @@ representation and backend input, not in the attention result they describe:
 | Prefix reuse | Model-owned prefix tensor; cache scope depends on the dense path | Stable prefix pages are retained across denoising steps; canonical cross-request reuse requires cache identities |
 | Scheduler state | No diffusion page reservation | Logical sequences, admission, generation, and release |
 
-The current implementation guarantees prefix reuse between the first and later
-denoising steps. Native vLLM cross-request prefix caching is not enabled by
-this Hunyuan integration: the diffusion KV manager uses
-`enable_caching=False`, and Hunyuan does not publish canonical block hashes.
+With prefix caching enabled, Hunyuan supplies canonical identities for
+reusable tokens. All CFG rows start execution at the shortest cache hit.
+The manager pins distinct hit pages until each row has acquired its own
+references. The MoT policy publishes only full blocks covered by both
+the stable prefix and its hashes.
 
 ### Attention execution
 
@@ -333,8 +334,6 @@ required.
   execution are not implemented (see [Execution Modes](#execution-modes)).
 - Only strict Ulysses SP and the current two-branch CFG layout are supported;
   Ring, AllGather-KV, and independent Hunyuan KV contexts are not implemented.
-- Imported AR-to-DiT page transfer and cross-request canonical prefix caching
-  are follow-up integrations; `ar_diffusion_kv` is a separate contract.
 - Quantized KV and CPU/DLO offload combinations are untested.
 - For a formal `paged_scheduler` request, missing native metadata or backend
   support is an explicit error, not a dense or SDPA fallback. The marked
@@ -342,7 +341,7 @@ required.
 
 ## Related Files
 
-- Scheduler and allocation: [`diffusion_kv/manager.py`](gh-file:vllm_omni/diffusion/diffusion_kv/manager.py), [`diffusion_kv/request.py`](gh-file:vllm_omni/diffusion/diffusion_kv/request.py), [`diffusion_kv/metadata.py`](gh-file:vllm_omni/diffusion/diffusion_kv/metadata.py)
+- Scheduler and allocation: [`diffusion_kv/manager.py`](gh-file:vllm_omni/diffusion/diffusion_kv/manager.py), [`diffusion_kv/policy.py`](gh-file:vllm_omni/diffusion/diffusion_kv/policy.py), [`diffusion_kv/request.py`](gh-file:vllm_omni/diffusion/diffusion_kv/request.py), [`diffusion_kv/metadata.py`](gh-file:vllm_omni/diffusion/diffusion_kv/metadata.py)
 - Scheduler and runtime: [`sched/base_scheduler.py`](gh-file:vllm_omni/diffusion/sched/base_scheduler.py), [`diffusion_kv/config.py`](gh-file:vllm_omni/diffusion/diffusion_kv/config.py), [`forward_context.py`](gh-file:vllm_omni/diffusion/forward_context.py), [`vllm_config.py`](gh-file:vllm_omni/diffusion/vllm_config.py)
 - Executor boundary: [`executor/abstract.py`](gh-file:vllm_omni/diffusion/executor/abstract.py), [`executor/uniproc_executor.py`](gh-file:vllm_omni/diffusion/executor/uniproc_executor.py)
 - Worker data plane: [`diffusion_kv/initialization.py`](gh-file:vllm_omni/diffusion/diffusion_kv/initialization.py), [`diffusion_kv/model_runner_backend.py`](gh-file:vllm_omni/diffusion/diffusion_kv/model_runner_backend.py), [`worker/diffusion_model_runner.py`](gh-file:vllm_omni/diffusion/worker/diffusion_model_runner.py)

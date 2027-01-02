@@ -362,6 +362,8 @@ def test_scheduler_prefetches_one_waiting_request_and_reuses_allocation(monkeypa
     output = scheduler.schedule()
     assert output.scheduled_request_ids == ["B"]
     assert manager.get_metadata("B") is b_meta
+    assert output.scheduled_new_reqs[0].diffusion_kv_metadata is b_meta
+    assert [row.num_computed_tokens for row in b_meta.sequences] == [4, 4]
     assert output.kv_transfer_request_ids == {"C/0", "C/1"}
     assert not output.kv_required_request_ids
     assert output.kv_finished_request_ids == {"A/0", "A/1"}

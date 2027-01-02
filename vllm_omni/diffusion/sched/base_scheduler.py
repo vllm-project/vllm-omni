@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import fields
+from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -33,7 +34,6 @@ from vllm_omni.diffusion.diffusion_kv.kv_connector import (
     validate_kv_transfer_boundaries,
 )
 from vllm_omni.diffusion.diffusion_kv.manager import DiffusionKVCacheManager
-from vllm_omni.diffusion.diffusion_kv.metadata import DiffusionKVMetadata
 from vllm_omni.diffusion.mixfusion.request import relax_step_batch_key
 from vllm_omni.diffusion.registry import supports_mixfusion
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -54,6 +54,9 @@ from vllm_omni.distributed.omni_connectors.utils.kv_utils import per_sample_kv_c
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import absorb_attention_schedule_extra_args
 from vllm_omni.lora.utils import build_lora_batch_key
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 
 logger = init_logger(__name__)
 
@@ -92,7 +95,7 @@ class BaseScheduler(ABC):
         self.max_num_running_reqs: int = 1
         self._prefetch_enabled: bool = False
         self._diffusion_kv_manager: DiffusionKVCacheManager | None = None
-        self._kv_connector = None
+        self._kv_connector: KVConnectorBase_V1 | None = None
         self._kv_transfer_request_ids: set[str] = set()
         self._kv_finished_request_ids: set[str] = set()
         self._kv_loading_request_ids: set[str] = set()
@@ -180,6 +183,7 @@ class BaseScheduler(ABC):
         return self._add_request_with_request_id(request.request_id, request)
 
     def _add_request_with_request_id(self, request_id: str, request: OmniDiffusionRequest) -> str:
+        assert self.od_config is not None
         extra_args = request.sampling_params.extra_args or {}
         for name in ("flow_shift", "audio_flow_shift", "timestep_shift", "timesteps_shift"):
             value = extra_args.get(name)
@@ -234,64 +238,50 @@ class BaseScheduler(ABC):
             if not self._can_schedule_waiting(state):
                 break
 
-            diffusion_kv_metadata: DiffusionKVMetadata | None = None
-            if self._diffusion_kv_manager is not None:
-                already_reserved = self._diffusion_kv_manager.has_request(request_id)
-                if already_reserved:
-                    diffusion_kv_metadata = self._diffusion_kv_manager.get_metadata(request_id)
-                else:
-                    matched_tokens: list[int] = []
-                    if self._kv_connector is not None:
-                        for request in state.diffusion_kv_requests:
-                            num_tokens, _ = self._kv_connector.get_num_new_matched_tokens(request, 0)
-                            if num_tokens is None:
-                                break
-                            matched_tokens.append(num_tokens)
-                        if len(matched_tokens) != len(state.diffusion_kv_requests):
-                            deferred.append(self._waiting.popleft())
-                            continue
+            manager = self._diffusion_kv_manager
+            if manager is not None and not manager.has_request(request_id):
+                matched_tokens: list[int] = []
+                if self._kv_connector is not None:
+                    for request in state.diffusion_kv_requests:
+                        num_tokens, _ = self._kv_connector.get_num_new_matched_tokens(request, 0)
+                        if num_tokens is None:
+                            break
+                        matched_tokens.append(num_tokens)
+                    if len(matched_tokens) != len(state.diffusion_kv_requests):
+                        deferred.append(self._waiting.popleft())
+                        continue
+                try:
+                    allocation = manager.reserve_request(request_id, state.diffusion_kv_requests)
+                except Exception as exc:
+                    self._finish_requests(
+                        {request_id: DiffusionRequestStatus.FINISHED_ERROR},
+                        {request_id: str(exc)},
+                    )
+                    continue
+                if allocation is None:
+                    break
+                if not self._can_schedule_waiting(state):
+                    manager.free_request(request_id)
+                    break
+                self._kv_request_generations[request_id] = allocation.allocation_generation
+                if self._kv_connector is not None:
                     try:
-                        allocation = self._diffusion_kv_manager.reserve_request(
-                            request_id,
+                        transfer_ids = commit_kv_load(
+                            self._kv_connector,
+                            manager.native_manager,
                             state.diffusion_kv_requests,
+                            matched_tokens,
                         )
-                    except Exception as exc:
-                        # Reservation rolls back on failure and has not yet
-                        # handed any destination pages to the connector.
+                    except KVTransferRegistrationError as exc:
                         self._finish_requests(
-                            {request_id: DiffusionRequestStatus.FINISHED_ERROR},
-                            {request_id: str(exc)},
+                            {request_id: DiffusionRequestStatus.FINISHED_ERROR}, {request_id: str(exc)}
                         )
                         continue
-                    if allocation is None:
-                        break
-                    # Check the lookup result before registering destination
-                    # pages with the connector: deferred pages can be freed.
-                    if not self._can_schedule_waiting(state):
-                        self._diffusion_kv_manager.free_request(request_id)
-                        break
-                    diffusion_kv_metadata = allocation
-                    self._kv_request_generations[request_id] = allocation.allocation_generation
-                    if self._kv_connector is not None:
-                        try:
-                            transfer_ids = commit_kv_load(
-                                self._kv_connector,
-                                self._diffusion_kv_manager.native_manager,
-                                state.diffusion_kv_requests,
-                                matched_tokens,
-                            )
-                        except KVTransferRegistrationError as exc:
-                            self._finish_requests(
-                                {request_id: DiffusionRequestStatus.FINISHED_ERROR}, {request_id: str(exc)}
-                            )
-                            continue
-                        # Other exceptions have no proven rollback. Keep pages
-                        # allocated until the Engine shuts down the Workers.
-                        self._kv_transfer_request_ids.update(transfer_ids)
-                        if transfer_ids:
-                            self._kv_loading_request_ids.add(request_id)
-                        for sequence, request in zip(allocation.sequences, state.diffusion_kv_requests, strict=True):
-                            sequence.num_computed_tokens = request.num_computed_tokens
+                    self._kv_transfer_request_ids.update(transfer_ids)
+                    if transfer_ids:
+                        self._kv_loading_request_ids.add(request_id)
+                    for sequence, request in zip(allocation.sequences, state.diffusion_kv_requests, strict=True):
+                        sequence.num_computed_tokens = request.num_computed_tokens
 
             self._waiting.popleft()
             if request_id == self._native_prefetch_request_id:
@@ -303,12 +293,7 @@ class BaseScheduler(ABC):
             self._running.append(request_id)
             if was_new_request:
                 state.req.scheduler_queue_wait_ms = max((time.perf_counter() - state.queued_at) * 1000.0, 0.0)
-                scheduled_new_reqs.append(
-                    NewRequestData.from_state(
-                        state,
-                        diffusion_kv_metadata=diffusion_kv_metadata,
-                    )
-                )
+                scheduled_new_reqs.append(NewRequestData.from_state(state))
             else:
                 scheduled_cached_request_ids.append(request_id)
 
@@ -341,6 +326,8 @@ class BaseScheduler(ABC):
             kv_prefetch_job=kv_prefetch_job,
             kv_finished_request_ids=set(self._kv_finished_request_ids),
         )
+        if self._diffusion_kv_manager is not None:
+            self._diffusion_kv_manager.schedule(scheduler_output)
         if self._kv_connector is not None and (
             self._kv_transfer_request_ids or self._kv_finished_request_ids or self._kv_draining_requests
         ):
@@ -348,6 +335,7 @@ class BaseScheduler(ABC):
             scheduler_output.kv_transfer_request_ids = self._kv_transfer_request_ids
             self._kv_transfer_request_ids = set()
         if self._native_prefetch_enabled:
+            assert self._kv_connector is not None
             scheduler_output.kv_required_request_ids = self._loading_sequence_ids(self._running)
             # Flush current-request metadata before staging B. Mooncake
             # batches ready requests from the same producer into one write;
@@ -383,6 +371,7 @@ class BaseScheduler(ABC):
         if state is None or state.is_finished() or not state.diffusion_kv_requests:
             return
         manager = self._diffusion_kv_manager
+        assert manager is not None and self._kv_connector is not None
         if manager.has_request(request_id):
             return
         matched_tokens = []
@@ -686,6 +675,7 @@ class BaseScheduler(ABC):
     def _release_request_kv(self, state: SchedulerRequestState, status: DiffusionRequestStatus) -> None:
         request_id = state.request_id
         if self._kv_connector is not None:
+            assert self._diffusion_kv_manager is not None
             for request in state.diffusion_kv_requests:
                 request.status = (
                     RequestStatus.FINISHED_ABORTED
@@ -811,6 +801,7 @@ class BaseScheduler(ABC):
         relaxed_key = relax_step_batch_key(request, key_kwargs, self.od_config, supported=self._mixfusion_supported)
         if relaxed_key is None:
             return None
+        assert self.od_config is not None
         return StepBatchSamplingParamsKey(
             attention_schedule=resolve_request_attention_schedule(
                 sampling, self.od_config.diffusion_attention_schedule
