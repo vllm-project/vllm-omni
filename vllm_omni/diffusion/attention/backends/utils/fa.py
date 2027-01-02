@@ -16,6 +16,7 @@
 # limitations under the License.
 # Adapted from https://github.com/huggingface/transformers/blob/main/src/transformers/modeling_flash_attention_utils.py
 import inspect
+import os
 from collections.abc import Callable
 from functools import cache, lru_cache
 from typing import Any
@@ -118,6 +119,21 @@ if current_omni_platform.is_rocm():
             IS_AITER = True
     except (ImportError, ModuleNotFoundError):
         pass
+    if flash_attn_func is None and os.environ.get("VLLM_OMNI_ROCM_TRITON_FA") == "1":
+        # Opt-in: flash-attn Triton-AMD backend for ROCm GPUs without AITER
+        # (for example gfx1201).
+        os.environ.setdefault("FLASH_ATTENTION_TRITON_AMD_ENABLE", "TRUE")
+        try:
+            from flash_attn import flash_attn_func as _fa_func
+            from flash_attn import flash_attn_varlen_func as _fa_varlen
+
+            flash_attn_func = _fa_func
+            flash_attn_varlen_func = _fa_varlen
+        except Exception as exc:
+            logger.warning(
+                "VLLM_OMNI_ROCM_TRITON_FA=1 was set, but failed to import `flash_attn`: %s",
+                exc,
+            )
 elif current_omni_platform.is_xpu():
     try:
         from vllm._xpu_ops import xpu_ops  # noqa: F401
