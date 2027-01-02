@@ -1,0 +1,3 @@
+pyobjc-framework-ScreenCaptureKit>=11,<14
+pyobjc-framework-ApplicationServices>=11,<14
+pyobjc-framework-libdispatch>=11,<14
