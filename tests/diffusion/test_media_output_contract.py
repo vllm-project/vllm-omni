@@ -596,3 +596,31 @@ def test_second_batch_entry_failure_leaves_the_whole_batch_untouched(
     assert second.media is second_media
     with pytest.raises(FileNotFoundError):
         shared_memory.SharedMemory(name=str(created_handles[0]["name"]))
+
+
+@pytest.mark.parametrize("frames_per_chunk", [1, 2, 5])
+def test_cpu_bf16_video_finalization_preserves_diffusers_values_and_input(monkeypatch, frames_per_chunk: int) -> None:
+    from diffusers.video_processor import VideoProcessor
+
+    video = torch.arange(2 * 3 * 5 * 4 * 8, dtype=torch.float32).reshape(2, 3, 5, 4, 8)
+    video = (video / 300 - 1.5).to(torch.bfloat16)
+    bytes_per_frame_group = video[:, :, :1].numel() * video.element_size()
+    monkeypatch.setattr(media_postprocess, "_BF16_VIDEO_CHUNK_BYTES", frames_per_chunk * bytes_per_frame_group)
+    before = video.clone()
+    expected = VideoProcessor(vae_scale_factor=8).postprocess_video(video.clone(), output_type="np")
+
+    output = finalize_diffusion_media(
+        _prepared_media(
+            _video(
+                video,
+                encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
+                value_range=VideoValueRange.NEGATIVE_ONE_TO_ONE,
+            ),
+        ),
+        sampling_params=OmniDiffusionSamplingParams(output_type="np"),
+    )
+
+    actual = output["payload"]["video"]
+    assert actual.dtype == expected.dtype == np.float32
+    np.testing.assert_array_equal(actual, expected)
+    torch.testing.assert_close(video, before, rtol=0, atol=0)
