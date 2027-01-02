@@ -2669,6 +2669,76 @@ def test_stepwise_abort_releases_signal_and_state(monkeypatch, boundary):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize("failing_cleanup", ["release", "kv"])
+def test_stepwise_abort_propagates_cleanup_failure(monkeypatch, failing_cleanup):
+    from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, check_request_cancellation
+    from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(current_omni_platform, "is_available", lambda: False)
+    registry = RequestCancellationRegistry()
+    req = _make_request()
+    released: list[str] = []
+    removed_kv: list[list[str]] = []
+
+    class Pipeline(_FinalOnlyStepPipeline):
+        supports_request_cancellation = True
+        supports_step_cancellation = True
+
+        def denoise_step(self, input_batch, states):
+            registry.cancel([req.request_id])
+            check_request_cancellation()
+            return super().denoise_step(input_batch, states)
+
+        def release_step_request(self, state):
+            released.append(state.request_id)
+            if failing_cleanup == "release":
+                raise RuntimeError("resident close failed")
+
+    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    runner.pipeline = Pipeline()
+    runner.input_batch = None
+    runner.od_config.step_execution = True
+    runner.od_config.diffusion_kv_mode = DiffusionKVCacheMode.PAGED_SCHEDULER
+    runner.install_diffusion_kv_metadata = lambda meta: None
+
+    def _remove_kv(request_ids):
+        removed_kv.append(list(request_ids))
+        if failing_cleanup == "kv":
+            raise RuntimeError("kv cleanup failed")
+
+    runner.remove_diffusion_kv_requests = _remove_kv
+    try:
+        req.cancellation_signal = registry.create(req.request_id)
+        sched = DiffusionSchedulerOutput(
+            step_id=0,
+            scheduled_new_reqs=[
+                NewRequestData(
+                    request_id=req.request_id,
+                    req=req,
+                    diffusion_kv_metadata=SimpleNamespace(request_id=req.request_id),
+                )
+            ],
+            scheduled_cached_reqs=CachedRequestData.make_empty(),
+            finished_req_ids=set(),
+            num_running_reqs=1,
+            num_waiting_reqs=0,
+        )
+        expected_error = "resident close failed" if failing_cleanup == "release" else "kv cleanup failed"
+        with pytest.raises(RuntimeError, match=expected_error):
+            runner.execute_stepwise(sched)
+        assert released == [req.request_id]
+        assert removed_kv == [[req.request_id]]
+        assert runner.state_cache == {} and runner.input_batch is None
+        check_request_cancellation()
+    finally:
+        registry.close()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 @pytest.mark.parametrize("use_hsdp,offload", [(False, False), (True, False), (False, True)])
 def test_step_and_request_context_keeps_version_counters_for_sharded_weights(monkeypatch, use_hsdp, offload):
     runner = _make_runner(cache_backend=None, cache_backend_name=None)

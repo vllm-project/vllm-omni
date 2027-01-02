@@ -1624,6 +1624,20 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         if callable(release):
             release(state)
 
+    def _drain_and_release_step_state(
+        self,
+        state: StepRequestState,
+        record_error: Callable[[Exception, str, str], None],
+    ) -> None:
+        try:
+            self._drain_pending_latents(state)
+        except Exception as exc:  # noqa: BLE001
+            record_error(exc, "draining pending latents", state.request_id)
+        try:
+            self._release_step_state(state)
+        except Exception as exc:  # noqa: BLE001
+            record_error(exc, "releasing", state.request_id)
+
     def _pipeline_parallel_world_size(self) -> int:
         if is_pp_group_initialized():
             return get_pipeline_parallel_world_size()
@@ -1671,14 +1685,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             state = cached_state or batch_state
             if state is None:
                 continue
-            try:
-                self._drain_pending_latents(state)
-            except Exception as exc:  # noqa: BLE001
-                _record_error(exc, "draining pending latents", request_id)
-            try:
-                self._release_step_state(state)
-            except Exception as exc:  # noqa: BLE001
-                _record_error(exc, "releasing", request_id)
+            self._drain_and_release_step_state(state, _record_error)
         if batch is not None and any(request_id in batch.request_ids for request_id in request_ids):
             self.input_batch = None
         if first_error is not None:
@@ -1881,14 +1888,37 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self.input_batch = input_batch
             scatter_latents(states, input_batch)
 
-        retired = []
+        batch = getattr(self, "input_batch", None)
+        batch_ids = {state.request_id for state in getattr(batch, "states", ())}
+        retired: list[str] = []
+        orphan_states: list[StepRequestState] = []
         for state in states:
             if state.request_id not in self.state_cache:
-                self._release_step_state(state)
+                if state.request_id not in batch_ids:
+                    orphan_states.append(state)
             elif not (interrupted or state.request_denoise_completed):
                 continue
             retired.append(state.request_id)
-        self.release_step_requests(retired)
+        first_error: Exception | None = None
+
+        def _record_error(exc: Exception, action: str, request_id: str) -> None:
+            nonlocal first_error
+            if first_error is None:
+                first_error = exc
+            else:
+                logger.exception("Additional error %s for step request %s", action, request_id)
+
+        for state in orphan_states:
+            self._drain_and_release_step_state(state, _record_error)
+        try:
+            self.release_step_requests(retired)
+        except Exception as exc:  # noqa: BLE001
+            if first_error is None:
+                first_error = exc
+            else:
+                logger.exception("Additional error releasing retired step requests")
+        if first_error is not None:
+            raise first_error
 
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BatchRunnerOutput:
         """Execute one step for one scheduled request and return runner output."""
@@ -2009,19 +2039,25 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             self._apply_step_wait(scheduler_output, output)
             return output
         except Exception as exc:
+            cleanup_error: Exception | None = None
             try:
                 self.release_step_requests(scheduler_output.scheduled_request_ids)
-            except Exception:  # noqa: BLE001
+            except Exception as cleanup_exc:  # noqa: BLE001
+                cleanup_error = cleanup_exc
                 logger.exception("Error releasing step requests after a failed step")
             if installed_request_ids:
                 try:
                     self.remove_diffusion_kv_requests(installed_request_ids)
-                except Exception:  # noqa: BLE001
+                except Exception as cleanup_exc:  # noqa: BLE001
+                    if cleanup_error is None:
+                        cleanup_error = cleanup_exc
                     logger.exception("Error removing diffusion KV after a failed step")
             if (
                 isinstance(exc, DiffusionRequestAbortedError)
                 and getattr(self.pipeline, "supports_step_cancellation", False) is True
             ):
+                if cleanup_error is not None:
+                    raise cleanup_error from exc
                 logger.info("Stopped cancelled diffusion step for %s", scheduler_output.scheduled_request_ids)
                 return BatchRunnerOutput.from_list(
                     [

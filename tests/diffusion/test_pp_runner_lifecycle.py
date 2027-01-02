@@ -149,6 +149,69 @@ def test_terminal_step_drains_feedback_before_model_hook(pending_feedback, termi
     assert observations == [state.request_id]
 
 
+def test_update_states_after_drains_and_releases_orphan_state_once(pending_feedback):
+    runner, state, batch, work = pending_feedback
+    observations: list[str] = []
+
+    def release(released_state):
+        assert released_state is state
+        assert work.waits == 1
+        assert isinstance(released_state.latents, torch.Tensor)
+        observations.append(released_state.request_id)
+
+    runner.pipeline.release_step_request = release
+    runner.state_cache.pop(state.request_id)
+    runner.input_batch = None
+
+    runner._update_states_after([state], batch)
+
+    assert work.waits == 1
+    assert observations == [state.request_id]
+    assert runner.state_cache == {}
+    assert runner.input_batch is None
+
+
+def test_update_states_after_orphan_drain_error_still_releases_other_retired_states():
+    runner = object.__new__(DiffusionModelRunner)
+    runner.pipeline = SimpleNamespace()
+    released: list[str] = []
+    runner.pipeline.release_step_request = lambda state: released.append(state.request_id)
+
+    class _FailingWork(_Work):
+        def wait(self):
+            super().wait()
+            raise RuntimeError("orphan receive failed")
+
+    orphan_work = _FailingWork()
+    peer_work = _Work()
+    orphan = StepRequestState(
+        request_id="orphan",
+        sampling=OmniDiffusionSamplingParams(),
+        latents=AsyncLatents({"latents": torch.full((1, 4, 2), 3.0)}, [orphan_work], []),
+        timesteps=torch.arange(2),
+    )
+    peer = StepRequestState(
+        request_id="peer",
+        sampling=OmniDiffusionSamplingParams(),
+        latents=torch.zeros(1, 4, 2),
+        timesteps=torch.arange(2),
+    )
+    runner.state_cache = {peer.request_id: peer}
+    runner.input_batch = None
+    _, peer_only_batch, _ = runner._prepare_batch_inputs([peer], [])
+    peer.step_index = peer.total_steps
+    peer.latents = AsyncLatents({"latents": torch.full((1, 4, 2), 5.0)}, [peer_work], [])
+
+    with pytest.raises(RuntimeError, match="orphan receive failed"):
+        runner._update_states_after([orphan, peer], peer_only_batch)
+
+    assert orphan_work.waits == 1
+    assert peer_work.waits == 1
+    assert released == ["orphan", "peer"]
+    assert runner.state_cache == {}
+    assert runner.input_batch is None
+
+
 def test_plain_tensor_updates_refresh_cached_batch(pending_feedback):
     runner, state, batch, _ = pending_feedback
     state.latents = torch.full((1, 4, 2), 9.0)
@@ -252,6 +315,41 @@ def test_last_stage_prunes_completed_feedback_and_surfaces_errors(monkeypatch):
     assert works[-1].waits == 0
 
 
+def _dit_any_rank_failed_tp_sp_gloo_worker(local_rank: int, init_method: str, result_queue) -> None:
+    from vllm.distributed import get_tensor_model_parallel_world_size
+
+    from tests.helpers.distributed import configure_cpu_collective_worker
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        destroy_distributed_env,
+        get_pipeline_parallel_world_size,
+        get_sequence_parallel_world_size,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm_omni.diffusion.worker.diffusion_model_runner import _dit_any_rank_failed
+
+    configure_cpu_collective_worker()
+    init_distributed_environment(
+        world_size=4,
+        rank=local_rank,
+        distributed_init_method=init_method,
+        backend="gloo",
+    )
+    initialize_model_parallel(tensor_parallel_size=2, ulysses_degree=2, pipeline_parallel_size=1, backend="gloo")
+    try:
+        assert get_pipeline_parallel_world_size() == 1
+        assert get_tensor_model_parallel_world_size() == 2
+        assert get_sequence_parallel_world_size() == 2
+
+        clean = _dit_any_rank_failed(False)
+        fail_rank3 = _dit_any_rank_failed(local_rank == 3)
+        fail_rank1 = _dit_any_rank_failed(local_rank == 1)
+        result_queue.put((local_rank, clean, fail_rank3, fail_rank1))
+        torch.distributed.barrier()
+    finally:
+        destroy_distributed_env()
+
+
 def test_dit_any_rank_failed_reduces_across_active_pp_group(monkeypatch):
     from vllm_omni.diffusion.distributed import parallel_state
     from vllm_omni.diffusion.worker import diffusion_model_runner as runner_module
@@ -271,6 +369,42 @@ def test_dit_any_rank_failed_reduces_across_active_pp_group(monkeypatch):
 
     assert runner_module._dit_any_rank_failed(False) is True
     assert fake_cpu_group in seen_groups
+
+
+def test_dit_any_rank_failed_consensus_across_tp_and_sp_with_pp1():
+    import time
+
+    from vllm.utils.network_utils import get_file_store_init_method
+
+    from tests.helpers.distributed import collective_context
+
+    if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
+        pytest.skip("Test requires Gloo")
+
+    context = collective_context("cpu")
+    world_size = 4
+    with context.Manager() as manager:
+        results = manager.Queue()
+        workers = torch.multiprocessing.start_processes(
+            _dit_any_rank_failed_tp_sp_gloo_worker,
+            args=(get_file_store_init_method(), results),
+            nprocs=world_size,
+            start_method=context.get_start_method(),
+            join=False,
+        )
+        try:
+            deadline = time.monotonic() + 60
+            while not workers.join(timeout=max(0, deadline - time.monotonic())):
+                if time.monotonic() >= deadline:
+                    pytest.fail("PP1 TP2×SP2 _dit_any_rank_failed consensus test timed out")
+            outcomes = {rank: rest for rank, *rest in (results.get(timeout=2) for _ in range(world_size))}
+        finally:
+            for process in workers.processes:
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=5)
+
+    assert outcomes == {rank: [False, True, True] for rank in range(world_size)}
 
 
 def test_stepwise_peak_memory_rank_uses_last_pp_stage_leader(monkeypatch):
