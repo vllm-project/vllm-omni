@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import functools
-from collections.abc import Callable, Iterable, Iterator
+import math
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from fractions import Fraction
@@ -16,9 +18,11 @@ from typing import ClassVar
 import av
 import numpy as np
 import torch
+from av.sidedata.sidedata import Type as SideDataType
 from PIL import Image
 from torch import Tensor, nn
 from torch.nn import functional as F
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import set_default_torch_dtype, set_torch_threads_for_runtime
 
@@ -43,6 +47,14 @@ from vllm_omni.model_executor.model_loader.weight_utils import download_weights_
 # for normal video resolutions.
 MAX_FRAME_PIXELS = 848 * 480
 MAX_CLIP_PIXELS = 5 * MAX_FRAME_PIXELS
+
+logger = init_logger(__name__)
+
+# How far a display matrix may drift from a right angle and still be applied.
+# Matches FFmpeg's autorotate, which accepts a quarter turn within one degree
+# (fabs(theta - 90) < 1.0 in fftools/ffmpeg_filter.c). Other angles keep the
+# coded orientation here because np.rot90 can only express quarter turns.
+_CARDINAL_TOLERANCE_DEGREES = 1.0
 
 
 def max_frames() -> int:
@@ -137,6 +149,54 @@ class SourceVideo:
     audio_sample_rate: int | None
 
 
+def _quarter_turns_from_display_matrix(matrix: Sequence[int]) -> int:
+    """Quarter-turns (the ``np.rot90`` ``k``) mapping coded frames to display orientation.
+
+    The MOV/MP4 display matrix is a 3x3 fixed-point (16.16) transform in
+    row-major order. The angle matches FFmpeg's ``av_display_rotation_get``;
+    right-angle rotations are applied through ``np.rot90``. A matrix a whole
+    ``_CARDINAL_TOLERANCE_DEGREES`` or more off a right angle keeps the coded
+    orientation (with a warning) instead of silently snapping to the nearest
+    quarter turn, and a mirrored matrix (negative determinant) keeps it too,
+    also with a warning, because a flip cannot be expressed as a rotation.
+    """
+    if len(matrix) < 9:
+        return 0
+    a, b = matrix[0] / 65536.0, matrix[1] / 65536.0
+    c, d = matrix[3] / 65536.0, matrix[4] / 65536.0
+    scale_a, scale_b = math.hypot(a, c), math.hypot(b, d)
+    if scale_a == 0.0 or scale_b == 0.0:
+        return 0
+    if a * d - b * c < 0:
+        logger.warning(
+            "SeedVR2 input has a mirrored display matrix; frames keep their coded "
+            "orientation because a flip cannot be expressed as a rotation."
+        )
+        return 0
+    rotation = -math.degrees(math.atan2(b / scale_b, a / scale_a))
+    quarter_turns = round(rotation / 90)
+    if abs(rotation - 90 * quarter_turns) >= _CARDINAL_TOLERANCE_DEGREES:
+        logger.warning(
+            "SeedVR2 input has a non-cardinal display rotation of %.2f degrees; "
+            "frames keep their coded orientation because only right-angle rotations are applied.",
+            rotation,
+        )
+        return 0
+    return quarter_turns % 4
+
+
+def _display_quarter_turns(frame: av.VideoFrame) -> int:
+    """Quarter-turns rotating a decoded frame upright, from its DISPLAYMATRIX side data."""
+    side_data = frame.side_data
+    if side_data is None:
+        return 0
+    display_matrix = side_data.get(SideDataType.DISPLAYMATRIX)
+    if display_matrix is None:
+        return 0
+    words = (ctypes.c_int32 * (display_matrix.buffer_size // 4)).from_address(display_matrix.buffer_ptr)
+    return _quarter_turns_from_display_matrix(list(words[:9]))
+
+
 def read_video(
     path: str | Path, frame_pixels: int = MAX_FRAME_PIXELS, clip_pixels: int = MAX_CLIP_PIXELS
 ) -> tuple[torch.Tensor, SourceVideo]:
@@ -162,11 +222,19 @@ def _read_video(path: str | Path, frame_pixels: int, clip_pixels: int) -> tuple[
                 raise OmniClientError("SeedVR2 input exceeds the maximum duration")
         frames = []
         pts = []
+        quarter_turns: int | None = None
         for frame in container.decode(stream):
             validate_clip_size(len(frames) + 1, frame.height, frame.width, frame_pixels, clip_pixels)
             if frame.pts is None:
                 raise OmniClientError("SeedVR2 input video is missing frame timestamps")
-            frames.append(torch.from_numpy(frame.to_ndarray(format="rgb24")))
+            if quarter_turns is None:
+                # The display matrix is a stream-level property; the first frame carries it.
+                quarter_turns = _display_quarter_turns(frame)
+            array = frame.to_ndarray(format="rgb24")
+            if quarter_turns:
+                # np.rot90 returns a negative-stride view that torch.from_numpy rejects.
+                array = np.ascontiguousarray(np.rot90(array, quarter_turns))
+            frames.append(torch.from_numpy(array))
             pts.append(frame.pts)
         if not frames:
             raise OmniClientError("SeedVR2 input video contains no decoded frames")
