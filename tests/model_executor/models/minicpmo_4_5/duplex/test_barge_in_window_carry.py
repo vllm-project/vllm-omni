@@ -95,6 +95,7 @@ def _start(sched: OmniARScheduler, request: Request) -> None:
 def _scheduler() -> OmniARScheduler:
     sched = OmniARScheduler.__new__(OmniARScheduler)
     sched._window_policy = MiniCPMO45SchedulerWindowPolicy()
+    sched.kv_cache_manager = SimpleNamespace(enable_caching=False)
     sched._new_prompt_len_snapshot = {}
     sched._hold_payloadless_outputs = False
     sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0, session_mode="duplex"))

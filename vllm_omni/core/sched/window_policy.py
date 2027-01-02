@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Optional stage-owned policy for streaming request windows."""
+"""Optional stage-owned policy for streaming request windows and prefix-cache hits."""
 
 from __future__ import annotations
 
@@ -56,6 +56,10 @@ class SchedulerWindowPolicy(Protocol):
 
     def prepare_admission(self, request: Request, max_prompt_len: int) -> int | None:
         """Prepare the initial prefill, or return its required length if it cannot fit."""
+        ...
+
+    def prefix_cache_hit_limit(self, scheduler: OmniARScheduler, request: Request) -> int | None:
+        """Bound the request's native prefix-cache hit, or return None. Only asked with caching enabled."""
         ...
 
     def observe_progress(self, request: Request) -> None:

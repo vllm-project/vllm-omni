@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Model-owned stage metadata and CPU tensor snapshots for request handoff."""
 
+from collections.abc import Sequence
+
 import torch
 
 # Speech boundaries are independent of dialogue turn boundaries.
 SPEECH_FLUSH_KEY = "speech_flush"
 TEXT_WITHOUT_AUDIO_KEY = "text_without_audio"
+TURN_TTS_BOS_TOKEN_ID = 151703
+TURN_TTS_END_TOKEN_IDS = (151704, 151645)
 
 
 def pack_handoff_tensor(value: torch.Tensor) -> bytes:
@@ -82,3 +86,28 @@ def caches_turn_outputs(vllm_config: object) -> bool:
         and getattr(model_config, "session_mode", None) == "turn"
         and getattr(vllm_config, "speculative_config", None) is None
     )
+
+
+def turn_reply_start(prompt_token_ids: Sequence[int]) -> int | None:
+    """Where the prompt opens the spoken reply: the position after its last ``<|tts_bos|>``.
+
+    A template may put the start of the reply after the marker. None when the
+    prompt has no marker, or ``<|tts_eos|>`` or ``<|im_end|>`` closes the last one.
+    """
+    for position in range(len(prompt_token_ids) - 1, -1, -1):
+        if prompt_token_ids[position] in TURN_TTS_END_TOKEN_IDS:
+            return None
+        if prompt_token_ids[position] == TURN_TTS_BOS_TOKEN_ID:
+            return position + 1
+    return None
+
+
+def turn_reply_hit_limit(prompt_token_ids: Sequence[int]) -> int | None:
+    """Longest prefix-cache hit that still forwards every turn Talker row.
+
+    llm2tts conditions the Talker on the Thinker rows from ``turn_reply_start``
+    on, and a native KV hit restores no rows. None when the hit cannot reach
+    past that start (vLLM recomputes the last prompt token).
+    """
+    start = turn_reply_start(prompt_token_ids)
+    return start if start is not None and start < len(prompt_token_ids) - 1 else None

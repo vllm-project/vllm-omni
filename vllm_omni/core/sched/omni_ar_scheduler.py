@@ -373,6 +373,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if required is not None:
                 self._record_context_overflow(request, required, self.max_model_len)
                 return
+            if self.kv_cache_manager.enable_caching:
+                limit = self._window_policy.prefix_cache_hit_limit(self, request)
+                if limit is not None:
+                    current = request.prefix_cache_hit_limit
+                    request.prefix_cache_hit_limit = limit if current is None else min(current, limit)
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
         if ckpt_coord is not None and request.request_id in self.requests:
             existing = self.requests[request.request_id]

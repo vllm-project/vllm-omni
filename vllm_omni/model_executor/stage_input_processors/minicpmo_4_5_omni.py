@@ -32,7 +32,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO4
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     SPEECH_FLUSH_KEY,
     TEXT_WITHOUT_AUDIO_KEY,
+    TURN_TTS_BOS_TOKEN_ID,
+    TURN_TTS_END_TOKEN_IDS,
     pack_handoff_tensor,
+    turn_reply_start,
     unpack_handoff_tensor,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO45_REFERENCE_AUDIO_KEY
@@ -1194,8 +1197,8 @@ def llm2tts(
     *,
     unit_aligned: bool = False,
     spoken_tokens: Callable[[list[int], Mapping[str, int]], list[int]] | None = None,
-    turn_tts_bos_id: int = 151703,
-    turn_tts_end_ids: tuple[int, ...] = (151704, 151645),
+    turn_tts_bos_id: int = TURN_TTS_BOS_TOKEN_ID,
+    turn_tts_end_ids: tuple[int, ...] = TURN_TTS_END_TOKEN_IDS,
 ):
     """Build Talker conditioning for ordinary and full-duplex streaming."""
     if not source_outputs:
@@ -1312,7 +1315,8 @@ def llm2tts(
             tts_bos_id = turn_tts_bos_id
             tts_end_ids.update(turn_tts_end_ids)
 
-        tts_bos_idx = None
+        speaks_prefill = not is_native_duplex_handoff and not unit_aligned
+        tts_bos_idx = turn_reply_start(prompt_token_ids) if speaks_prefill else None
         search_start = max(0, prompt_token_ids_len - 1)
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
