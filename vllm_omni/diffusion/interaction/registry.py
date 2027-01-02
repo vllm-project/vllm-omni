@@ -11,7 +11,6 @@ Inner key: modality name (e.g. ``\"camera\"``).
 from __future__ import annotations
 
 from vllm_omni.diffusion.interaction.modality_handlers.base import InteractionHandler
-from vllm_omni.diffusion.interaction.modality_handlers.camera import SE3DeltaCameraHandler
 from vllm_omni.diffusion.interaction.modality_handlers.prompt import PromptInteractionHandler
 from vllm_omni.diffusion.interaction.modality_handlers.taomate_h3_prompt import TaoMateH3PromptInteractionHandler
 from vllm_omni.diffusion.models.abot_world.interaction import (
@@ -24,6 +23,7 @@ from vllm_omni.diffusion.models.hy_nomas.interaction import (
     HyNomasPromptInteractionHandler,
 )
 from vllm_omni.diffusion.models.invoker_render.interaction import InvokerProxyInteraction
+from vllm_omni.diffusion.models.lingbot_world.interaction import LingBotCameraInteractionHandler
 from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
 
 STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
@@ -44,7 +44,7 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
         "prompt": PromptInteractionHandler,
     },
     "LingBotWorldCausalDMDPipeline": {
-        "camera": SE3DeltaCameraHandler,
+        "camera": LingBotCameraInteractionHandler,
     },
     # ABot conditions on discrete W/A/S/D/I/J/K/L key actions, not SE3 poses.
     "ABotWorldCausalPipeline": {

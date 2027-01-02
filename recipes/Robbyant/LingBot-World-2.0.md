@@ -269,7 +269,10 @@ the whole rollout: `prepare_encode` runs once, then every AR block is four DMD
 steps followed by one streamed chunk. Identity metadata uses
 `session_id = request_id` with contiguous `chunk_index` values from zero.
 Camera motion can be request-scoped (`camera_action_script` / `action_path`) or
-updated mid-session via `session.interaction`.
+updated mid-session via `session.interaction`, not both: a request that carries
+either input replays it for the whole rollout, and each camera
+`session.interaction` sent to it is answered with an `interaction_failed` error
+for that `event_id` while the replay keeps streaming.
 
 With one visible GPU the command below runs in eager BF16 without SageAttention.
 The same command [selects a profile](#experimental-sm90-serving) on multi-device hosts.

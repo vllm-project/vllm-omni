@@ -40,7 +40,9 @@ from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineL
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery, SupportsStepExecution
 from vllm_omni.diffusion.models.lingbot_world.actions import (
+    CAMERA_ACTION_SCRIPT_KEY,
     LINGBOT_CONTROLLER_TRANSLATION_UNIT,
+    PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY,
     LingBotCameraActionFrames,
     LingBotCameraActionScript,
     as_camera_action_script,
@@ -49,6 +51,9 @@ from vllm_omni.diffusion.models.lingbot_world.actions import (
     parse_lingbot_camera_action_script,
 )
 from vllm_omni.diffusion.models.lingbot_world.camera import (
+    CAMERA_EMBEDDING_CACHE_KEY,
+    CAMERA_REPLAY_CONFLICT_ERROR,
+    PREPROCESSED_CAMERA_TRAJECTORY_KEY,
     CameraTrajectory,
     build_plucker_embedding,
     interpolate_camera_trajectory,
@@ -126,8 +131,8 @@ _MAX_SEQUENCE_LENGTH = 512
 # plus the switches it makes, at no meaningful cost next to its KV.
 _PROMPT_EMBEDS_CACHE_SIZE = 4
 _ACTION_ROOT_ENV = "VLLM_OMNI_LINGBOT_ACTION_ROOT"
-_PREPROCESSED_CAMERA_KEY = "_lingbot_camera_trajectory"
-_PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = "_lingbot_camera_action_script"
+_PREPROCESSED_CAMERA_KEY = PREPROCESSED_CAMERA_TRAJECTORY_KEY
+_PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY = PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
 _SOURCE_IMAGE_ERROR = (
     "Unable to load multi_modal_data.image; expected a decodable image within 4096 * 4096 source pixels."
 )
@@ -2177,9 +2182,9 @@ class LingBotWorldCausalDMDPipeline(
             "block_frames": block_frames,
             "camera_pitch": 0.0,
             "camera_tail": None,
-            "camera_action_script": inputs.camera_action_script,
+            CAMERA_ACTION_SCRIPT_KEY: inputs.camera_action_script,
             "camera_trajectory_cache": camera_trajectory_cache,
-            "camera_embedding_cache": camera_embedding_cache,
+            CAMERA_EMBEDDING_CACHE_KEY: camera_embedding_cache,
         }
         self._ar_text_caches(
             prompt_embeds,
@@ -2205,14 +2210,14 @@ class LingBotWorldCausalDMDPipeline(
         )
         previous = extra.get("camera_tail")
 
-        if extra.get("camera_action_script") is not None:
+        if extra.get(CAMERA_ACTION_SCRIPT_KEY) is not None:
             if (
                 (camera_session := state.interaction_sessions.get("camera"))
                 and isinstance(camera_session, CameraSession)
                 and camera_session.has_received_input
             ):
-                raise ValueError("Cannot use mid-generation camera interaction together with camera_action_script; ")
-            chunk_actions = extra["camera_action_script"][state.chunk_index]
+                raise ValueError(CAMERA_REPLAY_CONFLICT_ERROR.format(source="camera_action_script"))
+            chunk_actions = extra[CAMERA_ACTION_SCRIPT_KEY][state.chunk_index]
             action_trajectory, camera_pitch = integrate_lingbot_camera_actions(
                 chunk_actions,
                 width=inputs.width,
@@ -2235,16 +2240,16 @@ class LingBotWorldCausalDMDPipeline(
                 dtype=extra["dtype"],
                 previous=previous,
             )
-        elif extra.get("camera_embedding_cache") is not None:
+        elif extra.get(CAMERA_EMBEDDING_CACHE_KEY) is not None:
             if (
                 (camera_session := state.interaction_sessions.get("camera"))
                 and isinstance(camera_session, CameraSession)
                 and camera_session.has_received_input
             ):
-                raise ValueError("Cannot use mid-generation camera interaction together with camera_embedding_cache; ")
+                raise ValueError(CAMERA_REPLAY_CONFLICT_ERROR.format(source="action_path"))
             trajectory = extra["camera_trajectory_cache"]
             retrieval_pose = trajectory.poses[start_frame + block_frames // 2]
-            camera = extra["camera_embedding_cache"][:, :, start_frame:stop_frame]
+            camera = extra[CAMERA_EMBEDDING_CACHE_KEY][:, :, start_frame:stop_frame]
             camera_tail = CameraTrajectory(
                 poses=trajectory.poses[stop_frame - 1 : stop_frame].clone(),
                 intrinsics=trajectory.intrinsics[stop_frame - 1 : stop_frame].clone(),
