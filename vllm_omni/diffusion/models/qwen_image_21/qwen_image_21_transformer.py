@@ -894,8 +894,12 @@ class QwenImage21TransformerBlock(nn.Module):
             kv_cache = kv_cache[layer_index]
         if prepared_modulation is None:
             mod1, mod2 = modulation.chunk(2, dim=-1)
-            img_modulated, img_gate1 = self._modulate(self.img_norm1(hidden_states), mod1, target_token_mask)
-            img_gate1 = img_gate1.tanh()
+            # Only the scale is applied before attention. The gate (row select + tanh) is built after attention
+            # returns, so under regional torch.compile it lands in the post-attention graph, where Inductor fuses
+            # it into the residual kernel instead of writing a (S, dim) tensor whose rows are one of two vectors.
+            scale1, raw_gate1 = mod1.chunk(2, dim=-1)
+            img_modulated = self.img_norm1(hidden_states) * (1 + _select_modulation_rows(scale1, target_token_mask))
+            img_gate1 = None
         else:
             scale1, img_gate1, scale2, img_gate2 = prepared_modulation
             img_modulated = self.img_norm1(hidden_states) * scale1
@@ -921,6 +925,8 @@ class QwenImage21TransformerBlock(nn.Module):
             and not torch.is_grad_enabled()
             and not torch.compiler.is_compiling()
         )
+        if img_gate1 is None:
+            img_gate1 = _select_modulation_rows(raw_gate1, target_token_mask).tanh()
         if use_inplace_residual:
             # Mutate only the fresh projection output, preserving input ownership
             # and the BF16 rounding between multiplication and addition.
