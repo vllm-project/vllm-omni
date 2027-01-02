@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -55,6 +56,24 @@ class AudioSealWatermarker(AudioWatermarkerBase[_AudioSealState]):
         self._message_bits = card.nbits
         # Detector isn't needed at inference time, but is convenient for testing etc, so we defer loading
         self._detector: AudioSealDetector | None = None
+
+    def watermark_final_output(
+        self, request_id: str, data: torch.Tensor, metadata: Mapping[str, object]
+    ) -> torch.Tensor:
+        """Complete a partial AudioSeal frame only at the end of a diffusion clip."""
+        frame_size = getattr(self._model, "frame_size", None)
+        if frame_size is None or not data.ndim:
+            return self.watermark_output(request_id, data, metadata)
+        if not isinstance(frame_size, int) or isinstance(frame_size, bool) or frame_size <= 0:
+            raise ValueError("AudioSeal frame size must be a positive integer")
+        length = data.shape[-1]
+        padding = -length % frame_size
+        if not padding:
+            return self.watermark_output(request_id, data, metadata)
+
+        padded = torch.nn.functional.pad(data, (0, padding))
+        result = self.watermark_output(request_id, padded, metadata)
+        return result[..., :length].contiguous()
 
     def _watermark_audio(self, data: AudioTensor, state: _AudioSealState) -> AudioTensor:
         """Watermark one chunk using retained AudioSeal state."""

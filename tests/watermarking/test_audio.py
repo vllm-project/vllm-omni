@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,6 +11,7 @@ import soundfile
 import torch
 from vllm.utils.import_utils import PlaceholderModule
 
+from tests.helpers.media import get_asset_path
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModalityNames
 from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor, AudioWatermarkerBase, audio_seal
@@ -135,6 +138,157 @@ def test_watermark_outputs_reports_failed_requests() -> None:
     assert watermarker.to_wm_shapes == [torch.Size((1, 1, 100))]
 
 
+class _FrameGenerator:
+    """Enforce the streaming generator's frame contract without loading weights."""
+
+    frame_size = 320
+
+    def __init__(self) -> None:
+        self.encoder = SimpleNamespace(get_streaming_state=lambda: {})
+        self.lengths: list[int] = []
+
+    def streaming(self, batch_size: int) -> nullcontext[None]:
+        return nullcontext()
+
+    def __call__(self, samples: torch.Tensor, *, message: torch.Tensor) -> torch.Tensor:
+        length = samples.shape[-1]
+        self.lengths.append(length)
+        if not length or length % getattr(self, "frame_size", 1):
+            raise ValueError("incomplete streaming frame")
+        return samples + 0.125
+
+
+@pytest.fixture
+def frame_generator(monkeypatch: pytest.MonkeyPatch) -> _FrameGenerator:
+    generator = _FrameGenerator()
+    config = SimpleNamespace(load_local_model_config=lambda name: SimpleNamespace(nbits=16))
+    monkeypatch.setattr(audio_seal, "loader", config)
+    monkeypatch.setattr(AudioSealWatermarker, "_load_generator", staticmethod(lambda: generator))
+    return generator
+
+
+@pytest.mark.parametrize("length", [0, 1, 319, 320, 321, 640, 11_025])
+def test_audioseal_final_clip_preserves_length(frame_generator: _FrameGenerator, length: int) -> None:
+    samples = np.zeros(length, dtype=np.float32)
+    output = OmniRequestOutput.from_diffusion(
+        request_id="clip",
+        images=[],
+        multimodal_output={"audio": samples, "audio_sample_rate": 24_000},
+        final_output_type="audio",
+    )
+    watermarker = AudioSealWatermarker()
+    try:
+        assert watermark_outputs([output], {"audio": watermarker}) == set()
+        assert frame_generator.lengths == ([length + (-length % frame_generator.frame_size)] if length else [])
+        result = output.multimodal_output["audio"]
+        assert isinstance(result, np.ndarray)
+        assert result.shape == samples.shape
+        assert result.dtype == samples.dtype
+        assert output.multimodal_output["audio_sample_rate"] == 24_000
+        np.testing.assert_array_equal(result, np.full_like(samples, 0.125))
+    finally:
+        watermarker.close()
+
+
+def test_audioseal_final_clip_preserves_stereo_and_uses_backend_frame_size(
+    frame_generator: _FrameGenerator,
+) -> None:
+    frame_generator.frame_size = 128
+    watermarker = AudioSealWatermarker()
+    try:
+        for _ in range(2):
+            samples = torch.zeros((2, 321), dtype=torch.float64)
+            output = OmniRequestOutput.from_diffusion(
+                request_id="reused",
+                images=[],
+                multimodal_output={"audio": samples, "sr": 24_000},
+                final_output_type="audio",
+            )
+            assert watermark_outputs([output], {"audio": watermarker}) == set()
+            torch.testing.assert_close(output.multimodal_output["audio"], torch.full_like(samples, 0.125))
+        assert frame_generator.lengths == [384, 384]
+    finally:
+        watermarker.close()
+
+
+def test_audioseal_does_not_pad_unfinished_audio(frame_generator: _FrameGenerator) -> None:
+    output = OmniRequestOutput.from_diffusion(
+        request_id="partial",
+        images=[],
+        multimodal_output={"audio": torch.zeros(321), "sr": TEST_SAMPLE_RATE},
+        final_output_type="audio",
+        finished=False,
+    )
+    watermarker = AudioSealWatermarker()
+    try:
+        assert watermark_outputs([output], {"audio": watermarker}) == {"partial"}
+        assert frame_generator.lengths == [321]
+    finally:
+        watermarker.close()
+
+
+def test_audioseal_generator_without_frame_size(
+    frame_generator: _FrameGenerator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delattr(_FrameGenerator, "frame_size")
+    output = OmniRequestOutput.from_diffusion(
+        request_id="legacy",
+        images=[],
+        multimodal_output={"audio": torch.zeros(321), "sr": TEST_SAMPLE_RATE},
+        final_output_type="audio",
+    )
+    watermarker = AudioSealWatermarker()
+    try:
+        assert watermark_outputs([output], {"audio": watermarker}) == set()
+        assert frame_generator.lengths == [321]
+    finally:
+        watermarker.close()
+
+
+def test_audioseal_final_clip_preserves_stream_contract(frame_generator: _FrameGenerator) -> None:
+    def clip(length: int, rate: int, finished: bool) -> OmniRequestOutput:
+        return OmniRequestOutput.from_diffusion(
+            request_id="stream",
+            images=[],
+            multimodal_output={"audio": torch.zeros(length), "sr": rate},
+            final_output_type="audio",
+            finished=finished,
+        )
+
+    watermarker = AudioSealWatermarker()
+    try:
+        markers = {"audio": watermarker}
+        assert watermark_outputs([clip(320, 24_000, False)], markers) == set()
+        assert watermark_outputs([clip(321, 22_050, True)], markers) == {"stream"}
+        output = clip(11_025, 22_050, True)
+        assert watermark_outputs([output], markers) == set()
+        assert frame_generator.lengths == [320, 11_200]
+        assert output.multimodal_output["audio"].numel() == 11_025
+    finally:
+        watermarker.close()
+
+
+def test_audioseal_final_clip_propagates_backend_failure(
+    frame_generator: _FrameGenerator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(self: _FrameGenerator, samples: torch.Tensor, *, message: torch.Tensor) -> torch.Tensor:
+        assert samples.shape[-1] == 640
+        raise RuntimeError("watermark generation failed")
+
+    monkeypatch.setattr(_FrameGenerator, "__call__", fail)
+    output = OmniRequestOutput.from_diffusion(
+        request_id="failed",
+        images=[],
+        multimodal_output={"audio": torch.zeros(321), "sr": TEST_SAMPLE_RATE},
+        final_output_type="audio",
+    )
+    watermarker = AudioSealWatermarker()
+    try:
+        assert watermark_outputs([output], {"audio": watermarker}) == {"failed"}
+    finally:
+        watermarker.close()
+
+
 def test_missing_audioseal_names_install_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure missing AudioSeal reports the required install extra."""
     monkeypatch.setattr(audio_seal, "loader", PlaceholderModule("audioseal"))
@@ -158,6 +312,34 @@ def test_audioseal_rejects_unsupported_channel_layout() -> None:
         )
 
     watermarker.close()
+
+
+@pytest.mark.local_model
+@pytest.mark.slow
+@pytest.mark.tts
+@pytest.mark.parametrize("length", [24_000, 24_001], ids=["aligned", "partial-frame"])
+def test_audioseal_detects_completed_diffusion_audio(length: int) -> None:
+    """Detect the watermark on the returned clip, after any final padding is removed."""
+    pytest.importorskip("audioseal")
+    samples, rate = soundfile.read(get_asset_path("cosyvoice3/zero_shot_prompt.wav"), frames=length, dtype="float32")
+    assert rate == 24_000 and samples.shape == (length,)
+    output = OmniRequestOutput.from_diffusion(
+        request_id="clip",
+        images=[],
+        multimodal_output={"audio": samples.copy(), "audio_sample_rate": rate},
+        final_output_type="audio",
+        finished=True,
+    )
+    watermarker = AudioSealWatermarker()
+    try:
+        assert not watermarker.is_watermarked(AudioTensor(torch.from_numpy(samples)[None, None, :], rate))
+        assert watermark_outputs([output], {"audio": watermarker}) == set()
+        returned = output.multimodal_output["audio"]
+        assert returned.shape == samples.shape
+        assert output.multimodal_output["audio_sample_rate"] == rate
+        assert watermarker.is_watermarked(AudioTensor(torch.from_numpy(returned)[None, None, :], rate))
+    finally:
+        watermarker.close()
 
 
 @pytest.mark.local_model

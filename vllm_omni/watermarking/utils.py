@@ -14,6 +14,7 @@ from vllm_omni.engine import OmniEngineCoreOutput
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.mm_outputs import MultimodalCompletionOutput, MultimodalPayload
 from vllm_omni.outputs.output_modality import OutputModalityNames
+from vllm_omni.watermarking.audio_seal import AudioSealWatermarker
 from vllm_omni.watermarking.base import Watermarker, WatermarkFailureError
 from vllm_omni.watermarking.converters import (
     MEDIA_CONVERTERS,
@@ -32,6 +33,8 @@ def watermark_media(
     watermarker: Watermarker,
     data: object,
     metadata: Mapping[str, object],
+    *,
+    final: bool = False,
 ) -> object:
     """Watermark one media value and restore its output type.
 
@@ -43,7 +46,10 @@ def watermark_media(
             raise TypeError("audio chunk lists must be watermarked per chunk before accumulation")
         converter = MEDIA_CONVERTERS[modality]
         tensor = media_to_tensor(data, converter.to_tensor)
-        watermarked = watermarker.watermark_output(request_id, tensor, metadata)
+        if final and isinstance(watermarker, AudioSealWatermarker):
+            watermarked = watermarker.watermark_final_output(request_id, tensor, metadata)
+        else:
+            watermarked = watermarker.watermark_output(request_id, tensor, metadata)
         return restore_media(watermarked, data, converter.restore)
     except (RuntimeError, TypeError, ValueError) as error:
         raise WatermarkFailureError(f"invalid {modality.value} output") from error
@@ -54,6 +60,8 @@ def watermark_payload(
     modality: OutputModalityNames,
     watermarker: Watermarker,
     payload: OutputPayload,
+    *,
+    final: bool = False,
 ) -> None:
     """Watermark one modality payload in place."""
     modality_key = modality.value
@@ -63,7 +71,7 @@ def watermark_payload(
     metadata: Mapping[str, object] = payload
     if modality == OutputModalityNames.AUDIO and payload.get("sr") is None:
         metadata = {"sr": payload.get("audio_sample_rate")}
-    result = watermark_media(request_id, modality, watermarker, data, metadata)
+    result = watermark_media(request_id, modality, watermarker, data, metadata, final=final)
     if not isinstance(payload, MultimodalPayload):
         payload[modality_key] = result
     elif modality_key not in payload.tensors:
@@ -100,8 +108,10 @@ def _watermark_request_output(
         if isinstance(completion, MultimodalCompletionOutput) and completion.multimodal_output is not None
     ]
 
+    final_clip = False
     if isinstance(output, OmniRequestOutput) and not output.outputs:
         if isinstance(output.multimodal_output, dict):
+            final_clip = output.finished
             payloads.append(output.multimodal_output)
 
     for payload in payloads:
@@ -111,6 +121,7 @@ def _watermark_request_output(
                 OutputModalityNames(modality_key),
                 watermarker,
                 payload,
+                final=final_clip,
             )
 
     if output.finished:
