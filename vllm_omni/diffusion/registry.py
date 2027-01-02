@@ -299,6 +299,11 @@ _DIFFUSION_MODELS = {
         "Gr00tN1d7Pipeline",
     ),
     "DM1FlashPipeline": ("dm1_flash", "pipeline_dm1_flash", "DM1FlashPipeline"),
+    "LingBotVLAV2Pipeline": (
+        "lingbot_vla_v2",
+        "pipeline_lingbot_vla_v2",
+        "LingBotVLAV2Pipeline",
+    ),
     "Pi0Pipeline": (
         "pi.pi0",
         "pipeline_pi0",
@@ -610,6 +615,9 @@ _NO_CACHE_ACCELERATION = {
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
     "NextStep11Pipeline",
     "AnimaPipeline",
+    # LingBot-VLA 2.0 samples actions in its own flow-matching loop over a cached
+    # prefix; it has no DiT block list for cache_dit / tea_cache to wrap.
+    "LingBotVLAV2Pipeline",
     "LTX2TextToAudioPipeline",
     "Alpamayo2EdgePipeline",
     "Alpamayo2SuperPipeline",
@@ -914,6 +922,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "MingImageDiffusionPipeline": "get_ming_image_post_process_func",
     "InternVLAA1Pipeline": "get_internvla_a1_post_process_func",
     "DM1FlashPipeline": "get_dm1_flash_post_process_func",
+    "LingBotVLAV2Pipeline": "get_lingbot_vla_v2_post_process_func",
     "Pi0Pipeline": "get_pi0_post_process_func",
     "Pi05Pipeline": "get_pi05_post_process_func",
     "LongCatImageEditPipeline": "get_longcat_image_post_process_func",

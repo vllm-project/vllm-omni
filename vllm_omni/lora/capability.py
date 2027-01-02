@@ -531,6 +531,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "PhysisLTXPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "PhysisWanPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "DM1FlashPipeline": _not_capable("Packed VLA projections have no merged-LoRA contract"),
+    "LingBotVLAV2Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Pi05Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Pi0Pipeline": _not_capable("VLA flow-matching pipeline; no merged-LoRA contract"),
     "Praxis1Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
