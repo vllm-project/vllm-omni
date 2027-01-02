@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import weakref
 from collections.abc import Callable
 from typing import Any, Literal, NamedTuple
 
@@ -185,6 +186,28 @@ class VoxCPM2ModelState(OmniModelState):
             self.pcm_stream = StreamingAudioBuffer(samples_per_patch, model._audio_emit_every)
             self.suspended_patch_state: dict[str, tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor]] = {}
         model._mrv2_model_state = self
+
+    @property
+    def model(self) -> Any:
+        model_ref = getattr(self, "_model_ref", None)
+        if model_ref is None:
+            model = getattr(self, "_model_fallback", None)
+            if model is None:
+                raise ReferenceError("VoxCPM2ModelState has no owning model")
+            return model
+        model = model_ref()
+        if model is None:
+            raise ReferenceError("Owning VoxCPM2 model has been collected")
+        return model
+
+    @model.setter
+    def model(self, value: Any) -> None:
+        try:
+            self._model_ref: weakref.ReferenceType[Any] | None = weakref.ref(value)
+            self._model_fallback: Any | None = None
+        except TypeError:
+            self._model_ref = None
+            self._model_fallback = value
 
     def prepare_inputs(self, input_batch: Any, req_states: Any) -> dict[str, Any]:
         inputs = super().prepare_inputs(input_batch, req_states)
