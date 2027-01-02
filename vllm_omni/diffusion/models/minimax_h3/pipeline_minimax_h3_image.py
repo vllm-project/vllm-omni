@@ -597,7 +597,8 @@ class MiniMaxH3ImagePipeline(
             self.vae.assemble_tiles = assemble_image_vae_tiles
             logger.info("MiniMax-H3-Image: using Triton VAE tile assembly on NPU")
         self.vae.decode_tile_batch_size = decode_batch_size
-        if self._vae_group is not None and decode_batch_size > 1:
+        self.vae.encoder_mode = additional.get("minimax_h3_image_vae_encoder")
+        if self._vae_group is not None:
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
