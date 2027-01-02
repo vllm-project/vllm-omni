@@ -421,6 +421,13 @@ distributed initialization, model-runner construction, LoRA activation,
 profiling, and memory sleep/wake. It delegates actual model work to
 `DiffusionModelRunner`.
 
+After level-1 sleep, CUDA workers normally keep the host copies of restored
+weights for reuse. When host memory is tight, set
+[`VLLM_OMNI_RELEASE_SLEEP_BACKUP_ON_WAKE=1`](../../../configuration/environment_variables.md)
+before starting the workers. Each worker releases the copies after the
+weight transfer completes. The next sleep allocates fresh storage for the
+current weights. GPU memory requirements stay the same.
+
 The runner owns long-lived model-side state:
 
 - the loaded pipeline and compilation setup;

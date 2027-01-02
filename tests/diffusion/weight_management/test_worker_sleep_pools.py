@@ -20,10 +20,12 @@ pytestmark = [
 ]
 
 
-def test_unified_sleep_pools_preserve_weights_address_and_release_on_shutdown():
+@pytest.mark.parametrize("release_backups", [False, True])
+def test_unified_sleep_pools_preserve_weights_address_and_release_on_shutdown(monkeypatch, release_backups):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required for CuMem sleep pool test")
 
+    monkeypatch.setenv("VLLM_OMNI_RELEASE_SLEEP_BACKUP_ON_WAKE", "1" if release_backups else "0")
     worker = object.__new__(DiffusionWorker)
     worker.rank = 0
     worker.device = torch.device("cuda", 0)
@@ -45,7 +47,11 @@ def test_unified_sleep_pools_preserve_weights_address_and_release_on_shutdown():
 
     addr_before = resident.data_ptr()
     worker.sleep(level=1)
+    allocator = _get_mem_allocator_instance()
+    weights = [data for data in allocator.pointer_to_data.values() if data.tag == CuMemTag.WEIGHTS.value]
+    assert weights and all(data.cpu_backup_tensor is not None for data in weights)
     worker.wake_up(tags=[CuMemTag.WEIGHTS.value])
+    assert all((data.cpu_backup_tensor is None) == release_backups for data in weights)
     assert resident.data_ptr() == addr_before
     assert torch.equal(resident.cpu(), torch.arange(16, dtype=torch.float32))
     slot.fill_(17)
