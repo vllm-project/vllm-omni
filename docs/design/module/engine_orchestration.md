@@ -156,43 +156,14 @@ A next-stage input function can return no input for a finished source output.
 The orchestrator then submits no further stage and ends the request with an
 empty terminal output.
 
-A function whose stage can't run on a source reply of at most one token declares
-`_skip_when_source_has_one_token = True`. For such a reply the orchestrator doesn't call
-the function, and ends the request the same way. Qwen2.5-Omni's
-[`thinker2talker_token_only`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/model_executor/stage_input_processors/qwen2_5_omni.py)
-declares it, because a one-token Thinker reply has no hidden-state row for the Talker.
-The count covers the tokens the output processor has seen, up to a stop string and
-including an end-of-sequence token.
-
-For a skipped reply, the orchestrator also sets the `skip_generation` flag on a terminal
-audio output. Chat reads the same flag when a payload with
-`meta.skip_generation` ends the audio stages. Non-streaming chat then returns the text,
-even an empty string, with a null `audio`. A request for `["audio"]` alone has no text to
-return and gets an error. So does an empty audio output without the flag, for example
-when the Talker finishes without a codec token. If the audio stage is the final one, the
-stream of a request for audio gets an empty audio chunk in all these cases.
-
-If the request's final stage has another output type, such as the `timestamps` stage
-that `--forced-aligner` appends, the terminal output has that type and no flag. For a
-skipped reply, the orchestrator first sends an empty audio output with the flag for each
-audio stage that the request asked for. Chat doesn't render the `timestamps` output, so
-the client gets the same reply as without the aligner. If the request asked for audio, the
-`finish_reason` of a stream comes in an extra chunk after the empty audio chunk;
-otherwise the stream has no audio chunk. A Talker that finishes without a codec token
-isn't a skipped reply: only the `timestamps` output follows, and the stream has no empty
-audio chunk. See
+For example, Qwen2.5-Omni submits no Code2Wav request when the Talker finishes without a
+codec token. This terminal audio output has no `skip_generation` flag, so non-streaming
+chat returns an error, even if there is text. With `--forced-aligner`, only the
+`timestamps` output follows. See
 [`test_talker_output_decides_whether_code2wav_runs`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
 
-Chat needs a next-stage replica to be attached, even one reported `DOWN`:
-`_forward_to_next_stage_unguarded` checks that before it decides to skip and
-fails the request when there is none. A `/v1/run` call that yields here isn't checked.
-Passing this check doesn't mean that the request can't fail for another reason.
-
-The Thinker's worker doesn't make this decision. It attempts to publish a payload or a
-finish marker for each request with a later final stage that finishes or is aborted,
-because its token count can differ from the output processor's: it can lag behind at an
-abort, and it keeps a token that the scheduler drops when it resets a running request. No
-stage reads what was published for a skipped reply, so the entry has to be reclaimed.
+The source worker doesn't know that the orchestrator submits no further stage, so it can
+still publish an entry that no stage reads. That entry has to be reclaimed.
 
 When the request ends, the orchestrator asks each stage to release its resources.
 [`release_shm_resources`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/worker/omni_data_plane.py)
@@ -218,17 +189,6 @@ that it misses stays until a fallback:
 cleanup runs. These two and Mooncake Transfer Engine use a fixed-size buffer pool, and a
 put that needs a pool buffer fails while the pool is full, so entries that stay can affect
 later requests.
-
-The source reply is complete at this point, as it is for a text-only request.
-If a stop string ended it at the first token and the engine finishes or fails it in
-a later batch, that output is ignored because the request has already ended. See
-[`test_first_token_stop_string_finishes_without_talker`, `test_one_token_reply_needs_an_attached_talker_only_in_chat` and `test_one_token_reply_completes_with_a_forced_aligner_tail`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
-
-The skip has a cost when the stage's sampling params set `include_stop_str_in_output`.
-If the engine finishes at the next token, at the end of the sequence or the length
-limit, before the abort arrives, the worker can publish a payload that matches the reply
-text. That reply still has no speech. See
-[`test_one_token_reply_that_keeps_its_stop_string_has_no_speech`](https://github.com/vllm-project/vllm-omni/blob/main/tests/engine/test_orchestrator.py).
 
 ### Downstream request failure
 
