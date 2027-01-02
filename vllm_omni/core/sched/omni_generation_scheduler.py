@@ -125,12 +125,22 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         coordinator = getattr(self, "input_coordinator", None)
         return coordinator is not None and coordinator.receives_full_payload
 
-    def _reject_oversized_ready_chunks(self) -> None:
-        if not self._async_chunk_transport_enabled():
+    def _reject_oversized_ready_inputs(self) -> None:
+        if not self._requires_atomic_input():
             return
 
-        assert self.input_coordinator is not None
-        ready_request_ids = self.input_coordinator.requests_with_ready_chunks
+        coordinator = self.input_coordinator
+        assert coordinator is not None
+        # Full-payload receipt marks the input stream finished. Until then
+        # the prompt may still be a placeholder with a different length.
+        if coordinator.receives_full_payload:
+            ready_request_ids = coordinator.finished_requests
+            input_kind = "full payload"
+        else:
+            ready_request_ids = coordinator.requests_with_ready_chunks
+            input_kind = "async chunk"
+        if not ready_request_ids:
+            return
         full_budget = self.max_num_scheduled_tokens
 
         # finish_requests() mutates the queues; iterate a de-duplicated
@@ -141,21 +151,18 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             if req_id not in self.requests or request.is_finished():
                 continue
             if req_id not in ready_request_ids:
-                # Only inspect chunks already handed to the scheduler thread;
-                # requests whose chunk has not arrived (or stale placeholders)
-                # are not new chunks and must not be rejected.
                 continue
             if request.num_in_flight_tokens > 0:
                 # Let the previous execution emit its valid output before
                 # terminal cleanup. Readiness survives until the fence clears.
                 continue
 
-            full_chunk_tokens = len(request.prompt_token_ids)
-            if full_chunk_tokens <= full_budget:
+            input_tokens = len(request.prompt_token_ids)
+            if input_tokens <= full_budget:
                 continue
 
-            reason = f"async chunk requires {full_chunk_tokens} tokens, but max_num_scheduled_tokens is {full_budget}"
-            logger.error("Rejecting async chunk for %s: %s", req_id, reason)
+            reason = f"{input_kind} requires {input_tokens} tokens, but max_num_scheduled_tokens is {full_budget}"
+            logger.error("Rejecting %s for %s: %s", input_kind, req_id, reason)
             request.stop_reason = reason
             rejected_reasons[req_id] = reason
 
@@ -508,7 +515,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         if max_regular:
             execution_batch_size = min(execution_batch_size, max_regular)
         self._drop_aborted_queued_requests()
-        self._reject_oversized_ready_chunks()
+        self._reject_oversized_ready_inputs()
         self._resync_streaming_input_counter()
         async_chunk_transport = self._async_chunk_transport_enabled()
         supports_pending_generation = bool(getattr(self, "_supports_pending_generation", False))

@@ -201,7 +201,7 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     scheduler._last_stats_time = time.monotonic()
 
     if in_flight_tokens:
-        scheduler._reject_oversized_ready_chunks()
+        scheduler._reject_oversized_ready_inputs()
 
         assert scheduler.requests[request.request_id] is request
         assert request in getattr(scheduler, queue_name)
@@ -240,7 +240,7 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
         kv_cache.free.assert_not_called()
         encoder_cache.free.assert_not_called()
 
-    scheduler._reject_oversized_ready_chunks()
+    scheduler._reject_oversized_ready_inputs()
 
     assert request.status == RequestStatus.FINISHED_ERROR
     assert request.resumable is False
@@ -262,7 +262,7 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     assert coordinator._waiting_since == {}
     assert scheduler._pending_request_prewarms == {healthy.request_id: {}}
 
-    scheduler._reject_oversized_ready_chunks()
+    scheduler._reject_oversized_ready_inputs()
     assert len(scheduler._pending_chunk_error_outputs) == 1
     runner_output = OmniModelRunnerOutput(
         req_ids=[],
