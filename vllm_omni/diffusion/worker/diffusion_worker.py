@@ -21,7 +21,7 @@ import threading
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1629,10 +1629,14 @@ class DiffusionWorker:
         self,
         request_id: str,
         interaction: OmniInteractionPrompt,
+        *,
+        _rollback: ExitStack | None = None,
     ) -> None:
         """Apply a midway interaction to an active stepwise request."""
         assert self.model_runner is not None, "Model runner not initialized"
-        self.model_runner.submit_interaction(request_id, interaction)
+        undo = self.model_runner.submit_interaction(request_id, interaction)
+        if _rollback is not None:
+            _rollback.callback(undo.close)
 
     def list_loras(self) -> list[int]:
         if self.lora_manager is None:
@@ -2552,6 +2556,11 @@ class WorkerProc:
             "bool_result": None,
         }
 
+        rollback = None
+        if collect_rank_status and method == "submit_interaction":
+            rollback = ExitStack()
+            kwargs = {**kwargs, "_rollback": rollback}
+
         rank_vote = collect_rank_status and method in getattr(self.worker, "rank_vote_methods", ())
         try:
             if method == "synchronize_device" and not self.drain_async_outputs(timeout=kwargs.get("timeout")):
@@ -2592,7 +2601,16 @@ class WorkerProc:
 
             if method == CONTROL_METHOD:
                 status[RANK_RESULTS_KEY] = result
-            rank_statuses = self._gather_rpc_rank_statuses(status)
+            if rollback is None:
+                rank_statuses = self._gather_rpc_rank_statuses(status)
+            else:
+                with rollback:
+                    rank_statuses = self._gather_rpc_rank_statuses(status)
+                    expected = dist.get_world_size() if dist.is_initialized() else 1
+                    if len(rank_statuses) != expected:
+                        raise RuntimeError("Incomplete interaction commit vote")
+                    if all(item["ok"] for item in rank_statuses):
+                        rollback.pop_all()
             if should_reply:
                 if rank_vote:
                     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1

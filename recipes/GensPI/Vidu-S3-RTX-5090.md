@@ -22,7 +22,7 @@ INT8 refiner per task.
 
 | Task | Text prompt | Media condition | Shared entrypoint |
 | --- | --- | --- | --- |
-| Avatar | Required; plain text or a JSON timeline | One portrait image plus driving audio, resampled to 48 kHz | `Omni` startup plus `Omni.generate` |
+| Avatar | Required; plain text or a JSON timeline | One portrait image, driving audio (resampled to 48 kHz), and 0–3 optional reference images (static or `reference_timeline`) | `Omni` startup plus `Omni.generate` |
 | Editing | Required; one static segment | One source video plus one or two ordered reference images | `Omni` startup plus `Omni.generate` |
 
 `model_config["model_variant"]` selects the backbone and task. It must be one
@@ -45,7 +45,11 @@ component: without a local copy the pipeline resolves it from
 
 Plain Avatar text is one segment. For timestamped Avatar prompts, pass a JSON
 string such as `[{"start": 0, "end": 1, "prompt": "smile"}, {"start": 1,
-"end": 2, "prompt": "wave"}]`. Editing accepts one static segment.
+"end": 2, "prompt": "wave"}]`. Avatar also accepts 0–3 optional reference
+images (objects, outfits, backgrounds) via `extra_args["reference_image_paths"]`
+(or inline `multi_modal_data["reference_images"]`) or scheduled changes via
+`extra_args["reference_timeline"]` (`[{"start": 0.0, "images": [...]}, {"start": 1.5, "images": []}]`).
+Editing accepts one static segment.
 
 Editing reads the source at 24 fps. By default it edits the whole clip;
 `num_frames` above 1 edits only that many leading frames, and a source shorter
@@ -290,7 +294,8 @@ Startup configuration uses `model_config`:
 | `backbone_resolution` | `384`, `512`, `768`, `360p`, `480p`, `540p`, `720p` or `1080p`; default `512` |
 | `image_path`, `audio_path` | Avatar portrait and driving audio |
 | `video_path` | Editing source video |
-| `reference_image_paths` | Editing references, one or two, in prompt order |
+| `reference_image_paths` | Editing: 1–2 references in prompt order. Avatar: 0–3 optional references (objects, outfits, backgrounds) |
+| `reference_timeline` | Avatar only: scheduled reference-image changes (`[{"start": 0.0, "images": [...]}, {"start": 1.5, "images": []}]`) |
 
 ## Verification
 
