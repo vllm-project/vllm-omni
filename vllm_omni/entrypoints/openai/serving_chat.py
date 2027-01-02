@@ -3290,13 +3290,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif request.tool_choice == "required" and self._tool_parser_supports_required_and_named():
                 tool_call_class = MistralToolCall if isinstance(tokenizer, MistralTokenizer) else ToolCall
 
+                # the fields of FunctionDefinition are a superset of the
+                # tool call outputs and can be used for parsing
                 tool_calls: list[FunctionDefinition] = []
-                if content is not None:
-                    try:
-                        tool_calls = TypeAdapter(list[FunctionDefinition]).validate_json(content)
-                    except ValidationError:
-                        if output.finish_reason != "length" and not self._is_audio_only_tool_request(request):
-                            raise
+                try:
+                    tool_calls = TypeAdapter(list[FunctionDefinition]).validate_json(content or "")
+                except ValidationError:
+                    if output.finish_reason != "length" and not self._is_audio_only_tool_request(request):
+                        raise
                 tool_call_ids = []
                 for tool_call in tool_calls:
                     tool_call_ids.append(

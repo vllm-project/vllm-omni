@@ -659,31 +659,35 @@ def test_nonstreaming_required_tool_choice_isolates_truncated_choice(mocker, eng
     assert usage.completion_tokens == sum(len(output.token_ids) for output in result.outputs)
 
 
-@pytest.mark.parametrize("finish_reason", ["length", "stop"])
-def test_nonstreaming_required_tool_choice_preserves_reasoning_only(mocker, finish_reason):
+def test_nonstreaming_required_tool_choice_preserves_reasoning_only(mocker):
     serving = build_serving_chat(enable_auto_tools=False)
     request = _request()
     request.stream = False
-    result = make_text_omni_output(text="<think>Checking", finish_reason=finish_reason)
+    result = make_text_omni_output(text="<think>Checking", finish_reason="length")
     parser = mocker.Mock()
     parser.extract_reasoning.return_value = ("Checking", None)
 
     choices, *_ = serving._create_text_choice(request, result, mocker.Mock(), [], "assistant", parser)
 
     (choice,) = choices
-    assert choice.finish_reason == finish_reason
+    assert choice.finish_reason == "length"
     assert choice.message.reasoning == "Checking"
     assert not choice.message.tool_calls
 
 
-def test_nonstreaming_required_tool_choice_rejects_malformed_normal_stop(mocker):
+@pytest.mark.parametrize("text", ["not json", "<think>Checking"])
+def test_nonstreaming_required_tool_choice_rejects_invalid_normal_stop(mocker, text):
     serving = build_serving_chat(enable_auto_tools=False)
     request = _request()
     request.stream = False
-    result = make_text_omni_output(text="not json", finish_reason="stop")
+    result = make_text_omni_output(text=text, finish_reason="stop")
+    parser = None
+    if text == "<think>Checking":
+        parser = mocker.Mock()
+        parser.extract_reasoning.return_value = ("Checking", None)
 
     with pytest.raises(ValidationError):
-        serving._create_text_choice(request, result, mocker.Mock(), [], "assistant")
+        serving._create_text_choice(request, result, mocker.Mock(), [], "assistant", parser)
 
 
 @pytest.mark.parametrize(
