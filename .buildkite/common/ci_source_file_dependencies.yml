@@ -503,6 +503,7 @@ x-bagel: &bagel
   - vllm_omni/diffusion/stage_diffusion_client.py
   - vllm_omni/diffusion/stage_diffusion_proc.py
   - vllm_omni/diffusion/models/bagel/
+  - vllm_omni/diffusion/models/flux_vae.py
   - vllm_omni/diffusion/worker/diffusion_worker.py
   - vllm_omni/engine/async_omni_engine.py
   - vllm_omni/engine/orchestrator.py
@@ -2360,6 +2361,7 @@ source_file_dependencies:
     - vllm_omni/config/
     - vllm_omni/diffusion/distributed/
     - vllm_omni/diffusion/models/ernie_image/
+    - vllm_omni/diffusion/models/flux_vae.py
     - vllm_omni/diffusion/models/nextstep_1_1/
     - vllm_omni/diffusion/offloader/
     - vllm_omni/entrypoints/openai/
