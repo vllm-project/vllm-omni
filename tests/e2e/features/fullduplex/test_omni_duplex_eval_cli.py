@@ -356,6 +356,43 @@ def test_cli_evaluate_rejects_mismatched_cached_rtd_cap(tmp_path, monkeypatch, s
     assert seen == sample_ids
 
 
+@pytest.mark.parametrize("cached_policy", [None, "error", "reduce"])
+def test_cli_evaluate_checks_cached_overflow_policy(tmp_path, monkeypatch, cached_policy):
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps([{"id": "new", "split": "RTD_OCR"}, {"id": "cached", "split": "RTD_OCR"}]))
+    score_root = tmp_path / "scores"
+    cached_path = score_root / "RTD_OCR" / "cached.json"
+    cached_path.parent.mkdir(parents=True)
+    cached_score = {"judge_frame_max_side": 1920}
+    if cached_policy is not None:
+        cached_score["judge_frame_overflow"] = cached_policy
+    cached_path.write_text(json.dumps(cached_score))
+    seen = []
+    monkeypatch.setattr(
+        cli,
+        "evaluate_sample",
+        lambda sample, *args, **kwargs: seen.append(
+            (sample.id, kwargs["judge_frame_max_side"], kwargs["judge_frame_overflow"])
+        ),
+    )
+
+    parser = argparse.ArgumentParser()
+    OmniDuplexEvalSubcommand.add_cli_args(parser)
+    args = ["evaluate", "--dataset", str(manifest), "--response-root", str(tmp_path / "responses")]
+    args += ["--score-root", str(score_root), "--judge-model", "mock-judge", "--judge-frame-overflow", "reduce"]
+    if cached_policy == "reduce":
+        OmniDuplexEvalSubcommand.cmd(parser.parse_args(args))
+        assert seen == [("new", 1920, "reduce")]
+    else:
+        with pytest.raises(ValueError, match=r"cached\.json.*judge_frame_overflow.*--overwrite.*--score-root"):
+            OmniDuplexEvalSubcommand.cmd(parser.parse_args(args))
+        assert seen == []
+        assert list(cached_path.parent.iterdir()) == [cached_path]
+        assert json.loads(cached_path.read_text()) == cached_score
+        OmniDuplexEvalSubcommand.cmd(parser.parse_args([*args, "--overwrite"]))
+        assert seen == [("new", 1920, "reduce"), ("cached", 1920, "reduce")]
+
+
 @pytest.mark.parametrize("cached_text", [" \t", "The answer is red."])
 def test_cli_evaluate_repairs_only_credited_empty_pr_responses(tmp_path, cached_text):
     split = "PR_correction"

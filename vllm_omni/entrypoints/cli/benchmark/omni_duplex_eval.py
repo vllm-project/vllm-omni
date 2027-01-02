@@ -166,6 +166,12 @@ def add_cli_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_JUDGE_FRAME_MAX_SIDE,
         help="Scale judge frames down so the longer side is at most this many pixels (0 keeps source resolution).",
     )
+    evaluate.add_argument(
+        "--judge-frame-overflow",
+        choices=("error", "reduce"),
+        default="error",
+        help="On explicit judge context overflow, fail or retry with fewer uniformly sampled frames.",
+    )
     evaluate.add_argument("--window-size", type=float, default=10.0)
     evaluate.add_argument("--allow-invalid-clock", action="store_true")
     evaluate.add_argument("--eval-workers", type=int, default=1)
@@ -309,6 +315,13 @@ def run(args: argparse.Namespace) -> int:
                     f"but the requested setting is {frame_max_side!r} (None means source resolution). "
                     "Rerun with --overwrite or use a fresh --score-root."
                 )
+            cached_policy = cached.get("judge_frame_overflow", "error")
+            if cached_policy != args.judge_frame_overflow:
+                raise ValueError(
+                    f"Cached RTD score {score_path} has judge_frame_overflow={cached_policy!r}, "
+                    f"but the requested setting is {args.judge_frame_overflow!r}. "
+                    "Rerun with --overwrite or use a fresh --score-root."
+                )
         return False
 
     # Check all selected cached scores before any worker can write a new one.
@@ -334,6 +347,7 @@ def run(args: argparse.Namespace) -> int:
             judge_fps=args.judge_fps,
             judge_video_mode=args.judge_video_mode,
             judge_frame_max_side=frame_max_side,
+            judge_frame_overflow=args.judge_frame_overflow,
             window_size=args.window_size,
             allow_invalid_clock=args.allow_invalid_clock,
         )

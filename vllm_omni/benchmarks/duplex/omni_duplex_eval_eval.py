@@ -8,9 +8,13 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
+
+import regex as re
+import requests
 
 from .omni_duplex_eval_clock import (
     has_response_chunks,
@@ -69,6 +73,91 @@ def _text(items: list[dict[str, Any]]) -> str:
     return " ".join(str(item.get("sentence", item.get("text", ""))).strip() for item in items).strip()
 
 
+_T = TypeVar("_T")
+
+
+def _uniform_subsample(values: list[_T], count: int) -> list[_T]:
+    if count >= len(values):
+        return list(values)
+    if count <= 1:
+        return [values[len(values) // 2]]
+    stride = (len(values) - 1) / (count - 1)
+    return [values[round(i * stride)] for i in range(count)]
+
+
+def _is_prompt_too_long_error(exc: requests.HTTPError) -> bool:
+    response = exc.response
+    if response is None or response.status_code not in (400, 500):
+        return False
+    try:
+        payload = response.json()
+    except ValueError:
+        message = response.text
+        if message.lstrip().startswith(("{", "[")) or "json" in response.headers.get("Content-Type", "").lower():
+            return False
+    else:
+        if not isinstance(payload, dict):
+            return False
+        error = payload.get("error")
+        # A legacy vLLM-compatible envelope puts the ErrorResponse fields
+        # at top level. Do not search arbitrary nested/debug fields.
+        if "error" not in payload and payload.get("object") == "error":
+            error = payload
+        if not isinstance(error, dict):
+            return False
+        if error.get("code") == "context_length_exceeded":
+            return True
+        message = error.get("message")
+        if not isinstance(message, str):
+            return False
+    normalized = message.strip().lower()
+    return (
+        ("prompt" in normalized and "longer than the maximum model length" in normalized)
+        or ("input length" in normalized and "exceeds" in normalized and "maximum context length" in normalized)
+        or ("maximum context length" in normalized and "however, you requested" in normalized)
+        # Preserve the explicit input-length messages supported by video fallback.
+        or re.fullmatch(r"input length(?: \([0-9]+\))? exceeds (?:context length|the limit)\.?", normalized) is not None
+        # Match the reported numerical request-overflow form, not configuration
+        # errors (e.g. a configured context length exceeding the model limit).
+        or re.fullmatch(r"context length [0-9]+(?: tokens?)? exceeds maximum [0-9]+(?: tokens?)?\.?", normalized)
+        is not None
+    )
+
+
+def _judge_frames_with_overflow_retry(
+    call: Callable[[list[bytes]], str],
+    frames: list[bytes],
+    *,
+    allow_reduction: bool,
+    initial_count: int | None = None,
+    sample_id: str = "<unknown>",
+) -> tuple[str, list[bytes], int]:
+    """Optionally retry an explicit context overflow with fewer original frames.
+
+    This is bounded failure recovery, not proactive token budgeting. A judge
+    rejection at one frame still propagates; no score or empty fallback is made.
+    """
+    original_frames = list(frames)
+    used_frames = original_frames if initial_count is None else _uniform_subsample(original_frames, initial_count)
+    retries = 0
+    while True:
+        try:
+            return call(used_frames), used_frames, retries
+        except requests.HTTPError as exc:
+            if not allow_reduction or len(used_frames) <= 1 or not _is_prompt_too_long_error(exc):
+                raise
+            next_count = (len(used_frames) + 1) // 2
+            used_frames = _uniform_subsample(original_frames, next_count)
+            retries += 1
+            logger.warning(
+                "Judge context overflow for %s; retrying with %d of %d uniformly selected frames",
+                sample_id,
+                next_count,
+                len(original_frames),
+                extra={"initial_frame_count": len(original_frames), "frame_count": next_count, "retry": retries},
+            )
+
+
 def _gt_references(answers: list[object]) -> list[str]:
     """Mirror the official evaluator's reference handling.
 
@@ -96,9 +185,13 @@ def evaluate_sample(
     judge_fps: int = 2,
     judge_video_mode: str = "video_url",
     judge_frame_max_side: int | None = DEFAULT_JUDGE_FRAME_MAX_SIDE,
+    judge_frame_overflow: Literal["error", "reduce"] = "error",
     window_size: float = 10.0,
     allow_invalid_clock: bool = False,
 ) -> dict[str, Any]:
+    if judge_frame_overflow not in ("error", "reduce"):
+        raise ValueError("judge_frame_overflow must be 'error' or 'reduce'")
+
     score_path.parent.mkdir(parents=True, exist_ok=True)
     if score_path.exists():
         # A failed retry must not leave an older score eligible for aggregation.
@@ -155,6 +248,36 @@ def evaluate_sample(
         _trace({"raw_response": retry_response, "judge_retry": True})
         return parsed
 
+    def judge_frames_result(call: Callable[..., str], frames: list[bytes], required: tuple[str, ...]) -> dict[str, Any]:
+        used_frames = frames
+        retries = 0
+
+        def invoke(*, followup: tuple[str, str] | None = None) -> str:
+            nonlocal used_frames, retries
+            # A format correction keeps the accepted frame budget. If its extra
+            # text overflows, reduce again from the original timeline, not from
+            # an already subsampled list, and retain the total reduction count.
+            frame_call: Callable[[list[bytes]], str] = call
+            if followup is not None:
+                frame_call = partial(call, followup=followup)
+            raw_response, used_frames, reductions = _judge_frames_with_overflow_retry(
+                frame_call,
+                frames,
+                allow_reduction=judge_frame_overflow == "reduce",
+                initial_count=len(used_frames),
+                sample_id=sample.id,
+            )
+            retries += reductions
+            return raw_response
+
+        parsed = judge_result(invoke, required)
+        return {
+            **parsed,
+            "frame_count_initial": len(frames),
+            "frame_count": len(used_frames),
+            "frame_reduction_retries": retries,
+        }
+
     raw = _read(response_path)
     meta = (
         _read(response_path.with_name(response_path.stem + ".meta.json"))
@@ -171,6 +294,7 @@ def evaluate_sample(
         "judge_model": getattr(judge, "model", None),
         "judge_video_mode": judge_video_mode,
         "judge_frame_max_side": judge_frame_max_side,
+        "judge_frame_overflow": judge_frame_overflow,
     }
     if sample.family == "rtd":
         items = normalize_response_items(raw)
@@ -193,10 +317,9 @@ def evaluate_sample(
                 )
                 continue
             frames = _extract_frames(video_path, _times(*window, fps=judge_fps), max_side=judge_frame_max_side)
-            parsed = judge_result(
-                lambda **kw: judge.temporal(
-                    build_temporal_prompt(*window, item["sentence"], sample.question_text), frames, **kw
-                ),
+            parsed = judge_frames_result(
+                partial(judge.temporal, build_temporal_prompt(*window, item["sentence"], sample.question_text)),
+                frames,
                 ("temporal_score", "is_relevant"),
             )
             temporal_rows.append(
@@ -211,45 +334,47 @@ def evaluate_sample(
                     **parsed,
                 }
             )
-        content_frames = None
-        if judge_video_mode == "frame-sample":
-            content_frames = _extract_frames(video_path, _content_frame_times(duration), max_side=judge_frame_max_side)
         content_prompt = build_content_prompt(
             _text(items), sample.question_text, _gt_references([sample.answer1, sample.answer2])
         )
-        try:
-            content = judge_result(
-                lambda **kw: judge.content(
-                    content_prompt, video_path, frames=content_frames, mode=judge_video_mode, **kw
-                ),
-                ("content_score",),
-            )
-        except Exception as exc:
-            # A long clip can overflow the judge model's context window when the
-            # whole video is passed through (video_url mode): the judge answers
-            # HTTP 400 "Input length (83158) exceeds model's maximum context
-            # length (65536)" (#9089).  Degrade that single content call to the
-            # frame-sample path instead of failing the whole run.
-            if judge_video_mode != "video_url" or not _is_judge_context_length_error(exc):
-                raise
-            logger.warning(
-                "Judge rejected the full video for %s (context length exceeded); "
-                "retrying the content prompt in frame-sample mode",
-                sample.id,
-            )
+        if judge_video_mode == "frame-sample":
             content_frames = _extract_frames(video_path, _content_frame_times(duration), max_side=judge_frame_max_side)
-            if not content_frames:
-                # Nothing to fall back to: keep the original judge error.
-                raise
-            content = judge_result(
-                lambda **kw: judge.content(
-                    content_prompt, video_path, frames=content_frames, mode="frame-sample", **kw
+            content = judge_frames_result(
+                lambda selected, **kw: judge.content(
+                    content_prompt, video_path, frames=selected, mode=judge_video_mode, **kw
                 ),
+                content_frames,
                 ("content_score",),
             )
-            content["judge_input_fallback"] = "frame-sample"
-        if content_frames is not None:
-            content["frame_count"] = len(content_frames)
+        else:
+            try:
+                content = judge_result(
+                    lambda **kw: judge.content(content_prompt, video_path, frames=None, mode=judge_video_mode, **kw),
+                    ("content_score",),
+                )
+            except Exception as exc:
+                # Preserve upstream video_url recovery. Frame reduction remains
+                # separately opt-in, including frames chosen by this fallback.
+                if judge_video_mode != "video_url" or not _is_judge_context_length_error(exc):
+                    raise
+                logger.warning(
+                    "Judge rejected the full video for %s (context length exceeded); "
+                    "retrying the content prompt in frame-sample mode",
+                    sample.id,
+                )
+                content_frames = _extract_frames(
+                    video_path, _content_frame_times(duration), max_side=judge_frame_max_side
+                )
+                if not content_frames:
+                    raise
+                content = judge_frames_result(
+                    lambda selected, **kw: judge.content(
+                        content_prompt, video_path, frames=selected, mode="frame-sample", **kw
+                    ),
+                    content_frames,
+                    ("content_score",),
+                )
+                content["judge_input_fallback"] = "frame-sample"
         result.update(
             {
                 "temporal": {"sentences": temporal_rows, "summary": summarize_temporal_results(temporal_rows)},
@@ -302,14 +427,7 @@ def _is_judge_context_length_error(exc: BaseException) -> bool:
     attached, e.g. HTTP 400
     ``Input length (83158) exceeds model's maximum context length (65536)``.
     """
-    response = getattr(exc, "response", None)
-    if getattr(response, "status_code", None) != 400:
-        return False
-    text = str(getattr(response, "text", "") or "").lower()
-    if "context length" in text:
-        return True
-    # Other OpenAI-compatible judges phrase the same rejection differently.
-    return "input length" in text and "exceed" in text
+    return isinstance(exc, requests.HTTPError) and _is_prompt_too_long_error(exc)
 
 
 def _extract_frames(path: str | Path, timestamps: list[float], *, max_side: int | None = None) -> list[bytes]:
@@ -330,7 +448,7 @@ def _content_frame_times(duration: float) -> list[float]:
 
     The count is not capped. The ``video_url`` overflow fallback sends this
     whole list, so a long clip can exceed the judge context again. That second
-    error is not caught and fails the sample.
+    error fails the sample unless opt-in frame reduction can recover it.
     """
     if duration <= 0:
         return []
@@ -420,6 +538,12 @@ def summarize_scores(score_root: str | Path) -> dict[str, Any]:
             f"{score_root} mixes judge_frame_max_side values {sorted(frame_max_sides, key=str)}; "
             "rerun evaluate for all scored RTD samples with --overwrite and one value"
         )
+    policies = {row.get("judge_frame_overflow", "error") for row in rtd_rows}
+    if len(policies) > 1:
+        raise ValueError(
+            f"{score_root} mixes judge_frame_overflow policies {sorted(policies)}; "
+            "rerun evaluate for all scored RTD samples with --overwrite and one policy"
+        )
     rtd_temporal = [
         row["temporal"]["summary"] | {"content_score": row.get("content", {}).get("content_score", 0.0)}
         for row in rtd_rows
@@ -437,6 +561,14 @@ def summarize_scores(score_root: str | Path) -> dict[str, Any]:
                 }
             )
         result["rtd"] = {
+            "judge_frame_overflow_policies": sorted(policies),
+            "frame_reduction_samples": sum(
+                bool(
+                    row.get("content", {}).get("frame_reduction_retries", 0)
+                    or any(item.get("frame_reduction_retries", 0) for item in row["temporal"].get("sentences", []))
+                )
+                for row in rtd_rows
+            ),
             "mean_content_score": sum(item["content_score"] for item in rtd_temporal) / len(rtd_temporal),
             "mean_avg_temporal_score": sum(item["avg_temporal_score"] for item in rtd_temporal) / len(rtd_temporal),
             "by_task": {

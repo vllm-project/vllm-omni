@@ -365,6 +365,17 @@ samples with `--overwrite`. For scoring through `vllm bench serve`, pass
 `--duplex-eval-judge-frame-max-side` as described in the
 [serving benchmark guide](../../../docs/cli/bench/serve.md#omni-duplexeval-realtime-benchmark).
 
+For standalone `evaluate`, `--judge-frame-overflow error` (default) propagates
+an explicit context overflow after any existing video-to-frame fallback.
+Opt-in `--judge-frame-overflow reduce` instead retries an overflowing image-frame
+request with roughly half the original timeline's selected frames, retaining
+the resolution cap and continuing until success or a single-frame failure.
+This does not estimate token usage, guarantee success, or preserve evaluation
+scores: omitted frames can remove decisive evidence. Non-overflow errors
+are not retried by this policy. Use a fresh score root or overwrite all RTD
+scores when changing the policy; old scores without policy metadata are
+treated as `error`. The serving benchmark keeps `error`.
+
 ## Related examples
 
 - [Offline MiniCPM-o inference](../../offline_inference/minicpmo/)

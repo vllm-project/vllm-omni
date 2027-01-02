@@ -896,7 +896,12 @@ The standalone `evaluate` command uses `--judge-frame-max-side` for the same
 setting. `summarize` reports the RTD cap and rejects scores that mix RTD caps.
 An RTD score without a recorded cap counts as source resolution. To change
 the cap, use a fresh `--score-root` or rescore all previously scored RTD samples
-in that root with `--overwrite`.
+in that root with `--overwrite`. The standalone `evaluate` command can
+also opt into `--judge-frame-overflow reduce` to retry explicit image-frame
+context overflow with fewer frames (default `error`). Reduced frames can
+change scores. Use a separate score root or overwrite all RTD scores;
+cache reuse and summaries reject conflicting overflow policies. The serving
+benchmark keeps `error`.
 
 Standalone `generate` saves the full drain timeout trace in the sample's
 `<id>.meta.json` under `diagnostics.drain_timeout_state`. It skips an existing
