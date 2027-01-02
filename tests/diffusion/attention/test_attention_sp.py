@@ -37,6 +37,7 @@ do not exercise the full model-registry pipeline.
 import os
 import pickle
 import tempfile
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -1520,6 +1521,111 @@ def _packed_fa_worker(
             pickle.dump(out.detach().cpu().float().numpy(), f)
 
     destroy_distributed_env()
+
+
+@torch.inference_mode()
+def _ulysses_decode_worker(rank: int, init_method: str, backend: str) -> None:
+    from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import _RUNNERS
+    from vllm_omni.diffusion.distributed import a2a_permute
+    from vllm_omni.diffusion.distributed.ulysses_transport import copy_engine_unsupported_reason
+
+    device = torch.device("cuda", rank)
+    current_omni_platform.set_device(device)
+    init_distributed_environment(world_size=2, rank=rank, local_rank=rank, distributed_init_method=init_method)
+    initialize_model_parallel(data_parallel_size=1, sequence_parallel_size=2, ulysses_degree=2)
+    try:
+        group = parallel_state.get_sp_group().ulysses_group
+        supported = copy_engine_unsupported_reason(group, 2) is None
+        torch.manual_seed(11132 + rank)
+        for dtype in (torch.bfloat16, torch.float16):
+            config = OmniDiffusionConfig.from_kwargs(
+                dtype=dtype,
+                parallel_config=DiffusionParallelConfig(
+                    ulysses_degree=2, sequence_parallel_size=2, ulysses_overlap_chunks=2, ulysses_a2a_backend=backend
+                ),
+                diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+                enforce_eager=True,
+            )
+            with set_forward_context(omni_diffusion_config=config), set_current_diffusion_config(config):
+                prefix_rng = torch.Generator(device=device).manual_seed(42)
+                for kv_len, kv_heads, prefix in [(64, 8, 16), (81, 8, 0), (51, 4, 9), (64, 8, 16)]:
+                    attn = Attention(
+                        num_heads=8, num_kv_heads=kv_heads, head_size=64, softmax_scale=0.125, causal=False
+                    )
+                    strategy = attn.parallel_strategy
+                    assert isinstance(strategy, UlyssesParallelAttention)
+                    chunks = strategy.ce_overlap_chunks
+                    assert chunks == (2 if supported else 0)
+                    q = torch.randn(1, 64, 8, 64, device=device, dtype=dtype)
+                    k, v = torch.randn(1, kv_len, 2 * kv_heads, 64, device=device, dtype=dtype).chunk(2, dim=2)
+                    metadata = AttentionMetadata()
+                    if prefix:
+                        cached = torch.randn(
+                            1, prefix, 2 * kv_heads, 64, device=device, dtype=dtype, generator=prefix_rng
+                        )
+                        pk, pv = cached.chunk(2, dim=2)
+                        metadata = AttentionMetadata(joint_query=q[:, :0], joint_key=pk, joint_value=pv)
+                    strategy.ce_overlap_chunks = 0
+                    expected = attn(q, k, v, replace(metadata))
+                    strategy.ce_overlap_chunks = chunks
+                    first = attn(q, k, v, metadata if supported else replace(metadata))
+                    torch.testing.assert_close(first, expected, atol=0, rtol=0)
+                    if supported:
+                        runner = _RUNNERS[(group.group_name, device)]
+                        epoch = runner.epoch
+                    actual = attn(q, k, v, metadata)
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                    if supported:
+                        assert runner.epoch == epoch + 1
+                    else:
+                        assert not _RUNNERS
+
+                if supported:
+                    _check_saturated_ulysses_warmup(device, dtype)
+    finally:
+        a2a_permute.clear_a2a_permute_workspaces()
+        destroy_distributed_env()
+
+
+def _check_saturated_ulysses_warmup(device: torch.device, dtype: torch.dtype) -> None:
+    attn = Attention(num_heads=32, head_size=128, softmax_scale=128**-0.5, causal=False)
+    strategy = attn.parallel_strategy
+    assert isinstance(strategy, UlyssesParallelAttention)
+    q = torch.zeros(1, 128, 32, 128, dtype=dtype, device=device)
+    k, v = torch.zeros_like(q), torch.zeros_like(q)
+    pk = torch.zeros_like(k[:, :16])
+    pv = torch.zeros_like(pk)
+    q[:, ::2, :, 0], q[:, 1::2, :, 0] = 128, -128
+    pk[:, 0, :, 0], pk[:, 1, :, 0] = 128, -128
+    pv[:, 0], pv[:, 1] = 1, -1
+    metadata = AttentionMetadata(joint_query=q[:, :0], joint_key=pk, joint_value=pv)
+    warmup = attn(q, k, v, replace(metadata))
+    assert warmup[:, ::2].eq(1).all() and warmup[:, 1::2].eq(-1).all()
+    for x in (q, k, v):
+        x.normal_()
+    rng = torch.Generator(device=device).manual_seed(11132)
+    pk.normal_(generator=rng)
+    pv.normal_(generator=rng)
+    actual = attn(q, k, v, replace(metadata))
+    strategy.ce_overlap_chunks = 0
+    expected = attn(q, k, v, metadata)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("auto", marks=hardware_marks(res={"cuda": "L4"}, num_cards=2)),
+        pytest.param("copy_engine", marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=2)),
+    ],
+)
+def test_ulysses_decode_overlap_matches_standard_exchange(tmp_path, backend):
+    """Exercise the verified, steady-state runner on peer GPUs and the automatic NCCL fallback elsewhere."""
+    if not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() < 2:
+        pytest.skip("Requires two CUDA GPUs")
+    if backend == "copy_engine" and not all(torch.cuda.can_device_access_peer(i, 1 - i) for i in range(2)):
+        pytest.skip("The copy-engine backend requires bidirectional CUDA peer access")
+    torch.multiprocessing.spawn(_ulysses_decode_worker, args=(f"file://{tmp_path / 'decode'}", backend), nprocs=2)
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)

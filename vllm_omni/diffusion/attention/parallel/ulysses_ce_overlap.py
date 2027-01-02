@@ -88,13 +88,25 @@ class CEOverlapUlysses:
         return -(-4 * self.n * (chunks + 2) // _ALIGN) * _ALIGN
 
     def _configure(
-        self, seq_local: int, heads: int, head_dim: int, chunks: int, dtype: torch.dtype, kv_heads: int | None = None
+        self,
+        seq_local: int,
+        heads: int,
+        head_dim: int,
+        chunks: int,
+        dtype: torch.dtype,
+        kv_heads: int | None = None,
+        *,
+        kv_seq_local: int | None = None,
+        prefix_len: int = 0,
     ) -> None:
         kv_heads = heads if kv_heads is None else kv_heads
-        layout = (seq_local, heads, head_dim, chunks, dtype, kv_heads)
+        kv_seq_local = seq_local if kv_seq_local is None else kv_seq_local
+        layout = (seq_local, heads, head_dim, chunks, dtype, kv_heads, kv_seq_local, prefix_len)
         if layout == self.layout:
             return
         n, rank = self.n, self.rank
+        if min(seq_local, kv_seq_local, heads, head_dim) <= 0 or prefix_len < 0:
+            raise ValueError(f"Invalid overlap layout: {layout}")
         if chunks < 1 or heads % (n * chunks):
             raise ValueError(f"heads {heads} not divisible by world size {n} x chunks {chunks}")
         if kv_heads <= 0 or heads % kv_heads or kv_heads % n:
@@ -102,9 +114,11 @@ class CEOverlapUlysses:
         kv_chunks = min(chunks, kv_heads // n)
         if kv_heads % (n * kv_chunks) or chunks % kv_chunks:
             raise ValueError("Ulysses overlap chunks must align with KV head groups")
-        es = torch.empty((), dtype=dtype).element_size()
+        es = dtype.itemsize
         hc = heads // (n * chunks)
-        data_bytes = 2 * seq_local * (heads + kv_heads) * head_dim * es
+        q_bytes = seq_local * heads * head_dim * es
+        kv_bytes = (prefix_len + n * kv_seq_local) * (kv_heads // n) * head_dim * es
+        data_bytes = 2 * (q_bytes + kv_bytes)
         max_chunks = max(chunks, self.max_chunks)
         required = self._flag_bytes(max_chunks) + data_bytes
         if self.alloc is None or required > self.capacity or max_chunks > self.max_chunks:
@@ -114,27 +128,28 @@ class CEOverlapUlysses:
         alloc = self.alloc
         assert alloc is not None
         offset = self.data_off
-        self.head_counts = (heads, kv_heads, kv_heads)
         self.banks = []
         self.self_inputs = []
         views = []
-        for h, count in zip(self.head_counts, (chunks, kv_chunks, kv_chunks)):
+        kv_layout = (kv_seq_local, kv_heads, kv_chunks, prefix_len, kv_bytes)
+        for rows, h, count, prefix, bank_bytes in ((seq_local, heads, chunks, 0, q_bytes), kv_layout, kv_layout):
             width = h // (n * count)
-            bank_bytes = seq_local * h * head_dim * es
-            bank = alloc[offset : offset + bank_bytes].view(dtype).view(count, n, seq_local, width, head_dim)
-            self.banks.append((offset, width, chunks // count))
-            self.self_inputs.append(bank[:, rank])
-            views.append(bank.view(count, 1, n * seq_local, width, head_dim))
+            bank = alloc[offset : offset + bank_bytes].view(dtype).view(count, prefix + n * rows, width, head_dim)
+            start = prefix + rank * rows
+            local = bank[:, start : start + rows]
+            self.banks.append((local.data_ptr() - alloc.data_ptr(), local.stride(0) * es, chunks // count))
+            self.self_inputs.append(local)
+            views.append(bank.unsqueeze(1))
             offset += bank_bytes
         self.inputs = [
             (views[0][c], views[1][c * kv_chunks // chunks], views[2][c * kv_chunks // chunks]) for c in range(chunks)
         ]
+        if prefix_len:
+            self.self_inputs.extend(bank[:, 0, :prefix_len] for bank in views[1:])
+        self.input_shapes = [(1, x.size(1), n * x.size(0) * x.size(2), head_dim) for x in self.self_inputs]
         self.out_off = offset
-        self.output = (
-            alloc[self.out_off : self.out_off + seq_local * heads * head_dim * es]
-            .view(dtype)
-            .view(1, seq_local, heads, head_dim)
-        )
+        self.output = alloc[offset : offset + q_bytes].view(dtype).view(1, seq_local, heads, head_dim)
+        self.self_outputs = self.output.view(seq_local, n, chunks, hc, head_dim).select(1, rank).unbind(1)
         while len(self.ev_attn) < chunks:
             self.ev_attn.append(torch.cuda.Event())
         self.layout = layout
@@ -188,15 +203,25 @@ class CEOverlapUlysses:
         key: torch.Tensor,
         value: torch.Tensor,
         attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        *,
+        prefix_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """(1, s, H, D) local Q/K/V -> (1, s, H, D) attention output (a view into the workspace)."""
+        """Exchange local shards and return a reusable output with the query's shape."""
         n, rank, s, h, d, k, hc, es = self.n, self.rank, self.s, self.h, self.d, self.k, self.hc, self.es
-        for x, heads in zip((query, key, value), self.head_counts):
-            expected = (1, s, heads, d)
-            if tuple(x.shape) != expected or x.dtype != self.dtype or x.stride(-1) != 1 or x.stride(-2) != d:
+        inputs = (query, key, value) + (prefix_kv or ())
+        sources = []
+        for i, (x, expected) in enumerate(zip(inputs, self.input_shapes, strict=True)):
+            if x.shape != expected or x.dtype != self.dtype or x.device != self.device:
                 raise ValueError(
-                    f"expected {expected} {self.dtype} with dense heads, got {tuple(x.shape)} {x.stride()}"
+                    f"expected {expected} {self.dtype} on {self.device}, got {x.shape} {x.dtype} on {x.device}"
                 )
+            if i < len(self.banks):
+                row_elems = self.self_inputs[i].size(2) * d
+                pitch = x.stride(1)
+                if x.stride(-1) != 1 or x.stride(-2) != d or pitch < row_elems:
+                    raise ValueError(f"expected dense heads, got {x.shape} {x.stride()}")
+                sources.append((x.data_ptr(), pitch * es, row_elems * es, expected[1]))
+
         compute = torch.cuda.current_stream(self.device)
         self.epoch += 1
         width, hpr = hc * d * es, h // n
@@ -207,28 +232,25 @@ class CEOverlapUlysses:
         self.ev_inputs.record(compute)
 
         # Peer inputs: each peer's stream pushes this rank's rows of every chunk, then raises IN for that chunk.
-        sources = [(x.data_ptr(), x.stride(1) * es) for x in (query, key, value)]
         for p in self.peers:
             stream = self.t_in[p]
             stream.wait_event(self.ev_inputs)
             self._wait(stream, p, "ready")
             for c in range(k):
-                for (ptr, pitch), heads, (offset, group_heads, reuse) in zip(sources, self.head_counts, self.banks):
+                for (ptr, pitch, row_bytes, rows), (offset, step, reuse) in zip(sources, self.banks):
                     if c % reuse:
                         continue
                     part = c // reuse
-                    nbytes = group_heads * d * es
-                    head0 = p * (heads // n) + part * group_heads
-                    dst = self.peer_base[p] + offset + (part * n + rank) * s * nbytes
-                    self._copy(stream, dst, nbytes, ptr + head0 * d * es, pitch, nbytes, s)
+                    dst = self.peer_base[p] + offset + part * step
+                    src = ptr + (p * (k // reuse) + part) * row_bytes
+                    self._copy(stream, dst, row_bytes, src, pitch, row_bytes, rows)
                 self._signal(stream, p, "in", c)
             self.ev_in_done[p].record(stream)
 
         # Own input rows: one strided SM copy per tensor while the first peer chunk is in flight.
-        for dst, x in zip(self.self_inputs, (query, key, value)):
-            owned = x.shape[2] // n
-            rows = x[0, :, rank * owned : (rank + 1) * owned]
-            dst.copy_(rows.view(s, dst.shape[0], dst.shape[2], d).permute(1, 0, 2, 3))
+        for dst, x in zip(self.self_inputs, inputs):
+            local = x.view(x.size(1), n, dst.size(0), -1, d).select(1, rank)
+            dst.copy_(local.transpose(0, 1))
 
         for p in self.peers:
             self.t_out[p].wait_event(self.ev_inputs)
@@ -249,7 +271,7 @@ class CEOverlapUlysses:
                 stream.wait_event(self.ev_attn[c])
                 dst = self.peer_base[p] + self.out_off + col0 * d * es
                 self._copy(stream, dst, h * d * es, out.data_ptr() + p * s * width, width, width, s)
-            self.output[0, :, col0 : col0 + hc].copy_(out[0, rank * s : (rank + 1) * s])
+            self.self_outputs[c].copy_(out[0, rank * s : (rank + 1) * s])
         for p in self.peers:
             self._signal(self.t_out[p], p, "out")
             self.ev_out_done[p].record(self.t_out[p])
@@ -278,13 +300,18 @@ def run_ulysses_ce_overlap(
     *,
     chunks: int,
     chunk_sizes: tuple[int, ...] | None = None,
+    prefix_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Overlap QKV exchange with attn_fn and return the runner's reusable output.
 
-    CUDA workspace growth is collective across ranks. Explicit chunk_sizes
+    CUDA workspace growth is collective across ranks. Each KV group is
+    exchanged once, even when multiple query chunks share it. A replicated
+    prefix occupies the first KV rows and stays local. Explicit chunk_sizes
     select the ordered NPU layout and raise ValueError on other devices.
     """
     if query.device.type == "npu":
+        if prefix_kv is not None:
+            raise ValueError("prefix_kv requires CUDA copy-engine overlap")
         # Ascend has no copy engines, so the same pipeline is built from asynchronous HCCL collectives.
         from vllm_omni.diffusion.attention.parallel.ulysses_overlap_npu import run_ulysses_overlap_npu
 
@@ -296,8 +323,36 @@ def run_ulysses_ce_overlap(
     runner = _RUNNERS.get(cache_key)
     if runner is None:
         runner = _RUNNERS[cache_key] = CEOverlapUlysses(pg, device=query.device)
-    runner._configure(s, h, d, chunks, query.dtype, kv_heads=key.size(2))
-    return runner.run(query, key, value, attn_fn)
+    runner._configure(
+        s,
+        h,
+        d,
+        chunks,
+        query.dtype,
+        kv_seq_local=key.size(1),
+        kv_heads=key.size(2),
+        prefix_len=prefix_kv[0].size(1) if prefix_kv is not None else 0,
+    )
+    return runner.run(query, key, value, attn_fn, prefix_kv=prefix_kv)
+
+
+def verify_ulysses_ce_kernel(
+    pg: dist.ProcessGroup,
+    device: torch.device,
+    attn_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+) -> bool:
+    """Reuse the completed exchange's input region for a probe independent of the warmup data."""
+    runner = _RUNNERS[(pg.group_name, device)]
+    assert runner.alloc is not None
+    scratch = runner.alloc[runner.data_off : runner.out_off].view(runner.dtype)
+    scratch.normal_(generator=torch.Generator(device=device).manual_seed(0))
+    chunk = runner.inputs[0]
+    sizes = [x.numel() * (runner.k // reuse) for x, (_, _, reuse) in zip(chunk, runner.banks)]
+    parts = scratch.split(sizes)
+    inputs = [part.view(1, x.size(1), -1, x.size(3)) for part, x in zip(parts, chunk)]
+    full = attn_fn(*inputs)
+    partial = attn_fn(*(x[:, :, : part.size(2)].contiguous() for x, part in zip(inputs, chunk)))
+    return torch.equal(full[:, :, : chunk[0].size(2)], partial)
 
 
 def clear_ulysses_ce_overlap_runners() -> None:

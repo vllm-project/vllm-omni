@@ -66,6 +66,35 @@ The NPU attention factory rejects Ulysses × AllGather-KV when this option is
 enabled: its Ulysses subgroup cannot use the runtime's WORLD-wide barriers.
 The same topology remains available through the standard communication path.
 
+### CUDA copy-engine overlap
+
+Strict Ulysses splits the heads assigned to each rank into equal chunks.
+For local sequence lengths `Sq` and `Skv`, group size `N` and replicated
+prefix length `P`, each chunk stores `N * Sq` query rows and `P + N * Skv`
+rows each for K and V. Peers write only their own sequence shards, in rank
+order. The receiver fills the first `P` rows from its local prefix, slicing
+the same KV heads as the exchange. Each query group stays with its KV head.
+The reverse exchange returns only query rows. The shared CUDA runner also
+supports MAGI-2 layouts with fewer KV heads than query chunks per rank.
+Consecutive chunks reuse each KV group, so each shard is sent once.
+
+A new query shape, KV shape, prefix length or softmax scale triggers a
+comparison against the standard exchange. The first call returns the
+reference result. Constant and saturated inputs can hide rounding differences
+between kernels. For the new layouts, a match triggers a second, local check
+with a private random generator that leaves the model RNG unchanged. This
+compares a dense head chunk with the corresponding slice of a full-head
+attention call at the exchanged shapes. The probe reuses the input area
+after all transfers finish and needs no peer copies. All ranks vote once.
+A mismatch in either check keeps the standard path.
+
+For unequal Q/KV shapes and cached prefixes, dispatch checks the active
+backend at each denoising step. SDPA, cuDNN, FlashAttention (including Hub),
+unquantized FlashInfer and unquantized TRT-LLM can use these layouts.
+FlashInfer FP8 V scales depend on the maximum over all heads in a call.
+Splitting heads can change those scales on later inputs even when the first
+comparison matched, so FP8 V stays on the standard path.
+
 ### NPU chunked HCCL overlap
 
 `--ulysses-overlap-chunks N` splits the rank-local heads into `N` groups and

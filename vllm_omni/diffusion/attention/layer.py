@@ -508,6 +508,66 @@ def _stream_capture_active(device_type: str) -> bool:
         return False
 
 
+def _supports_ce_kv_backend(impl: AttentionImpl | nn.Module, backend: type[AttentionBackend] | None) -> bool:
+    """Only split dense heads without input-dependent quantization across chunks."""
+    if backend is None:
+        return False
+    name = backend.get_name()
+    if name == "FLASHINFER_ATTN":
+        return getattr(impl, "dtype_vo", None) in (None, torch.float16, torch.bfloat16)
+    if name == "TRTLLM_ATTN":
+        return not getattr(getattr(impl, "quant", None), "enabled", True)
+    return name in {"SDPA", "CUDNN_ATTN", "FLASH_ATTN", "FLASH_ATTN_HUB", "FLASH_ATTN_3_HUB"}
+
+
+def _supports_ce_kv_layout(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    metadata: AttentionMetadata | None,
+    groups: int,
+) -> bool:
+    """Accept dense shards with whole KV head groups and optionally a replicated, query-free prefix."""
+    if (
+        key.size(0) != 1
+        or key.size(3) != query.size(3)
+        or key.device != query.device
+        or value.device != query.device
+        or min(query.shape[1:]) <= 0
+        or min(key.shape[1:]) <= 0
+        or any(x.stride(1) < x.size(2) * x.size(3) for x in (query, key, value))
+        or key.size(2) % groups
+        or query.size(2) % key.size(2)
+    ):
+        return False
+    if metadata is None:
+        return True
+    if (
+        metadata.extra.keys() - {"kv_cache_dtype"}
+        or metadata.query_ranges is not None
+        or metadata.video_layout is not None
+        or metadata.packed_padding is not None
+        or metadata.ulysses_suffix_padding
+        or metadata.joint_sharded
+        or metadata.joint_valid_len
+    ):
+        return False
+    jq, jk, jv = metadata.joint_query, metadata.joint_key, metadata.joint_value
+    if jq is None and jk is None and jv is None:
+        return True
+    return (
+        metadata.joint_strategy == "front"
+        and jq is not None
+        and jk is not None
+        and jv is not None
+        and jq.shape == (1, 0, *query.shape[2:])
+        and jk.ndim == 4
+        and jk.size(1) > 0
+        and jk.shape == jv.shape == (1, jk.size(1), *key.shape[2:])
+        and all(x.dtype == query.dtype and x.device == query.device for x in (jq, jk, jv))
+    )
+
+
 class Attention(nn.Module):
     attention_execution = DEFAULT_ATTENTION_EXECUTION
 
@@ -1453,7 +1513,7 @@ class Attention(nn.Module):
             return 0
         if get_ulysses_mode(default="strict") != "strict":
             return 0
-        if query.dim() != 4 or key.shape != query.shape or value.shape != query.shape:
+        if query.dim() != 4 or key.dim() != 4 or value.shape != key.shape:
             return 0
         groups = sp_group.ulysses_world_size * chunks
         partitions = attn_metadata.extra.get("qkv_head_partitions", 1) if attn_metadata is not None else 1
@@ -1504,8 +1564,6 @@ class Attention(nn.Module):
             return 0
         if attn_metadata is not None and (
             attn_metadata.attn_mask is not None
-            or attn_metadata.joint_query is not None
-            or attn_metadata.joint_key is not None
             or attn_metadata.joint_attn_mask is not None
             or attn_metadata.cross_query_mask is not None
             or attn_metadata.full_attn_spans is not None
@@ -1514,6 +1572,23 @@ class Attention(nn.Module):
             or REFERENCE_ISOLATION in attn_metadata.extra
         ):
             return 0
+        has_joint = attn_metadata is not None and (
+            attn_metadata.joint_query is not None
+            or attn_metadata.joint_key is not None
+            or attn_metadata.joint_value is not None
+        )
+        if key.shape != query.shape or has_joint:
+            if (
+                not query.is_cuda
+                or query.dtype not in (torch.float16, torch.bfloat16)
+                or self.causal
+                or self._effective_kv_cache_dtype() not in (None, "float")
+                or not _supports_ce_kv_layout(query, key, value, attn_metadata, groups)
+            ):
+                return 0
+            impl, backend, _ = self.effective_attention()
+            if not _supports_ce_kv_backend(impl, backend):
+                return 0
         return chunks
 
     @torch.compiler.disable
@@ -1524,18 +1599,25 @@ class Attention(nn.Module):
 
         Chunking heads is exact only where each head's attention output does not depend on how many heads one call
         covers, which can change with the kernel and the shape. So the first call for each (kernel, shape) runs both
-        paths on every rank and keeps the overlap only if every rank is bit-identical.
+        paths on every rank and keeps the overlap only if every rank is bit-identical. The reference
+        head-slices joint tensors in place, so it needs its own metadata for a replicated prefix.
         """
-        from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import VERDICTS
+        from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import VERDICTS, verify_ulysses_ce_kernel
 
         impl = self.effective_attention()[0]
+        prefix_len = (
+            attn_metadata.joint_key.size(1) if attn_metadata is not None and attn_metadata.joint_key is not None else 0
+        )
         verdict_key = (
             getattr(strategy._ulysses_pg, "group_name", None),
             type(impl).__qualname__,
             getattr(impl, "flashinfer_backend", None),
+            getattr(impl, "softmax_scale", None),
             getattr(impl, "dtype_qk", None),
             getattr(impl, "dtype_vo", None),
             tuple(query.shape),
+            tuple(key.shape),
+            prefix_len,
             query.dtype,
             chunks,
             getattr(strategy, "ce_overlap_chunk_sizes", None),
@@ -1547,12 +1629,22 @@ class Attention(nn.Module):
             return self._forward_ulysses_ce_overlap(strategy, query, key, value, attn_metadata, chunks)
         try:
             overlapped = self._forward_ulysses_ce_overlap(strategy, query, key, value, attn_metadata, chunks)
-            overlapped = overlapped.clone()  # the runner reuses its output buffer
             VERDICTS[verdict_key] = False  # the reference below takes the standard exchange
+            if prefix_len:
+                attn_metadata = replace(attn_metadata)
             reference = self._forward_impl(query, key, value, attn_metadata)
-            same = torch.tensor([int(torch.equal(overlapped, reference))], dtype=torch.int32, device=query.device)
-            torch.distributed.all_reduce(same, op=torch.distributed.ReduceOp.MIN, group=strategy._ulysses_pg)
-            VERDICTS[verdict_key] = bool(same.item())
+            same = torch.equal(overlapped, reference)
+            del overlapped
+            if same and (prefix_len or key.shape != query.shape):
+                metadata = self._with_kv_cache_dtype(None)
+                same = verify_ulysses_ce_kernel(
+                    strategy._ulysses_pg,
+                    query.device,
+                    lambda q, k, v: self._run_local_attention(q, k, v, metadata),
+                )
+            vote = torch.tensor([int(same)], dtype=torch.int32, device=query.device)
+            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=strategy._ulysses_pg)
+            VERDICTS[verdict_key] = bool(vote.item())
         except BaseException:
             # Leave no verdict behind, so every rank verifies this shape again on the next call.
             VERDICTS.pop(verdict_key, None)
@@ -1578,12 +1670,17 @@ class Attention(nn.Module):
         from vllm_omni.diffusion.attention.parallel.ulysses_ce_overlap import run_ulysses_ce_overlap
 
         attn_metadata = self._with_kv_cache_dtype(attn_metadata)
+        prefix_kv = None
+        if attn_metadata is not None and attn_metadata.joint_key is not None:
+            assert attn_metadata.joint_value is not None
+            prefix_kv = (attn_metadata.joint_key, attn_metadata.joint_value)
         output = run_ulysses_ce_overlap(
             strategy._ulysses_pg,
             query,
             key,
             value,
             lambda q, k, v: self._run_local_attention(q, k, v, attn_metadata),
+            prefix_kv=prefix_kv,
             chunks=chunks,
             chunk_sizes=getattr(strategy, "ce_overlap_chunk_sizes", None),
         )
