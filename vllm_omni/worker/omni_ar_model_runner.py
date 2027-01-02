@@ -158,6 +158,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         self._async_mm_snapshot_pending = [False] * 4
         self._async_mm_snapshot_cursor = 0
         self._last_multimodal_snapshot_slot: int | None = None
+        self._maybe_eager_init_kv_transfer_manager()
 
     def _dummy_run(self, num_tokens: int, *args: Any, **kwargs: Any) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         # Upstream autotuning uses the batch token budget even when one dummy
@@ -188,10 +189,33 @@ class OmniARModelRunner(OmniGPUModelRunner):
                 "MRv2 AR speculative decoding requires a rejection sampler; check the model's custom sampler"
             )
 
+    def _should_eager_init_kv_sender(self) -> bool:
+        """Whether KV sending is configured and must initialize before memory profiling."""
+        omni_kv = getattr(getattr(self, "model_config", None), "omni_kv_config", None)
+        if not isinstance(omni_kv, dict) or not bool(omni_kv.get("need_send_cache", False)):
+            return False
+        connector_cfg = omni_kv.get("connector_config")
+        return isinstance(connector_cfg, dict) and bool(connector_cfg)
+
+    def _maybe_eager_init_kv_transfer_manager(self) -> None:
+        """Eagerly create and verify the KV sender connector before KV budget profiling."""
+        if not self._should_eager_init_kv_sender():
+            return
+        mgr = self._ensure_kv_transfer_manager()
+        mgr.ensure_connector_ready()
+
     def _ensure_kv_transfer_manager(self) -> OmniKVTransferManager:
         if self.kv_transfer_manager is None:
             self.kv_transfer_manager = OmniKVTransferManager.from_vllm_config(self.vllm_config, self.model_config)
         return self.kv_transfer_manager
+
+    def shutdown(self) -> None:
+        try:
+            mgr = getattr(self, "kv_transfer_manager", None)
+            if mgr is not None:
+                mgr.close()
+        finally:
+            super().shutdown()
 
     # ------------------------------------------------------------------
     # execute_model: KV transfer pre-hook + delegate to super

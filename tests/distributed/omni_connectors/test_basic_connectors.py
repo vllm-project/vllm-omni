@@ -271,8 +271,34 @@ def test_mooncake_get_counts_zmq_timeout_separately(mocker: MockerFixture):
     connector._request_transfer = mocker.Mock(side_effect=mooncake_module.zmq.Again())
 
     assert connector.get("s0", "s1", "req") is None
-    assert connector._metrics == {"errors": 0, "timeouts": 1}
-    recv_buffer.release.assert_called_once()
+    assert connector._metrics == {"errors": 0, "timeouts": 1, "base_rx_quarantined": 1}
+    recv_buffer.release.assert_not_called()
+    connector._closed = True
+
+
+def test_mooncake_get_releases_only_on_trans_rejected_and_quarantines_on_error(mocker: MockerFixture):
+    import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
+
+    connector = object.__new__(mooncake_module.MooncakeTransferEngineConnector)
+    connector._closed = False
+    connector._metrics = {"errors": 0, "timeouts": 0, "base_rx_quarantined": 0}
+    connector._resolve_metadata = mocker.Mock(
+        return_value={"source_host": "127.0.0.1", "source_port": 1234, "data_size": 8}
+    )
+
+    rejected_buf = mocker.Mock()
+    connector._alloc_recv_buffer = mocker.Mock(return_value=(rejected_buf, 1000))
+    connector._request_transfer = mocker.Mock(return_value=mooncake_module.TRANS_REJECTED)
+    assert connector.get("s0", "s1", "req_rejected") is None
+    rejected_buf.release.assert_called_once_with(immediate=True)
+    assert connector._metrics == {"errors": 1, "timeouts": 0, "base_rx_quarantined": 0}
+
+    error_buf = mocker.Mock()
+    connector._alloc_recv_buffer = mocker.Mock(return_value=(error_buf, 2000))
+    connector._request_transfer = mocker.Mock(return_value=mooncake_module.TRANS_ERROR)
+    assert connector.get("s0", "s1", "req_error") is None
+    error_buf.release.assert_not_called()
+    assert connector._metrics == {"errors": 2, "timeouts": 0, "base_rx_quarantined": 1}
     connector._closed = True
 
 

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "rust-omni",
+    "rust-native",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"
