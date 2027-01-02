@@ -19,6 +19,8 @@ import msgspec
 import torch
 import zmq
 
+from vllm_omni.data_entry_keys import OmniPayloadStruct, to_dict
+
 from ..utils.logging import get_connector_logger
 from .base import OmniConnectorBase, PermanentTransferError
 
@@ -1109,7 +1111,9 @@ class NixlConnector(OmniConnectorBase):
                 index = len(tensors)
                 tensors.append(value)
                 return {_TENSOR_MARKER: index}
-            if isinstance(value, msgspec.Struct):
+            if isinstance(value, OmniPayloadStruct):
+                value = to_dict(value)
+            elif isinstance(value, msgspec.Struct):
                 value = msgspec.structs.asdict(value)
             if isinstance(value, dict):
                 return {key: visit(item) for key, item in value.items()}
