@@ -58,7 +58,7 @@ vllm serve <model> --omni \
   --fastvideo-vsa-topk 64
 ```
 
-FastH3 V2 and Omni pin their sparsity policy in the checkpoint. For those
+FastH3 V2 and Omni supply their default sparsity policy in the checkpoint. For those
 releases, omit `--fastvideo-vsa-topk` and follow the
 [FastH3 recipes](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/README.md).
 
@@ -101,12 +101,35 @@ stages:
 
 ### FastH3 on Ascend
 
-With `FASTVIDEO_VSA` selected, set these environment variables before starting
-the server to choose how FastH3 video attention runs.
+FastH3 V2 and Omni require `FASTVIDEO_VSA` for DiT attention. Both checkpoints
+reject `RAINFUSION_ATTN`, even when you want to run BSA.
+
+To run MindIE SD VSA with the trained gate, set `block_sparse` as shown below.
+For `FASTVIDEO_VSA`, the only supported `block_sparse.sparse_type` is `vsa`.
+JSON objects and Python dictionaries default to this value. For a typed Python configuration, use
+`AttentionSpec(backend="FASTVIDEO_VSA", block_sparse=BlockSparseSpec(sparse_type="vsa"))`.
+Bare `BlockSparseSpec()` defaults to RainFusion's `rf_v2` and is rejected by `FASTVIDEO_VSA`.
+Leave `block_sparse.image_sparsity` at zero. Only RainFusion supports nonzero values.
+
+```bash
+--diffusion-attention-config '{"default":{"backend":"FASTVIDEO_VSA","block_sparse":{"sparsity":0.8,"precision":"mix","start_step":1,"end_step":2}}}'
+```
+
+On an eight-step run, this uses VSA on steps 1–5 (zero-based). The first step,
+the last two steps and layers in `skip_layers` use FlashAttention. Omit
+`sparsity` to use the checkpoint value. Sparse attention `precision` defaults
+to `mix` and also accepts `bf16` or `fp16`.
+
+Video DiTs without a trained compression gate, including native MiniMax-H3
+without a VSA adapter, use dense SDPA on steps that would otherwise use VSA.
+
+To run BSA or dense attention, keep `FASTVIDEO_VSA`, omit `block_sparse`, and
+use the startup settings below. An explicit `block_sparse` overrides all four
+environment variables described here.
 
 | Mode | Startup environment |
 | --- | --- |
-| Default NPU attention (SDPA) | Leave both variables unset. |
+| Default NPU attention (SDPA) | Leave all four variables unset. |
 | MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
 | VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
 | BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |
@@ -173,16 +196,18 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
-the `fastvideo-kernel` package and currently supports non-causal self-attention
-with equal query and key/value sequence lengths. Unsupported shapes, masks,
-dtypes, sequence-parallel execution, or kernel failures fall back to
-`TORCH_SDPA` and emit a warning with the reason. On the Wan route, an active
-sequence-parallel context is one of those fallbacks; the H3 route supports pure
-Ulysses and rejects ring or all-gather sequence parallelism at startup.
-H3 accelerator faults propagate instead of attempting dense recovery.
-FastH3 V2 and Omni also propagate layout and kernel errors: these checkpoints
-require their trained sparse policy and do not fall back to dense attention.
+Select `FASTVIDEO_VSA` explicitly on CUDA or XPU. On [Ascend](#fasth3-on-ascend), FastH3 V2
+and Omni use MindIE SD for VSA. With `block_sparse`, FlashAttention handles
+steps and layers excluded by the schedule.
+
+The FastVideo CUDA kernel requires the `fastvideo-kernel` package and supports
+non-causal self-attention with equal query and key/value sequence lengths.
+On the Wan route, unsupported shapes, masks, dtypes, active sequence parallelism
+or kernel failures trigger a warning and a fallback to `TORCH_SDPA`.
+
+The H3 route supports pure Ulysses and rejects ring or all-gather sequence
+parallelism at startup. H3 propagates accelerator faults. FastH3 V2 and Omni
+also propagate layout and kernel errors without retrying with dense attention.
 
 On the Wan route, check the startup and first-forward logs:
 
@@ -196,9 +221,9 @@ For H3, check `FastH3 adapter active` at startup and
 `FASTVIDEO_VSA H3 routing` during DiT execution, as described in the
 [model recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/FastH3.md#vsa-adapter-variants).
 
-The Wan route requires CUDA tensors in FP16 or BF16, 256-token blocks,
-standard `head_size**-0.5` scaling, equal Q/K/V head counts, no attention mask,
-and no active sequence-parallel context. The MiniMax-H3 route uses 64-token
+The Wan route requires CUDA tensors in FP16 or BF16 (or BF16 XPU tensors through
+the `xpu` provider), 256-token blocks, standard `head_size**-0.5` scaling, equal
+Q/K/V head counts, no attention mask, and no active sequence-parallel context. The MiniMax-H3 route uses 64-token
 `(4, 4, 4)` blocks and supports pure Ulysses. NPU paths do not execute the
 FastVideo VSA CUDA kernel. FastH3 Omni uses `(4, 4, 8)` logical blocks instead;
 see its recipe for the separate tile128 provider requirements.
@@ -226,6 +251,19 @@ edge blocks are normal; ARK's per-K-block valid lengths
 softmax. Startup fails with an actionable error when the installed ARK build
 cannot mask those tails, because the padded keys would otherwise change the
 attention weights.
+
+Wan resolves to the `xpu` provider on XPU: tile256 block-sparse routing has no
+other provider, so the FastVideo selection is redirected. Wan's 256-token VSA tiles map
+directly onto ARK's native 256-query-block geometry, so each selected 256-token
+key tile is issued as four 64-token key blocks inside one attention reduction.
+Unlike the H3 route this does not need Q256 multirow support, and the backend
+does not fall back to dense SDPA when top-k selects a strict subset: an ARK
+execution fault propagates. On one Arc Pro B70 at sequence length 32768 with
+40 heads, keeping 16 of 512 key blocks, measured latency was 8.9 ms against
+252.9 ms for dense SDPA. Provider resolution requires per-K-block valid
+lengths, so Wan's partial edge tiles are masked exactly like H3's: padded tail
+tokens never enter the softmax, and an ARK build without `k_block_valid` fails
+on the first attention forward instead of silently biasing the result.
 
 ## Automatic provider selection
 

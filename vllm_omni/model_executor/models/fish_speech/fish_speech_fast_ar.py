@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Fast AR (audio_decoder) for Fish Speech S2 Pro.
 
 4-layer transformer that predicts residual codebook codes (1..num_codebooks-1)
@@ -17,6 +20,7 @@ Optimisations:
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -36,10 +40,33 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.model_executor.models.utils import is_pp_missing_parameter
+from vllm.triton_utils import HAS_TRITON
+
+from vllm_omni.model_executor.models.common.qwen3_config import stage_options
+from vllm_omni.platforms import current_omni_platform
 
 from .configuration_fish_speech import FishSpeechFastARConfig, FishSpeechSlowARConfig
 
+if TYPE_CHECKING:
+    from .fused_fast_ar import FusedFastAR
+
 logger = init_logger(__name__)
+
+
+def _is_nvidia_gpu(device: torch.device) -> bool:
+    return current_omni_platform.is_cuda() and device.type == "cuda"
+
+
+def _fused_fast_ar_requested(vllm_config: VllmConfig) -> bool:
+    """Read ``fish_speech_fused_fast_ar`` from the stage's connector ``extra`` or ``additional_config``."""
+    options = stage_options(
+        getattr(vllm_config.model_config, "stage_connector_config", None),
+        getattr(vllm_config, "additional_config", None),
+    )
+    value = options.get("fish_speech_fused_fast_ar", False)
+    if not isinstance(value, bool):
+        raise ValueError(f"fish_speech_fused_fast_ar must be true or false, got {value!r}")
+    return value
 
 
 # ===================================================================
@@ -348,6 +375,9 @@ class FishSpeechFastAR(nn.Module):
       4. Inline sampling.
     """
 
+    _fused_requested = False
+    _fused: FusedFastAR | None = None
+
     def __init__(
         self,
         *,
@@ -392,6 +422,47 @@ class FishSpeechFastAR(nn.Module):
         self._compile_attempted = False
         self._compile_failed = False
         self._disable_compile_for_graph = False
+        self._fused_requested = _fused_fast_ar_requested(vllm_config)
+        self._fused_skip_logged: set[str] = set()
+
+    def _fused_skip_reason(self) -> str | None:
+        weight = self.fast_embeddings.weight
+        if not _is_nvidia_gpu(weight.device):
+            return "not an NVIDIA CUDA GPU"
+        if not HAS_TRITON:
+            return "Triton is not available"
+        if weight.dtype != torch.bfloat16:
+            return "weights are not BF16"
+        if self.config.attention_qk_norm:
+            return "attention has q/k norm"
+        if not isinstance(self.fast_project_in, nn.Identity):
+            return "Slow AR and Fast AR widths differ"
+        return None
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        """Build the fused path after the first load and refresh its weights in place after every reload."""
+        if not self._fused_requested:
+            return
+        if self._fused is not None:
+            self._fused.refresh_weights(self)
+            return
+        reason = self._fused_skip_reason()
+        if reason is not None:
+            self._log_fused_skip(reason)
+            return
+        from .fused_fast_ar import FusedFastAR
+
+        max_batch = int(self._vllm_config.scheduler_config.max_num_seqs)
+        fused = FusedFastAR(self, max_batch)
+        fused.warmup((1, 2, 15, 16, max_batch - 1, max_batch))
+        self._fused = fused
+        logger.info("Fish Speech Fast AR fused path enabled (capacity %d)", max_batch)
+
+    def _log_fused_skip(self, reason: str) -> None:
+        if reason not in self._fused_skip_logged:
+            self._fused_skip_logged.add(reason)
+            logger.warning("Fish Speech Fast AR fused path not used: %s", reason)
 
     def _ensure_buffers(self, bsz: int, device: torch.device, dtype: torch.dtype) -> None:
         max_seq = self._num_codebooks + 1  # hidden_state + num_codebooks codes
@@ -509,6 +580,24 @@ class FishSpeechFastAR(nn.Module):
         # Convert vocab-space semantic token to codebook index.
         # Clamp to valid range: im_end or other non-semantic tokens map to 0 (pad).
         semantic_code = (semantic_token_id.reshape(bsz) - semantic_begin).clamp(min=0, max=codebook_size - 1)
+
+        if self._fused is not None:
+            if not (do_sample and temperature > 0):
+                self._log_fused_skip("sampling off or temperature 0")
+            elif bsz > self._fused.max_batch:
+                self._log_fused_skip("batch larger than the fused cache")
+            else:
+                if generator is None and seed is not None:
+                    generator = torch.Generator(device=device)
+                    generator.manual_seed(seed)
+                return self._fused.run(
+                    slow_ar_hidden,
+                    semantic_code,
+                    temperature=temperature,
+                    top_k=top_k,
+                    top_p=top_p,
+                    generator=generator,
+                )
 
         all_codes = torch.empty(bsz, num_cb, dtype=torch.long, device=device)
         all_codes[:, 0] = semantic_code

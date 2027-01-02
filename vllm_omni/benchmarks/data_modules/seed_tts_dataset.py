@@ -147,7 +147,7 @@ def resolve_seed_tts_root(dataset_path: str | None, *, explicit_root: str | None
     if p.exists() and p.is_dir():
         return p.resolve()
 
-    repo_id = dataset_path.strip()
+    repo_id, _, revision = dataset_path.strip().partition("@")
     try:
         from vllm_omni.transformers_utils.repo_utils import hf_api
     except ImportError as e:
@@ -161,6 +161,7 @@ def resolve_seed_tts_root(dataset_path: str | None, *, explicit_root: str | None
     cache = hf_api().snapshot_download(
         repo_id=repo_id,
         repo_type="dataset",
+        revision=revision or None,
         allow_patterns=[f"{locale}/**"],
     )
     return Path(cache).resolve()
@@ -214,7 +215,7 @@ class SeedTTSDataset(BenchmarkDataset):
     """Seed-TTS-style zero-shot TTS rows for throughput/latency benchmarking.
 
     Args:
-        dataset_path: HuggingFace dataset repo id (``org/dataset``) or local directory with
+        dataset_path: HuggingFace repo id (``org/dataset[@revision]``) or local directory with
             ``en/meta.lst`` (and ``zh/meta.lst`` if using zh).
         locale: ``en`` or ``zh`` — which subfolder under the root to read.
         inline_ref_audio: If True (default), embed prompt WAV as ``data:audio/wav;base64,...``

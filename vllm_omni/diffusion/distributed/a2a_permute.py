@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import pause_gc_during_capture
 
 logger = init_logger(__name__)
 
@@ -337,7 +338,7 @@ class _CEPlan:
                 self.graph_plan._run_eager(self.static_inputs, copy_out=False)
             capture_stream.synchronize()
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=capture_stream):
+            with pause_gc_during_capture(), torch.cuda.graph(self.graph, stream=capture_stream):
                 self.graph_plan._run_eager(self.static_inputs, copy_out=False)
             self.current.wait_stream(capture_stream)
         if self.coalesce_inputs:

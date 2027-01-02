@@ -160,14 +160,19 @@ def test_live_group_count_tracks_only_this_frontends_replicas(explicit: bool) ->
         placement.mark_unavailable(0, 0)
     unavailable, healthy = frontends
     assert unavailable.live_group_count == 0
+    assert not unavailable.has_free_group
+    assert healthy.has_free_group
     with pytest.raises(DuplexSessionError) as rejected:
         unavailable.reserve("first")
     assert rejected.value.code == "replica_unavailable" and rejected.value.retryable
     assert healthy.reserve("first").replicas[0] == 1
     assert healthy.live_group_count == 1
+    assert not healthy.has_free_group
     with pytest.raises(DuplexSessionError) as full:
         healthy.reserve("overflow")
     assert full.value.code == "resource_exhausted" and full.value.retryable
+    healthy.release("first")
+    assert healthy.has_free_group
 
 
 def test_round_robin_ties_advance_even_when_sessions_release_immediately() -> None:

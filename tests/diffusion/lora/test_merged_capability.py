@@ -70,6 +70,7 @@ def test_registry_entry_requires_reason_when_not_supported():
 
 def test_migrated_families_implement_supports_merged_lora(monkeypatch):
     from vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 import HunyuanImage3Pipeline
+    from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline
     from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import (
         QwenImageDMD2Pipeline,
         QwenImagePipeline,
@@ -83,6 +84,7 @@ def test_migrated_families_implement_supports_merged_lora(monkeypatch):
         QwenImagePipeline,
         QwenImageDMD2Pipeline,
         HunyuanImage3Pipeline,
+        Magi2VideoPipeline,
         Qwen3OmniMoeForConditionalGeneration,
         Qwen3OmniMoeThinkerForConditionalGeneration,
     ):

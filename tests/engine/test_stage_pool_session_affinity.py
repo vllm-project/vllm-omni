@@ -543,9 +543,9 @@ def test_oversized_reference_skips_the_digest_and_falls_back_to_load(mocker):
     oversized = torch.empty(pool._MAX_REFERENCE_HASH_BYTES // 4 + 1, dtype=torch.float32)
 
     def _fail(*args, **kwargs):
-        raise AssertionError("hashlib must not hash an over-limit reference")
+        raise AssertionError("must not hash an over-limit reference")
 
-    digest = mocker.patch("vllm_omni.engine.stage_pool.hashlib.blake2b", side_effect=_fail)
+    digest = mocker.patch("vllm_omni.engine.stage_pool.blake3", side_effect=_fail)
     assert pool.select_reference_replica("large", oversized) == 1
     digest.assert_not_called()
     mocker.stop(digest)

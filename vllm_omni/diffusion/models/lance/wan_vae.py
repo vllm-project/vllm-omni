@@ -398,6 +398,12 @@ class Encoder3d(nn.Module):
     def forward(self, x, feat_cache=None, feat_idx=None):
         if feat_idx is None:
             feat_idx = [0]
+        stages = len(self.downsamples)
+        x = self.forward_downsamples(x, feat_cache, feat_idx, stages)
+        return self.forward_tail(x, feat_cache, feat_idx, stages)
+
+    def forward_downsamples(self, x, feat_cache, feat_idx, stages):
+        """Run the selected prefix of the causal encoder."""
         if feat_cache is not None:
             idx = feat_idx[0]
             cache_x = x[:, :, -CACHE_T:, :, :].clone()
@@ -412,12 +418,14 @@ class Encoder3d(nn.Module):
         else:
             x = self.conv1(x)
 
-        for layer in self.downsamples:
-            if feat_cache is not None:
-                x = layer(x, feat_cache, feat_idx)
-            else:
-                x = layer(x)
+        for index in range(stages):
+            x = self.downsamples[index](x, feat_cache, feat_idx)
+        return x
 
+    def forward_tail(self, x, feat_cache, feat_idx, stages):
+        """Encode the full latent grid, including global spatial attention."""
+        for index in range(stages, len(self.downsamples)):
+            x = self.downsamples[index](x, feat_cache, feat_idx)
         for layer in self.middle:
             if isinstance(layer, ResidualBlock) and feat_cache is not None:
                 x = layer(x, feat_cache, feat_idx)
@@ -588,12 +596,17 @@ class WanVAE_(nn.Module):
                     feat_idx=self._enc_conv_idx,
                 )
                 out = torch.cat([out, out_], 2)
+        stats = self.encode_stats(out, scale)
+        self.clear_cache()
+        return stats
+
+    def encode_stats(self, out, scale):
+        """Project and normalize the posterior for an assembled temporal sequence."""
         mu, log_var = self.conv1(out).chunk(2, dim=1)
         if isinstance(scale[0], torch.Tensor):
             mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(1, self.z_dim, 1, 1, 1)
         else:
             mu = (mu - scale[0]) * scale[1]
-        self.clear_cache()
         return mu, log_var
 
     def decode(self, z, scale):
@@ -619,7 +632,7 @@ class WanVAE_(nn.Module):
         return out
 
     def clear_cache(self):
-        self._conv_num = _count_conv3d(self.decoder)
+        self._conv_num = _count_conv3d(self.decoder) if self.decoder is not None else 0
         self._conv_idx = [0]
         self._feat_map = [None] * self._conv_num
         self._enc_conv_num = _count_conv3d(self.encoder)
@@ -815,6 +828,13 @@ class LanceWanVAE(nn.Module):
         self.register_buffer("_latent_inv_std", inv_std, persistent=False)
         self._built = True
 
+    def retain_encoder_only(self) -> None:
+        """Release decoder weights on reference workers before staging to an accelerator."""
+        self._ensure_built()
+        self.model.decoder = None
+        self.model.conv2 = None
+        self.model.clear_cache()
+
     @torch.inference_mode()
     def encode_video(self, video: torch.Tensor, *, use_sample: bool = True) -> torch.Tensor:
         """Encode a 5-D clip ``[B, 3, T, H, W]`` -> latent ``[B, 48, t, h, w]``."""
@@ -830,6 +850,8 @@ class LanceWanVAE(nn.Module):
     def decode_video(self, latent: torch.Tensor) -> torch.Tensor:
         """Decode a 5-D latent ``[B, 48, t, h, w]`` -> video ``[B, 3, T, H, W]``."""
         self._ensure_built()
+        if self.model.decoder is None:
+            raise RuntimeError("Cannot decode on an encoder-only Wan worker")
         latent = latent.to(self.model.decoder.conv1.weight.dtype)
         out = self.model.decode(latent, [self._latent_mean, self._latent_inv_std])
         return out.clamp_(-1.0, 1.0)

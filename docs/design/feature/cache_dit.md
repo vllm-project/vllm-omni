@@ -33,12 +33,15 @@ The library supports three main caching strategies:
 vLLM-omni integrates cache-dit through the `CacheDiTBackend` class, which provides a unified interface for managing cache-dit acceleration on diffusion models.
 
 Code outside `vllm_omni/diffusion/cache` must import Cache-DiT symbols from the
-package-level API: `vllm_omni.diffusion.cache.cachedit`.
+package-level API: `vllm_omni.diffusion.cache.cachedit`. Model integrations
+should use the re-exported `ForwardPattern` and `is_cached()` helpers from that
+API instead of importing them from `cache_dit` directly.
 
 | Method/Class             | Purpose                      | Behavior                                                  |
 | ------------------------ | ---------------------------- | --------------------------------------------------------- |
 | `CacheDiTBackend`        | Unified backend interface    | Automatically handles enabler selection and cache refresh |
 | `enable_cache_for_dit()` | Apply caching to transformer | Configures DBCache on transformer blocks                  |
+| `is_cached(target)`      | Detect a wrapped transformer | Returns `True` when Cache-DiT currently wraps `target`    |
 
 **Key APIs from Cache-DiT:**
 
@@ -47,7 +50,7 @@ package-level API: `vllm_omni.diffusion.cache.cachedit`.
 | API | Description |
 | ----- | ------------- |
 | `BlockAdapter` | Core abstraction for applying cache-dit to transformers. Specifies transformer module(s), block list(s), and forward signature pattern(s). |
-| `ForwardPattern` | Defines block forward signature patterns: `Pattern_0`, `Pattern_1`, `Pattern_2` |
+| `ForwardPattern` | Defines block forward signature patterns; re-exported through the Omni package API. Qwen-Image-2.1 uses `Pattern_3`. |
 | `ParamsModifier` | Per-transformer or per-block-list cache configuration customization |
 | `DBCacheConfig` | Configuration for DBCache parameters (warmup steps, cached steps, thresholds) |
 | `refresh_context()` | Update cache context; called at every generation boundary. |
@@ -231,6 +234,27 @@ since under CFG parallel each rank runs one forward per step. It only changes
 that field in the installed cache context. The value stays until the next call,
 so it has to be called for every request, not only for CFG ones.
 
+### Example 5: Fixed middle-block reuse (MiniMax-H3-Image)
+
+The H3 Image adapter in `vllm_omni/diffusion/cache/cachedit/h3_image.py`
+registers a custom enabler. It uses Cache-DiT's backend lifecycle and a
+fresh `CachedContext` per eligible denoise. The model retains its indexed
+50-block loop, including deferred gate handoffs and six PDD heads. Wrapping
+the entire block list would hide the two handoff boundaries.
+
+On a producer step, snapshot the two gated window boundaries without
+consuming the pending gates. The context stores their difference with
+padding zeroed. At the next step's front boundary all TP ranks reduce the
+local validity flag with MIN over the TP CPU group. Only a unanimous hit
+applies the difference, clears the pending gate and skips the middle.
+On a miss each rank keeps its normal deferred gate and executes all blocks.
+The adapter consumes the buffer on either outcome and clears it on exit.
+
+This fixed mask does not run the adaptive DBCache policy or install a
+`BlockAdapter` target. Generic wrapped-block summary counters are unavailable.
+See the [Ascend image guide](../../user_guide/diffusion/minimax_h3_image_npu.md#experimental-cross-step-residual-reuse)
+for the explicit schedule and compatibility limits.
+
 ### Registering Custom Implementations
 
 After writing your custom enabler, register it in
@@ -244,6 +268,7 @@ CUSTOM_DIT_ENABLERS.update(
         "Cosmos3OmniDiffusersPipeline": enable_cache_for_cosmos3,
         "Krea2Pipeline": enable_cache_for_krea2,
         "Magi2Pipeline": enable_cache_for_magi2,
+        "Magi2VideoPipeline": enable_cache_for_magi2,
         "MammothModa2DiTPipeline": enable_cache_for_mammothmoda2,
         "YourCustomPipeline": enable_cache_for_your_model,  # Add here
     }
@@ -328,6 +353,7 @@ Complete examples in the codebase:
 
 | Model | Path | Pattern | Notes |
 | ------- | ------ | --------- | ------- |
+| **MAGI-2** | `cachedit.model_specific::enable_cache_for_magi2` | Nested Pattern 3 stack | Cache only `transformer.block.layers`. Refresh at admission and clear residuals on cancellation. Step mode requires one active request. |
 | **Standard DiT** | `cachedit.backend::enable_cache_for_dit` | Default enabler | Single transformer, automatic |
 | **Wan2.2** | `cachedit.model_specific::enable_cache_for_wan22` | Single or dual-transformer | Auto-detects mode based on transformer_2 presence |
 | **LongCat** | `cachedit.config::CacheDiTAdapterConfig` | Declarative block adapter | Two block lists in one transformer |

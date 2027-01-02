@@ -41,6 +41,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_id,
 )
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
+from vllm_omni.engine.duplex.events import ResponseDone
 from vllm_omni.engine.duplex.messages import (
     CloseDuplexSessionMessage,
     CollectActionRecordsMessage,
@@ -921,7 +922,7 @@ async def test_capture_steps_reach_the_session_ahead_of_withheld_outputs(mocker)
     assert runner is not None and request_state.streaming.enabled
     mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
 
-    def final_only_process(replica_id, raw_outputs, iteration_stats=None):
+    def final_only_process(replica_id, raw_outputs, iteration_stats=None, late_output=None):
         # The FINAL_ONLY rule of the real output processor: no output until finished.
         return [
             _audio_request_output(eco.request_id, samples=0, finished=True)
@@ -1117,6 +1118,63 @@ async def test_terminal_stage_error_preserves_plugin_cleanup_policy(mocker, plug
         )
     finally:
         await orchestrator.session_manager.shutdown()
+
+
+@pytest.fixture
+async def resumable_session(mocker):
+    """An open resumable session with its stage0 request, and a spy on its stage pool's watermark period end."""
+    orchestrator, _, rpc_q, _ = _build()
+    opened = await _open(orchestrator, rpc_q)
+    assert opened.ok, opened
+    await _submit(orchestrator, _append_audio())
+    end_period = mocker.spy(orchestrator.stage_pools[0], "end_watermark_period")
+    yield orchestrator, orchestrator.session_manager.runners[SESSION_ID].session, end_period
+    await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "count_all_statuses"),
+    [
+        ("completed", True),
+        ("incomplete", True),
+        ("cancelled", False),
+        ("failed", False),
+    ],
+)
+async def test_response_done_counts_completed_response(
+    resumable_session, status: str, count_all_statuses: bool
+) -> None:
+    """Check which reply statuses publish all watermark counts for the resident request."""
+    orchestrator, session, end_period = resumable_session
+    orchestrator.session_manager.emit(session, [ResponseDone(response={"status": status})])
+    end_period.assert_called_once_with([_stage0_request_id()], count_all_statuses=count_all_statuses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_id", "session_id"),
+    [
+        pytest.param(
+            duplex_resource_request_id(DuplexFence(SESSION_ID, epoch=0), "auxiliary-memory"), SESSION_ID, id="auxiliary"
+        ),
+        pytest.param(
+            duplex_resource_request_id(DuplexFence("other-session", epoch=0), "stage0"),
+            "other-session",
+            id="other-session",
+        ),
+    ],
+)
+async def test_response_done_skips_request_not_spanning_session(
+    resumable_session, request_id: str, session_id: str
+) -> None:
+    """A response.done doesn't end the watermark period of a request that doesn't span its session."""
+    orchestrator, session, end_period = resumable_session
+    orchestrator.request_states[request_id] = DuplexOrchestratorRequestState(
+        request_id=request_id, session_owned=True, session_id=session_id
+    )
+    orchestrator.session_manager.emit(session, [ResponseDone(response={"status": "completed"})])
+    end_period.assert_called_once_with([_stage0_request_id()], count_all_statuses=True)
 
 
 @pytest.mark.asyncio
@@ -2619,7 +2677,16 @@ async def test_real_renderer_preserves_exact_recoverable_capacity_rejection(mock
             raise AssertionError("completion rendering does not use chat messages")
 
     renderer = object.__new__(CpuRenderer)
-    renderer.model_config = mocker.Mock(spec=ModelConfig, max_model_len=20, encoder_config={}, is_encoder_decoder=False)
+    # `default_cmpl_tok_params` reads `runner_type` to decide whether output
+    # tokens share the budget; a generative stage leaves `max_output_tokens`
+    # unbounded, so the 20-token limit is the input bound this test asserts.
+    renderer.model_config = mocker.Mock(
+        spec=ModelConfig,
+        max_model_len=20,
+        encoder_config={},
+        is_encoder_decoder=False,
+        runner_type="generate",
+    )
     renderer.mm_processor = None
     renderer.tokenizer = TextTokenizer()
     processor = mocker.Mock(spec=InputProcessor, model_config=renderer.model_config, renderer=renderer)

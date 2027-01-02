@@ -74,6 +74,7 @@ from vllm_omni.engine.stage_init_utils import (
     get_stage_connector_spec,
     inject_kv_stage_info,
     inject_omni_kv_connector_config,
+    is_cpu_diffusion_encode_replica,
     load_omni_transfer_config_for_model,
     parse_physical_device_ids,
     prepare_engine_environment,
@@ -84,6 +85,7 @@ from vllm_omni.engine.stage_init_utils import (
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.stage_utils import resolve_stage_physical_devices
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
+from vllm_omni.metrics import OmniPrometheusMetrics
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 from vllm_omni.platforms import current_omni_platform
 
@@ -215,6 +217,7 @@ class StageRuntime:
         log_stats: bool = False,
         client_config: OmniClientConfig | None = None,
         watermark_config: WatermarkConfig | None = None,
+        prom_metrics: OmniPrometheusMetrics | None = None,
     ) -> None:
         self._stage_configs = stage_configs
         self._model = model
@@ -231,6 +234,7 @@ class StageRuntime:
         self._parallel_stage_init = parallel_stage_init
         self._log_stats = log_stats
         self._watermark_config = watermark_config
+        self._prom_metrics = prom_metrics
         self._num_stages = len(stage_configs)
         self._client_count = int((client_config or {}).get("client_count", 1))
         self._client_index = int((client_config or {}).get("client_index", 0))
@@ -785,8 +789,20 @@ class StageRuntime:
         self.stage_metadata = [plan.metadata for plan in stage_plans]
 
     def _before_initialize_stage_replicas(self, stage_plans: Sequence[LogicalStageInitPlan]) -> None:
-        """Hook for runtimes that need infrastructure before replica init."""
-        return None
+        """Check all colocated stages before any replica starts."""
+        if self._external_stage_addresses is not None:
+            return
+        for plan in stage_plans:
+            if not plan.replicas or plan.metadata.stage_type == "diffusion":
+                continue
+            parallel_config = getattr(plan.stage_vllm_config, "parallel_config", None)
+            dp_size = getattr(parallel_config, "data_parallel_size", 1)
+            if dp_size > 1:
+                raise ValueError(
+                    f"LLM stage {plan.stage_id} has data_parallel_size={dp_size}. "
+                    "Colocated LLM stages require data_parallel_size=1. "
+                    "For independent replicas, set num_replicas or use axis: stage_replica in the strategy YAML."
+                )
 
     def _cleanup_after_initialize_failure(self) -> None:
         """Hook for runtimes that own extra infrastructure during init."""
@@ -1325,6 +1341,8 @@ class StageRuntime:
                 # skip the ledger: a LOCAL replica that resolves to None below
                 # fails admission (fail-closed in check_admission).
                 return ADMISSION_EXEMPT
+            if is_cpu_diffusion_encode_replica(replica):
+                return ADMISSION_EXEMPT
             resolved = self._resolve_replica_physical_devices(replica.metadata.stage_id, replica.metadata.runtime_cfg)
             parsed = parse_physical_device_ids(resolved)
             return sorted(parsed) if parsed else None
@@ -1651,6 +1669,7 @@ class StageRuntime:
                         )
                     ),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
+                    prom_metrics=self._prom_metrics,
                 )
             )
 
@@ -1686,6 +1705,7 @@ class DistStageRuntime(StageRuntime):
         tokenizer: str | None = None,
         log_stats: bool = False,
         watermark_config: WatermarkConfig | None = None,
+        prom_metrics: OmniPrometheusMetrics | None = None,
         omni_dp_size_local: int = 1,
         omni_heartbeat_timeout: float = 30.0,
         omni_lb_policy: str = "random",
@@ -1702,6 +1722,7 @@ class DistStageRuntime(StageRuntime):
             parallel_stage_init=parallel_stage_init,
             log_stats=log_stats,
             watermark_config=watermark_config,
+            prom_metrics=prom_metrics,
         )
         self._single_stage_id_filter = single_stage_id_filter
         self._omni_master_address = omni_master_address
@@ -2086,6 +2107,7 @@ def create_stage_runtime(
     log_stats: bool = False,
     client_config: OmniClientConfig | None = None,
     watermark_config: WatermarkConfig | None = None,
+    prom_metrics: OmniPrometheusMetrics | None = None,
 ) -> StageRuntime:
     """Factory: select StageRuntime or DistStageRuntime."""
     if single_stage_mode:
@@ -2101,6 +2123,7 @@ def create_stage_runtime(
             parallel_stage_init=parallel_stage_init,
             log_stats=log_stats,
             watermark_config=watermark_config,
+            prom_metrics=prom_metrics,
             single_stage_id_filter=single_stage_id_filter,
             omni_master_address=omni_master_address,
             omni_master_port=omni_master_port,
@@ -2120,4 +2143,5 @@ def create_stage_runtime(
         log_stats=log_stats,
         client_config=client_config,
         watermark_config=watermark_config,
+        prom_metrics=prom_metrics,
     )

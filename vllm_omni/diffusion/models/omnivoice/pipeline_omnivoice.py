@@ -287,7 +287,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
         if HiggsAudioV2TokenizerModel is not None:
             audio_tokenizer_path = os.path.join(self.model_path, "audio_tokenizer")
             self.audio_tokenizer = HiggsAudioV2TokenizerModel.from_pretrained(
-                audio_tokenizer_path, device_map=self.device
+                audio_tokenizer_path, device_map=self.device, use_kernels=False
             ).eval()
             logger.info("HiggsAudioV2 tokenizer loaded for voice cloning on %s", self.device)
         else:
@@ -338,6 +338,7 @@ class OmniVoicePipeline(nn.Module, SupportAudioOutput):
                 model=self._asr_model_name,
                 dtype=asr_dtype,
                 device=asr_device,
+                model_kwargs={"use_kernels": False},
             )
             # Transformers keeps a newly loaded pipeline model on CPU when a
             # torch.distributed process group is already initialized. vLLM

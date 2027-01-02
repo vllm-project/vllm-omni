@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from cache_dit import ForwardPattern
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.lora.layers import BaseLayerWithLoRA
@@ -36,7 +35,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.contracts import DEFAULT_ATTENTION_EXECUTION, StrategyModelSupport
 from vllm_omni.diffusion.attention.strategy import AttentionOperation, finalize_attention_strategy
-from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, ForwardPattern, MiniMaxH3ImageResidual
 from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.distributed.sp_plan import (
@@ -44,7 +43,7 @@ from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelOutput,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
-from vllm_omni.diffusion.layers.indexed_modulation import indexed_scale_shift_
+from vllm_omni.diffusion.layers.indexed_modulation import indexed_gate, indexed_scale_shift_
 from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelContract
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
@@ -85,57 +84,6 @@ class MiniMaxH3RefinedText:
     """Full refined text rows owned by one image denoise invocation."""
 
     rows: torch.Tensor | None = field(default=None, init=False)
-
-
-@dataclass(slots=True, eq=False)
-class MiniMaxH3ImageResidual:
-    """Hold one gated, packed activation difference for a single image request.
-
-    The reusable blocks are (front_end, middle_end], indexed from zero.
-    All TP ranks must use the same boundaries and zero-based reuse steps.
-    """
-
-    reuse_steps: tuple[int, ...]
-    tp_cpu_group: torch.distributed.ProcessGroup | None = None
-    front_end: int = 2
-    middle_end: int = 46
-    _step: int = field(default=-1, init=False)
-    _delta: torch.Tensor | None = field(default=None, init=False)
-
-    def clear(self) -> None:
-        """Drop the residual and invalidate its source step, including on request failure."""
-        self._step = -1
-        self._delta = None
-
-    def record(self, step: int, before: torch.Tensor, after: torch.Tensor, used_rows: int) -> None:
-        """Save after minus before from a full step, excluding rows beyond used_rows."""
-        self._delta = after - before
-        self._delta[used_rows:].zero_()
-        self._step = step
-
-    def consume(self, step: int, hidden: torch.Tensor) -> torch.Tensor | None:
-        """Return updated hidden states or None if any TP rank cannot use the preceding step.
-
-        Calling this consumes the stored delta even on a miss. All TP ranks
-        enter the CPU collective before skipping any model collectives.
-        """
-        delta, previous = self._delta, self._step
-        self.clear()
-        hit = (
-            delta is not None
-            and step == previous + 1
-            and step in self.reuse_steps
-            and delta.shape == hidden.shape
-            and delta.device == hidden.device
-            and delta.dtype == hidden.dtype
-        )
-        if self.tp_cpu_group is not None:
-            vote = torch.tensor([int(hit)], dtype=torch.int32, device="cpu")
-            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN, group=self.tp_cpu_group)
-            hit = bool(vote.item())
-        if not hit or delta is None:
-            return None
-        return hidden + delta
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -212,6 +160,15 @@ def _compact_reference_video_layout(
     if len(targets) != 1:
         return None
     return VideoTokenLayout(used_len=used_length, video_spans=tuple(targets))
+
+
+def _assert_finite_for_dtype(tensor: torch.Tensor, target_dtype: torch.dtype, name: str) -> None:
+    if not tensor.is_floating_point():
+        return
+    cast = target_dtype if target_dtype.is_floating_point and tensor.dtype != target_dtype else None
+    for chunk in tensor.split(4096, dim=0) if tensor.ndim >= 2 else (tensor,):
+        if not torch.isfinite(chunk if cast is None else chunk.to(dtype=cast)).all():
+            raise ValueError(f"{name}: offline weight is non-finite in {target_dtype}")
 
 
 def _reference_kv_video_layout(
@@ -1013,6 +970,7 @@ class MiniMaxH3DiTModel(nn.Module):
         from .qat import is_serialized_mxfp4
 
         self._serialized_mxfp4 = is_serialized_mxfp4(quant_config)
+        self._strict_offline_loading = False
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
@@ -1118,6 +1076,11 @@ class MiniMaxH3DiTModel(nn.Module):
             online_checkpoint=online_adaln,
         )
         self.od_config = od_config
+        self._use_input_exchange = False
+        if current_omni_platform.is_npu() and quant_config is not None and not conflicting_offload:
+            from .npu.sp_input_exchange import supports_input_exchange
+
+            self._use_input_exchange = supports_input_exchange(od_config, quant_config.get_name())
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
@@ -1414,11 +1377,13 @@ class MiniMaxH3DiTModel(nn.Module):
             if adaln_cache is not None and adaln_cache.online_checkpoint
             else frozenset()
         )
+        strict_offline = getattr(self, "_strict_offline_loading", False)
         for name, loaded_weight in weights:
             if startup_lora is not None and name.endswith(
                 (".weight_scale", ".weight_scale_inv", ".input_scale", ".qweight", ".wscales", ".wcscales", ".proj_up")
             ):
                 raise ValueError("startup-merge requires original floating checkpoint weights")
+            source_name = name
             layout = "plain"
             if ".attn.sla_module." in name:
                 if name not in params:
@@ -1428,10 +1393,11 @@ class MiniMaxH3DiTModel(nn.Module):
                 default_weight_loader(params[name], loaded_weight)
                 loaded.add(name)
                 continue
-            if diffusers_weights:
+            if diffusers_weights or strict_offline:
                 if name in source_names:
-                    raise ValueError(f"duplicate Diffusers H3 weight: {name}")
+                    raise ValueError(f"duplicate {'Diffusers' if diffusers_weights else 'offline'} H3 weight: {name}")
                 source_names.add(name)
+            if diffusers_weights:
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
                     if startup_lora is not None:
@@ -1444,10 +1410,6 @@ class MiniMaxH3DiTModel(nn.Module):
                 target = _resolve_native_target(module)
                 if target is None or kind not in {"weight", "bias", "weight_scale"}:
                     raise ValueError(f"unsupported Diffusers H3 weight: {name}")
-                if kind == "weight_scale":
-                    # FastVideo stores per-channel scales as [N, 1]; vLLM's
-                    # channel-scale parameter and TP loaders consume [N].
-                    loaded_weight = loaded_weight.squeeze(-1)
                 name, layout = f"{target[0]}.{kind}", target[1]
             param = params.get(name)
             if param is None:
@@ -1455,8 +1417,29 @@ class MiniMaxH3DiTModel(nn.Module):
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
                 if name in skipped_adaln:
                     continue
+                if strict_offline:
+                    raise ValueError(f"H3 checkpoint weight has no model parameter: {name}")
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
+            if name.endswith(".weight_scale"):
+                if loaded_weight.ndim == 1 and param.ndim == 2 and param.shape[-1] == 1:
+                    loaded_weight = loaded_weight.unsqueeze(-1)
+                elif loaded_weight.ndim == 2 and loaded_weight.shape[-1] == 1 and param.ndim == 1:
+                    loaded_weight = loaded_weight.squeeze(-1)
+            if strict_offline:
+                if param.dtype == torch.int8 and loaded_weight.dtype != torch.int8:
+                    raise ValueError(
+                        f"{source_name}: offline integer requires int8 checkpoint weights, got {loaded_weight.dtype}"
+                    )
+                if loaded_weight.dtype == torch.int8 and param.dtype != torch.int8:
+                    raise ValueError(
+                        f"{source_name}: quantized weights target an unquantized layer; check ignored_layers"
+                    )
+                if name.endswith(".weight_scale") and (
+                    not torch.isfinite(loaded_weight).all() or torch.any(loaded_weight <= 0)
+                ):
+                    raise ValueError(f"{source_name}: offline weight scale must be finite and positive")
+                _assert_finite_for_dtype(loaded_weight, param.dtype, source_name)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if startup_lora is not None:
                 module_name, _, parameter_name = name.rpartition(".")
@@ -1558,6 +1541,10 @@ class MiniMaxH3DiTModel(nn.Module):
         for name, param in params.items():
             if ".attn.sla_module." in name and name not in loaded and getattr(param, "is_checkpoint_optional", False):
                 nn.init.zeros_(param)
+        if strict_offline:
+            required = {name for name, param in params.items() if not getattr(param, "is_checkpoint_optional", False)}
+            if missing := required - loaded:
+                raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
         return loaded
 
     @staticmethod
@@ -2137,6 +2124,25 @@ class MiniMaxH3DiTModel(nn.Module):
             self.adaln_cache.prepare(t_emb, key=key)
 
         last_block = len(self.blocks) - 1
+        exchange = None
+        if getattr(self, "_use_input_exchange", False):
+            from vllm.distributed.parallel_state import get_tp_group
+
+            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+            from .npu.sp_input_exchange import InputExchange
+
+            exchange = InputExchange.for_request(
+                block_rope,
+                packed_total=block_packed_total,
+                num_requests=num_requests,
+                has_reference=reference_kv_state is not None or reference_isolation is not None,
+                has_control=control_rows is not None,
+                has_vdn=vdn_window is not None,
+            )
+            exchange = InputExchange.agree(
+                exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
+            )
         handover = {}
         anchor = None
         skip_middle = False
@@ -2144,8 +2150,6 @@ class MiniMaxH3DiTModel(nn.Module):
             if image_residual is not None and skip_middle and block_index <= image_residual.middle_end:
                 continue
             defer_gate = block_index < last_block and block_index not in hints
-            if image_residual is not None and block_index in (image_residual.front_end, image_residual.middle_end):
-                defer_gate = False
             hidden = block(
                 hidden,
                 t_emb=t_emb,
@@ -2162,6 +2166,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **({"input_exchange": exchange} if exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
                 **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
@@ -2173,17 +2178,22 @@ class MiniMaxH3DiTModel(nn.Module):
                 hidden = hidden + hints.pop(block_index) * control_scale
             if image_residual is not None and pdd_step is not None:
                 if block_index == image_residual.front_end:
+                    boundary = indexed_gate(hidden, *handover["pending_gate"], block_combined) if defer_gate else hidden
                     if pdd_step + 1 in image_residual.reuse_steps:
-                        anchor = hidden
+                        anchor = boundary
                     elif pdd_step in image_residual.reuse_steps:
-                        predicted = image_residual.consume(pdd_step, hidden)
+                        predicted = image_residual.consume(pdd_step, boundary)
                         if predicted is not None:
                             hidden = predicted
+                            handover = {}
                             skip_middle = True
                             del predicted
+                    del boundary
                 elif block_index == image_residual.middle_end and anchor is not None:
-                    image_residual.record(pdd_step, anchor, hidden, max_seqlen)
+                    boundary = indexed_gate(hidden, *handover["pending_gate"], block_combined) if defer_gate else hidden
+                    image_residual.record(pdd_step, anchor, boundary, max_seqlen)
                     anchor = None
+                    del boundary
         if local_len == seq_len:
             if not single_device_strategy:
                 hidden = self.sp_gather(hidden)

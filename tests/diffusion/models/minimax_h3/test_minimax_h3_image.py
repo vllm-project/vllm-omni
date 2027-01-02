@@ -4,7 +4,10 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import weakref
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -12,10 +15,11 @@ import pytest
 import torch
 from PIL import Image
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
-from vllm_omni.diffusion.models.minimax_h3 import image_vae
+from vllm_omni.diffusion.models.minimax_h3 import image_vae, pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
+from vllm_omni.diffusion.models.minimax_h3.adaln_cache import MiniMaxH3RuntimeAdalnCache
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -447,6 +451,52 @@ def test_prepare_decoder_weights_keeps_fp32_rope_bases():
     assert vae._decode_graphs is sentinel
 
 
+def test_tile_graphs_avoids_reference_cycle_and_releases_explicitly():
+    events: list[str] = []
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            events.append("sync")
+
+    class _FakeGraph:
+        def reset(self) -> None:
+            events.append("reset")
+
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    graphs = image_vae._TileGraphs(vae._decode_tile, autocast_dtype=torch.bfloat16)
+    graphs.entries[("shape",)] = [(_FakeGraph(), None, None, _FakeStream())]  # type: ignore[list-item]
+    vae._decode_graphs = graphs
+
+    vae.prepare_decoder_weights(torch.bfloat16)
+    assert vae._decode_graphs is None
+    assert graphs.entries == {}
+    assert events == ["sync", "reset"]
+
+    events.clear()
+    graphs.max_shapes = 1
+    graphs.entries[("evicted",)] = [(_FakeGraph(), None, None, _FakeStream())]  # type: ignore[list-item]
+    graphs._capture = lambda _z: (_FakeGraph(), None, None, _FakeStream())  # type: ignore[method-assign]
+    graphs._replicas(torch.zeros(1), 1)
+    assert ("evicted",) not in graphs.entries
+    assert events == ["sync", "reset"]
+
+    vae._decode_graphs = image_vae._TileGraphs(vae._decode_tile, autocast_dtype=torch.bfloat16)
+    dangling_graphs = vae._decode_graphs
+    vae_ref = weakref.ref(vae)
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del vae
+        assert vae_ref() is None
+    finally:
+        if was_enabled:
+            gc.enable()
+
+    with pytest.raises(RuntimeError, match="collected"):
+        _ = dangling_graphs.fn
+
+
 def test_vae_rejects_non_image_configs():
     config = _tiny_vae_config()
     config["vit_decoder_2d"] = False
@@ -578,8 +628,6 @@ def test_rope_follows_position_device_when_buffer_is_offloaded():
 
 
 def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatch):
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-
     monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
     config = OmniDiffusionConfig(
         model=str(tmp_path),
@@ -590,6 +638,95 @@ def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatc
         h3i.MiniMaxH3ImagePipeline(od_config=config)
 
 
+@pytest.mark.parametrize("image", [False, True])
+def test_h3_attention_defaults_and_sdpa_override(mocker, image):
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _FakeLinear
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+    from vllm_omni.platforms.npu.models import minimax_h3_image_kernels as kernels
+
+    mocker.patch.object(blocks, "QKVParallelLinear", _FakeLinear)
+    mocker.patch.object(blocks, "RowParallelLinear", _FakeLinear)
+    build = mocker.patch.object(blocks, "build_attention")
+    build.return_value.attn_backend.get_name.return_value = "SDPA"
+    cls = kernels.MiniMaxH3ImageNPUAttention if image else blocks.MiniMaxH3Attention
+    arch = MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=64, hidden_size=128)
+    attention = cls(arch, None, prefix="blocks.0.attn")
+    attention.configure_enrc_partitions()
+    assert attention.enrc_partitions == 1
+    overrides = build.call_args.kwargs["impl_overrides"]
+    assert "FASTVIDEO_VSA" in overrides
+    assert overrides.get("SDPA") is (kernels._MiniMaxH3ImageNPUSDPA if image else None)
+
+
+@pytest.mark.parametrize(
+    "device,ulysses,triton,settings,reuse,nz",
+    [
+        ("npu", 1, False, {}, True, True),
+        ("310p", 1, False, {}, True, True),
+        ("npu", 1, True, {"diffusion_kv_cache_dtype": "fp8"}, False, True),
+        ("npu", 1, True, {"diffusion_kv_cache_skip_steps": "0"}, False, True),
+        ("npu", 1, True, {"lora_path": "adapter"}, True, False),
+        ("npu", 2, True, {"additional_config": {"npu_disable_internal_format": True}}, True, False),
+        ("npu", 4, True, {}, True, True),
+        ("npu", 8, True, {}, True, True),
+        ("npu", 2, False, {"enable_cpu_offload": True}, True, False),
+        ("npu", 1, True, {"enable_sleep_mode": True}, True, False),
+        ("npu", 1, True, {"quantization_config": {"transformer": {"method": "fp8"}}}, False, False),
+        ("cpu", 1, True, {}, False, False),
+    ],
+)
+def test_image_dispatch_is_independent_per_operation(
+    tmp_path, mocker, monkeypatch, device, ulysses, triton, settings, reuse, nz
+):
+    from vllm_omni.platforms.npu.models import minimax_h3_image_kernels as kernels
+
+    release = {"partition": "image", "tasks": ["t2i"], "pdd_fused_heads": "heads"}
+    index = {"_class_name": "MiniMaxH3ImagePipeline", "_minimax_h3": release}
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        dtype=torch.bfloat16,
+        parallel_config=DiffusionParallelConfig(ulysses_degree=ulysses, data_parallel_size=1),
+        **settings,
+    )
+    monkeypatch.setattr(h3i, "HAS_TRITON", triton)
+    npu = device in ("npu", "310p")
+    mocker.patch("vllm_omni.platforms.npu._310p.is_310p", return_value=device == "310p")
+    local_device = mocker.Mock(spec=torch.device, type="npu" if npu else device)
+    mocker.patch.object(h3i, "get_local_device", return_value=local_device)
+    mocker.patch.object(h3i, "_dit_rank_world", return_value=(None, 0, ulysses))
+    mocker.patch.object(h3i, "set_torch_threads_for_runtime")
+    for name in ("_resolve_model_root", "_resolve_text_encoder_root", "_build_text_encoder_group"):
+        mocker.patch.object(h3i.MiniMaxH3ImagePipeline, name, return_value=tmp_path)
+    mocker.patch.object(h3i.MiniMaxH3ImagePipeline, "setup_diffusion_pipeline_profiler")
+    for name in ("Qwen2TokenizerFast", "Qwen3VLProcessor", "MiniMaxH3Qwen3VLEncoder", "MiniMaxH3ImageVAE"):
+        mocker.patch.object(h3i, name)
+    dit = mocker.patch.object(h3i, "MiniMaxH3DiTModel")
+    dit.return_value.arch.audio_enabled = False
+    dit.return_value._diffusers_weights = False
+    dit.return_value.independently_managed_offload_paths.return_value = ()
+    dit.return_value.adaln_cache.online_checkpoint = False
+    vae = h3i.MiniMaxH3ImageVAE.from_pretrained.return_value.to.return_value
+    vae.assemble_tiles = image_vae._assemble_tiles
+    prepare = mocker.patch.object(kernels, "prepare_image_dit_weights")
+    pipe = h3i.MiniMaxH3ImagePipeline(od_config=config)
+    pipe.post_load_weights()
+
+    assert pipe._reuse_refined_text is reuse
+    expected_attention = kernels.MiniMaxH3ImageNPUAttention if device == "npu" else h3i.MiniMaxH3Attention
+    assert dit.call_args.kwargs["attention_cls"] is expected_attention
+    assert (pipe.vae.assemble_tiles is not image_vae._assemble_tiles) is (npu and triton)
+    assert prepare.called is nz
+
+    if npu and not settings and ulysses == 1:
+        dit.return_value._diffusers_weights = True
+        assert not h3i.MiniMaxH3ImagePipeline(od_config=config)._reuse_refined_text
+        config.additional_config = {"minimax_h3_reuse_refined_text": True}
+        with pytest.raises(ValueError, match="native unquantized"):
+            h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
 def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
     plan = h3i.MiniMaxH3ImagePipeline._offload_plan
     assert plan.encoder_block_attrs == {"text_encoder": ("vision.blocks", "text_model.layers")}
@@ -597,6 +734,296 @@ def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
     # The image VAE replays CUDA graphs that capture its weight addresses.
     assert "vae" not in plan.on_demand_component_paths
     assert h3i.MiniMaxH3ImagePipeline._resident_dit_layers_on_device is not None
+
+
+@pytest.fixture
+def tiny_encoder_group(monkeypatch):
+    from transformers import Qwen3VLConfig
+    from vllm.model_executor import parameter as parameter_module
+
+    from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
+
+    config = Qwen3VLConfig(
+        image_token_id=250,
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 256,
+        },
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "depth": 1,
+            "num_heads": 4,
+            "patch_size": 2,
+            "temporal_patch_size": 1,
+            "out_hidden_size": 32,
+            "num_position_embeddings": 16,
+            "spatial_merge_size": 2,
+            "deepstack_visual_indexes": [],
+        },
+    )
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    monkeypatch.setattr(encoder_module, "MINIMAX_H3_QWEN3VL_HIDDEN_DIM", config.text_config.hidden_size)
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    return pipeline_minimax_h3._SingleRankEncoderGroup(rank=0)
+
+
+@dataclass(frozen=True)
+class _EncoderShard:
+    rank_in_group: int
+    world_size: int
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "loader_device", "language_device"),
+    [
+        pytest.param({}, "meta", "meta", id="inherit-device"),
+        pytest.param({}, "cpu", "cpu", id="inherit-cpu"),
+        pytest.param({"enable_layerwise_offload": True}, "meta", "cpu", id="legacy-layer"),
+        pytest.param({"enable_submodule_offload": True}, "meta", "cpu", id="legacy-submodule"),
+        pytest.param({"enable_cpu_offload": True}, "meta", "cpu", id="legacy-module"),
+        pytest.param({"enable_distributed_layerwise_offload": True}, "meta", "cpu", id="legacy-distributed-layer"),
+        pytest.param({"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, "cpu", "meta", id="dit"),
+        pytest.param(
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["dit"],
+                    "layer_options": {"dit": {"resident_layers": 1}},
+                }
+            },
+            "cpu",
+            "meta",
+            id="dit-dlo",
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "module", "components": ["dit"]}}, "cpu", "meta", id="module-dit"
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, "meta", "cpu", id="text"
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}},
+            "meta",
+            "cpu",
+            id="both",
+        ),
+        pytest.param(
+            {"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}},
+            "meta",
+            "cpu",
+            id="module-text",
+        ),
+    ],
+)
+@pytest.mark.parametrize(("rank", "tp_size"), [(0, 1), (1, 2), (1, 1)], ids=["single", "shard", "outside"])
+def test_language_tower_initialization(
+    tmp_path, monkeypatch, tiny_encoder_group, config_kwargs, loader_device, language_device, rank, tp_size
+):
+    index = {
+        "_class_name": "MiniMaxH3ImagePipeline",
+        "_minimax_h3": {"partition": "image", "tasks": ["t2i", "edit"], "pdd_fused_heads": "heads.safetensors"},
+    }
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    parallel = DiffusionParallelConfig(ulysses_degree=2, text_encoder_tp_size=tp_size)
+    config = OmniDiffusionConfig(model=str(tmp_path), parallel_config=parallel, **config_kwargs)
+    transformer = torch.nn.Module()
+    transformer.arch = MiniMaxH3DiTArchConfig(audio_enabled=False)
+    transformer._diffusers_weights = False
+    transformer.adaln_cache = MiniMaxH3RuntimeAdalnCache()
+    transformer.independently_managed_offload_paths = lambda: ()
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", lambda od_config, quant_config, attention_cls: transformer)
+    monkeypatch.setattr(h3i.Qwen2TokenizerFast, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(h3i.Qwen3VLProcessor, "from_pretrained", lambda *args, **kwargs: None)
+    monkeypatch.setattr(h3i.MiniMaxH3ImageVAE, "from_pretrained", lambda *args, **kwargs: torch.nn.Module())
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(h3i, "_dit_rank_world", lambda: (None, rank, 2))
+    monkeypatch.setattr(
+        pipeline_minimax_h3,
+        "init_world_group",
+        lambda *, ranks, **kwargs: _EncoderShard(ranks.index(rank), len(ranks)),
+    )
+
+    with torch.device(loader_device):
+        pipeline = h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+    encoder = pipeline.text_encoder
+    assert encoder.device_target.type == "meta"
+    assert encoder.encoder_group.rank_in_group == (rank if rank < tp_size else -1)
+    assert any(source.prefix == "text_encoder." for source in pipeline.weights_sources) == (rank < tp_size)
+    if rank >= tp_size:
+        assert not encoder.is_loaded
+        assert not list(encoder.parameters())
+        return
+    assert encoder.text_model.embed_tokens.weight.shape[0] == 256 // tp_size
+    assert {weight.device.type for weight in encoder.text_model.parameters()} == {language_device}
+    assert {weight.device.type for weight in encoder.vision.parameters()} == {loader_device}
+    inv_freq = encoder.vision.rotary_pos_emb._inv_freq
+    assert inv_freq.dtype == torch.float32
+    assert inv_freq.device.type == "cpu"
+    torch.testing.assert_close(inv_freq, torch.tensor([1.0, 0.01]), rtol=0, atol=0)
+
+
+def test_resident_language_linears_are_processed_in_place(tiny_encoder_group, monkeypatch):
+    from vllm.config import LoadConfig
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    target = torch.device("meta")
+    encoder = h3i.MiniMaxH3Qwen3VLEncoder(
+        "unused", device=target, load_model=True, encoder_group=tiny_encoder_group, text_model_init_device=target
+    )
+    linears = [module for module in encoder.text_model.modules() if isinstance(module, LinearBase)]
+    assert linears
+    processed = []
+    process = UnquantizedLinearMethod.process_weights_after_loading
+
+    def record_device(method, layer):
+        processed.append((layer, layer.weight.device))
+        return process(method, layer)
+
+    monkeypatch.setattr(UnquantizedLinearMethod, "process_weights_after_loading", record_device)
+
+    loader = h3i.DiffusersPipelineLoader(LoadConfig(), od_config=OmniDiffusionConfig())
+    loader._process_weights_after_loading(encoder, torch.device("cpu"))
+    assert processed == [(layer, target) for layer in linears]
+    assert all(layer.weight.device == target for layer in linears)
+
+
+def test_language_tower_init_scope_preserves_cpu_reference_encoding(tiny_encoder_group):
+    from vllm.config import LoadConfig
+
+    cpu = torch.device("cpu")
+    inherited = h3i.MiniMaxH3Qwen3VLEncoder(
+        "unused", device=cpu, load_model=True, encoder_group=tiny_encoder_group
+    ).eval()
+    explicit = h3i.MiniMaxH3Qwen3VLEncoder(
+        "unused", device=cpu, load_model=True, encoder_group=tiny_encoder_group, text_model_init_device=cpu
+    ).eval()
+    generator = torch.Generator().manual_seed(17)
+    with torch.no_grad():
+        for weight in inherited.parameters():
+            weight.copy_(torch.rand(weight.shape, generator=generator) * 0.1)
+    explicit.load_state_dict(inherited.state_dict())
+    loader = h3i.DiffusersPipelineLoader(LoadConfig(), od_config=OmniDiffusionConfig())
+    loader._process_weights_after_loading(inherited, cpu)
+    loader._process_weights_after_loading(explicit, cpu)
+    ids = torch.tensor([10, 250, 11])
+    image = torch.arange(48, dtype=torch.float32).reshape(4, 12) / 48
+    image_grid = torch.tensor([[1, 2, 2]])
+    expected = inherited.encode_ids(ids, pixel_values=image, image_grid_thw=image_grid)
+    actual = explicit.encode_ids(ids, pixel_values=image, image_grid_thw=image_grid)
+    assert torch.isfinite(expected).all()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("config_kwargs", "expected_device"),
+    [
+        ({}, None),
+        pytest.param({"enable_layerwise_offload": True}, "cpu", id="legacy-layer"),
+        pytest.param({"enable_cpu_offload": True}, "cpu", id="legacy-module"),
+        pytest.param({"enable_distributed_layerwise_offload": True}, "cpu", id="legacy-distributed-layer"),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, "meta"),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, "cpu"),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}}, "cpu"),
+        ({"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}}, "cpu"),
+    ],
+)
+def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path, config_kwargs, expected_device):
+    from vllm_omni.diffusion.models.minimax_h3.adaln_cache import MiniMaxH3RuntimeAdalnCache
+
+    index = {
+        "_class_name": "MiniMaxH3ImagePipeline",
+        "_minimax_h3": {"partition": "image", "tasks": ["t2i", "edit"], "pdd_fused_heads": "heads.safetensors"},
+    }
+    (tmp_path / "model_index.json").write_text(json.dumps(index))
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
+    config = OmniDiffusionConfig(model=str(tmp_path), **config_kwargs)
+    transformer = torch.nn.Module()
+    transformer.arch = MiniMaxH3DiTArchConfig(audio_enabled=False)
+    transformer._diffusers_weights = False
+    transformer.independently_managed_offload_paths = lambda: ()
+    transformer.adaln_cache = MiniMaxH3RuntimeAdalnCache()
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", lambda od_config, quant_config, attention_cls: transformer)
+    monkeypatch.setattr(h3i.Qwen2TokenizerFast, "from_pretrained", lambda path, subfolder, local_files_only: None)
+    monkeypatch.setattr(h3i.Qwen3VLProcessor, "from_pretrained", lambda path, subfolder, local_files_only: None)
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("meta"))
+    monkeypatch.setattr(h3i, "_dit_rank_world", lambda: (None, 0, 1))
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_build_text_encoder_group", lambda self, size: None)
+    monkeypatch.setattr(
+        h3i.MiniMaxH3ImagePipeline, "_resolve_text_encoder_root", staticmethod(lambda index, root: str(root))
+    )
+    text_init_devices: list[torch.device | None] = []
+    target_devices: list[torch.device] = []
+
+    class EncoderConstructionReachedError(Exception):
+        pass
+
+    def record_encoder_placement(model_path, *, device, load_model, encoder_group, text_model_init_device=None):
+        assert load_model
+        text_init_devices.append(text_model_init_device)
+        target_devices.append(device)
+        raise EncoderConstructionReachedError
+
+    monkeypatch.setattr(h3i, "MiniMaxH3Qwen3VLEncoder", record_encoder_placement)
+    with torch.device("meta"), pytest.raises(EncoderConstructionReachedError):
+        h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+    assert text_init_devices == [torch.device(expected_device) if expected_device is not None else None]
+    assert target_devices == [torch.device("meta")]
+
+
+@pytest.mark.parametrize("text_init_device", [None, torch.device("cpu")])
+def test_text_init_device_only_changes_text_tower_placement(monkeypatch, text_init_device):
+    from transformers import Qwen3VLConfig
+    from vllm.model_executor import parameter as parameter_module
+
+    from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
+    from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+
+    config = Qwen3VLConfig(
+        text_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 256,
+        },
+        vision_config={
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "depth": 1,
+            "num_heads": 4,
+            "patch_size": 2,
+            "temporal_patch_size": 1,
+            "out_hidden_size": 32,
+            "num_position_embeddings": 16,
+            "spatial_merge_size": 2,
+            "deepstack_visual_indexes": [],
+        },
+    )
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+    monkeypatch.setattr(encoder_module, "_tp_range", lambda group: (0, 1))
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter_module, "get_tensor_model_parallel_world_size", lambda: 1)
+    with torch.device("meta"):
+        encoder = MiniMaxH3Qwen3VLEncoder(
+            "unused", device=torch.device("meta"), load_model=True, text_model_init_device=text_init_device
+        )
+
+    expected_text_device = "cpu" if text_init_device is not None else "meta"
+    assert encoder.text_model.embed_tokens.weight.device.type == expected_text_device
+    assert next(encoder.vision.parameters()).device.type == "meta"
 
 
 @pytest.mark.parametrize(
@@ -663,6 +1090,123 @@ def test_offloaded_text_encoder_is_released_after_the_encode(monkeypatch, offloa
     assert pipe.text_encoder.calls == (["load", "encode", "offload"] if offloaded else ["load", "encode"])
 
 
+class _HookableRecordingEncoder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(1))
+        self.calls: list[str] = []
+
+    def load_to_device(self):
+        self.calls.append("load")
+
+    def offload_to_cpu(self):
+        self.calls.append("offload")
+
+    def encode_ids(self, ids, **vision):
+        self.calls.append("encode")
+        return torch.zeros(ids.shape[0], 4, dtype=torch.bfloat16)
+
+    def forward(self, ids, **vision):
+        self.calls.append("forward")
+        return self.encode_ids(ids, **vision)
+
+
+def test_encode_text_triggers_sequential_offload_hook(monkeypatch):
+    from vllm_omni.diffusion.offloader import (
+        OffloadConfig,
+        OffloadStrategy,
+        has_sequential_offload_hook,
+        sequential_backend,
+    )
+    from vllm_omni.diffusion.offloader.sequential_backend import (
+        ModelLevelOffloadBackend,
+        SequentialOffloadHook,
+    )
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.transformer = torch.nn.Linear(2, 2)
+    pipe.text_encoder = _HookableRecordingEncoder()
+    pipe.tokenizer = None
+    pipe._dit_rank = 0
+    pipe.text_encoder_tp_size = 1
+    pipe.device = torch.device("cpu")
+    monkeypatch.setattr(
+        h3i, "minimax_h3_image_presentation", lambda *a, **k: (torch.zeros(5, dtype=torch.long), torch.zeros(5), 3)
+    )
+    monkeypatch.setattr(h3i, "_broadcast_tensor", lambda tensor, **k: tensor)
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: False)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "synchronize", lambda: None)
+    monkeypatch.setattr(sequential_backend.current_omni_platform, "get_free_memory", lambda: 0)
+
+    backend = ModelLevelOffloadBackend(
+        config=OffloadConfig(strategy=OffloadStrategy.MODEL_LEVEL, pin_cpu_memory=False),
+        device=torch.device("cpu"),
+    )
+    backend.enable(pipe)
+    assert getattr(pipe, "_model_cpu_offload_modules", None) is None
+    assert has_sequential_offload_hook(pipe.text_encoder)
+
+    events = pipe.text_encoder.calls
+    orig_to_cpu = SequentialOffloadHook._to_cpu
+    orig_to_gpu = SequentialOffloadHook._to_gpu
+
+    def _module_name(module: torch.nn.Module) -> str:
+        if module is pipe.transformer:
+            return "transformer"
+        if module is pipe.text_encoder:
+            return "text_encoder"
+        return type(module).__name__
+
+    def _recording_to_cpu(self, module: torch.nn.Module) -> None:
+        events.append(f"evict:{_module_name(module)}")
+        orig_to_cpu(self, module)
+
+    def _recording_to_gpu(self, module: torch.nn.Module) -> None:
+        events.append(f"load_to_device:{_module_name(module)}")
+        orig_to_gpu(self, module)
+
+    monkeypatch.setattr(SequentialOffloadHook, "_to_cpu", _recording_to_cpu)
+    monkeypatch.setattr(SequentialOffloadHook, "_to_gpu", _recording_to_gpu)
+
+    hidden, _ = pipe._encode_text("a prompt", [])
+    assert hidden.shape == (3, 4)
+    assert events == ["evict:transformer", "load_to_device:text_encoder", "forward", "encode"]
+
+    backend.disable()
+    assert not has_sequential_offload_hook(pipe.text_encoder)
+    events.clear()
+    hidden, _ = pipe._encode_text("a prompt", [])
+    assert hidden.shape == (3, 4)
+    assert events == ["load", "encode"]
+
+
+@pytest.mark.parametrize("rank,encoder_tp", [(0, 4), (1, 4), (3, 2)])
+def test_ascend_encoder_still_uses_rank_zero_broadcast(monkeypatch, mocker, rank, encoder_tp):
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.od_config = OmniDiffusionConfig()
+    pipe._dit_rank = rank
+    pipe.text_encoder_tp_size = encoder_tp
+    pipe.device = mocker.Mock(spec=torch.device, type="npu")
+    pipe.text_encoder = _RecordingEncoder()
+    encode = mocker.spy(pipe.text_encoder, "encode_ids")
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_uses_manual_component_offload", lambda self, c: False)
+    shared = torch.ones(3, 4, dtype=torch.bfloat16)
+    broadcast = mocker.patch.object(h3i, "_broadcast_tensor", return_value=shared)
+    ids = torch.zeros(5, dtype=torch.long)
+    hidden, tags = pipe._encode_text("prompt", [], prepared=(ids, ids, 3, {}))
+
+    assert hidden is shared and tags is ids
+    broadcast.assert_called_once()
+    if rank < encoder_tp:
+        encode.assert_called_once_with(ids, return_on_device=True)
+        assert broadcast.call_args.args[0].shape == (3, 4)
+    else:
+        encode.assert_not_called()
+        assert broadcast.call_args.args[0] is None
+
+
 def test_reference_limit_matches_model_metadata():
     from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 
@@ -705,7 +1249,8 @@ def test_request_reference_limit_and_order(count):
         assert parsed["canvas"] == (2048, 2048)
 
 
-def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
+@pytest.mark.parametrize("ascend", [False, True])
+def test_editing_refined_text_reuse_at_request_boundary(monkeypatch, ascend):
     import contextlib
     from types import SimpleNamespace
 
@@ -790,7 +1335,23 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
         torch.full((h * w // 4, h3i._LATENT_CHANNELS * 4), 0.25, dtype=torch.float32) for h, w in grids
     ]
 
-    def _encode_text(prompt, references):
+    if ascend:
+        # Exercise NPU edit dispatch but keep the tiny denoiser on CPU.
+        pipe.device = SimpleNamespace(type="npu")
+
+        @contextlib.contextmanager
+        def _cpu_denoise():
+            with monkeypatch.context() as patch:
+                patch.setattr(pipe, "device", torch.device("cpu"))
+                yield
+
+        pipe._resident_dit_layers_on_device = _cpu_denoise
+
+    prepared_inputs = (torch.zeros(4), torch.ones(4), 4, dict[str, torch.Tensor]())
+    pipe._prepare_text_inputs = lambda prompt, references: prepared_inputs
+
+    def _encode_text(prompt, references, *, prepared=None):
+        assert prepared is (prepared_inputs if ascend else None)
         base = float(len(prompt)) * 0.25
         hidden = torch.arange(16, dtype=torch.bfloat16).reshape(4, 4) * 0.05 + base
         return hidden, torch.ones(4, dtype=torch.long)
@@ -828,6 +1389,8 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
     monkeypatch.setattr(h3i, "is_forward_context_available", lambda: False)
     req1 = _make_edit_req("turn the bike red", "edit-1")
     out_off, calls_off, slots_off = _run(req1, reuse=False)
+    executor = vars(pipe).get("_text_executor")
+    assert (executor is not None) is ascend
     out_on, calls_on, slots_on = _run(req1, reuse=True)
     assert calls_off == 3 and all(slot is None for slot in slots_off)
     assert calls_on == 1 and slots_on[0] is not None and all(slot is slots_on[0] for slot in slots_on)
@@ -854,6 +1417,8 @@ def test_editing_refined_text_reuse_at_request_boundary(monkeypatch):
     assert torch.equal(out2_on, out2_off)
     assert not torch.equal(out2_on, out_on)
 
+    assert vars(pipe).get("_text_executor") is executor
+
 
 def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:
     from contextlib import nullcontext
@@ -867,7 +1432,7 @@ def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:
     pipe._prefill_adaln = False
     pipe._online_adaln = False
     pipe._reuse_refined_text = False
-    pipe.od_config = OmniDiffusionConfig(model="dummy")
+    pipe.od_config = OmniDiffusionConfig()
     pipe.progress_bar = lambda total: nullcontext(SimpleNamespace(update=lambda *a, **k: None))
     return pipe
 
@@ -972,7 +1537,8 @@ def test_image_residual_configuration(monkeypatch):
     pipe = _make_stub_denoise_pipeline(model).eval()
     pipe.num_steps = 6
     config = pipe.od_config
-    offloaded = OmniDiffusionConfig(model="dummy", enable_layerwise_offload=True)
+    config.cache_backend = "cache_dit"
+    offloaded = OmniDiffusionConfig(cache_backend="cache_dit", enable_layerwise_offload=True)
     monkeypatch.setattr(h3i.current_omni_platform, "is_npu", lambda: False)
     assert not pipe._supports_image_residual(quantized=False)
     monkeypatch.setattr(h3i.current_omni_platform, "is_npu", lambda: True)
@@ -982,7 +1548,10 @@ def test_image_residual_configuration(monkeypatch):
         (pipe, "num_steps", 5),
         (model, "_diffusers_weights", True),
         (config, "dtype", torch.float16),
-        (config, "cache_backend", "cache_dit"),
+        (config, "cache_backend", "none"),
+        (config, "diffusion_kv_cache_skip_step_indices", {4}),
+        (config.parallel_config, "tensor_parallel_size", 4),
+        (config.parallel_config, "cfg_parallel_size", 2),
         (config, "kv_isolate", True),
         (config, "lora_path", "adapter"),
         (config.parallel_config, "sequence_parallel_size", 2),
@@ -1025,24 +1594,19 @@ def test_image_residual_request_admission():
         assert pipe._new_image_residual(**eligible) is None
 
 
-def test_image_residual_schedule_contract():
-    """Default to final-step reuse and reject invalid schedules before inference."""
-    parse = h3i.MiniMaxH3ImagePipeline._residual_schedule
-    assert parse({}) == ((5,), 3)
-    for bad in (None, [], True, "5", [0], [6], [True], [1, 1], [2, 3], [4, 1], [1.5]):
-        with pytest.raises(ValueError, match="residual_steps"):
-            parse({"minimax_h3_image_residual_steps": bad})
-    for bad_edge in (True, 0, -1, 25, 2.5):
-        with pytest.raises(ValueError, match="edge_blocks"):
-            parse({"minimax_h3_image_residual_edge_blocks": bad_edge})
-
-
 @pytest.mark.parametrize(
-    "reuse,steps,edge",
-    [(False, [1, 3, 5], 3), (True, [1, 3, 5], 3), (True, [5], 3), (True, [2, 4], 12), (True, [3, 5], 6)],
+    "reuse,steps,edge,peer_miss",
+    [
+        (False, [1, 3, 5], 3, False),
+        (True, [1, 3, 5], 3, False),
+        (True, [5], 3, False),
+        (True, [2, 4], 12, False),
+        (True, [3, 5], 6, False),
+        (True, [5], 12, True),
+    ],
 )
 @torch.no_grad()
-def test_image_residual_keeps_all_pdd_heads_and_euler_updates(reuse, steps, edge):
+def test_image_residual_keeps_all_pdd_heads_and_euler_updates(reuse, steps, edge, peer_miss, monkeypatch):
     """Exercise the packed image loop and real DiT dispatch with scalar block updates."""
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3SPGather, MiniMaxH3SPPrepare
 
@@ -1057,12 +1621,16 @@ def test_image_residual_keeps_all_pdd_heads_and_euler_updates(reuse, steps, edge
             super().__init__()
             self.index = index
 
-        def forward(self, hidden, *, pending_gate=0, defer_gate=False, **unused):
-            """Consume the pending gate and apply or defer this step's update."""
+        def forward(self, hidden, *, combined_indices, pending_gate=None, defer_gate=False, **unused):
+            """Use the real pending-gate representation at each window boundary."""
+            from vllm_omni.diffusion.layers.indexed_modulation import indexed_gate
+
             calls.append(self.index)
-            hidden = hidden + pending_gate
-            update = len(heads) + 1
-            return (hidden, update) if defer_gate else hidden + update
+            if pending_gate is not None:
+                hidden = indexed_gate(hidden, *pending_gate, combined_indices)
+            assert defer_gate == (self.index != 49)
+            update = torch.full_like(hidden, len(heads) + 1)
+            return (hidden, (hidden.new_ones(64, 1), update)) if defer_gate else hidden + update
 
     def final_layer(hidden, *, pdd_step, **unused):
         """Record the PDD head and broadcast the scalar velocity to image channels."""
@@ -1080,11 +1648,35 @@ def test_image_residual_keeps_all_pdd_heads_and_euler_updates(reuse, steps, edge
     model._embed = lambda *, x, **unused: (x.new_zeros((x.shape[1], 1)), x.new_zeros(1))
     model.final_layer = final_layer
     pipe = _make_stub_denoise_pipeline(model).eval()
-    pipe._reuse_image_residual = reuse
-    pipe._residual_steps, pipe._residual_edge_blocks = pipe._residual_schedule(
-        {"minimax_h3_image_residual_steps": steps, "minimax_h3_image_residual_edge_blocks": edge}
-    )
-    result = pipe._denoise(
+    if reuse:
+        from vllm_omni.diffusion.cache.cachedit import CacheDiTBackend
+
+        pipe.supports_cache_dit = True
+        backend = CacheDiTBackend(
+            {
+                "Fn_compute_blocks": edge,
+                "Bn_compute_blocks": edge,
+                "steps_computation_mask": [int(i not in steps) for i in range(6)],
+            }
+        )
+        backend.enable(pipe)
+        backend.refresh(pipe, 6)
+    votes = []
+    if peer_miss:
+        from types import SimpleNamespace
+
+        cpu_group = object()
+        pipe.od_config.parallel_config.tensor_parallel_size = 2
+        monkeypatch.setattr(h3i, "get_tp_group", lambda: SimpleNamespace(cpu_group=cpu_group))
+
+        def disagree(vote, *, op, group):
+            """Simulate an absent peer delta after this rank has a valid local hit."""
+            assert group is cpu_group and op == torch.distributed.ReduceOp.MIN
+            votes.append(vote.item())
+            vote.zero_()
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", disagree)
+    inputs = dict(
         hidden=torch.zeros(2, 1),
         text_tags=torch.ones(2, dtype=torch.long),
         grids=[],
@@ -1094,15 +1686,24 @@ def test_image_residual_keeps_all_pdd_heads_and_euler_updates(reuse, steps, edge
         latent_w=256,
         num_steps=6,
     )
+    result = pipe._denoise(**inputs)
     assert heads == list(range(6))
     full = list(range(50))
-    hits = steps if reuse else []
+    hits = steps if reuse and not peer_miss else []
     short = full[:edge] + full[-edge:]
     assert calls == [i for step in range(6) for i in (short if step in hits else full)]
     sigmas = h3i.minimax_h3_image_run_sigmas(pipe.pdd_sigmas)
     velocities = [50 * (i + 1) - (50 - 2 * edge if i in hits else 0) for i in range(6)]
     expected = sum((sigmas[i] - sigmas[i + 1]) * v for i, v in enumerate(velocities))
     torch.testing.assert_close(result, torch.full_like(result, expected))
+    if peer_miss:
+        assert votes == [1]
+        backend.disable(pipe)
+        heads.clear()
+        calls.clear()
+        dense = pipe._denoise(**inputs)
+        assert heads == list(range(6)) and calls == full * 6
+        assert torch.equal(result, dense)
 
 
 def test_image_residual_tp_peer_miss(monkeypatch):

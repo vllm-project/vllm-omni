@@ -28,6 +28,7 @@ from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
 
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni import platforms
 from vllm_omni.config import omni_config as omni_config_module
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import (
@@ -840,6 +841,7 @@ def test_minicpmo_cuda_profiles_resolve_compilation_defaults_and_allow_cli_overr
     args = build_engine_args_dict_from_omni_stage_config(config.stage_by_id(0), model=str(tmp_path))
     resolved = OmniEngineArgs(**filter_dataclass_kwargs(OmniEngineArgs, args))
 
+    assert resolved.supports_local_pd_rotation is True
     assert resolved.scheduler_window_policy == (
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
     )
@@ -2471,6 +2473,7 @@ def test_sub_config_fields_match_structured_scopes():
         "linear_backend",
         "hf_overrides",
         "limit_mm_per_prompt",
+        "mm_encoder_tp_mode",
         "interleave_mm_strings",
         "renderer_num_workers",
         "media_io_kwargs",
@@ -2482,6 +2485,7 @@ def test_sub_config_fields_match_structured_scopes():
         "active_stream_window",
         "session_mode",
         "duplex_max_sessions",
+        "enable_whisper_paged_kv",
         "use_v2_model_runner",
         "enable_sleep_mode",
         "default_sampling_params",
@@ -2493,6 +2497,8 @@ def test_sub_config_fields_match_structured_scopes():
         "codec_frame_rate_hz",
         "supports_native_mrv2_data_plane",
         "supports_duplex_mrv2",
+        "duplex_verifier_method",
+        "supports_resumable_speech",
         "supports_live_sessions",
         "enforce_eager",
         "max_cudagraph_capture_size",
@@ -2522,6 +2528,8 @@ def test_sub_config_fields_match_structured_scopes():
         "dit_load_aware_config",
         "scheduling_metadata_adapter",
         "scheduler_window_policy",
+        "supports_local_pd_rotation",
+        "supports_parallel_graph_warmup",
     }
     vllm_load_fields = {f.name for f in fields(VllmLoadConfig)}
     assert issubclass(OmniStageLoadConfig, VllmLoadConfig)
@@ -3711,6 +3719,33 @@ def test_dlo_chunk_size_accepts_reference_kv_config():
     assert config.kv_offload_config == {"mode": "on"}
 
 
+def test_mh_moe_prefetch_overlap_layers_survives_cli_and_deploy_into_structured_config():
+    cli_config = _from_pipeline_key("hunyuan_image3_dit", cli_overrides={"mh_moe_prefetch_overlap_layers": 1})
+    assert cli_config.stage_by_id(0).diffusion_config.mh_moe_prefetch_overlap_layers == 1
+
+    pipeline = _resolve_pipeline_or_skip("hunyuan_image3_dit")
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0, mh_moe_prefetch_overlap_layers=1)])
+    deploy_config = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy)
+    assert deploy_config.stage_by_id(0).diffusion_config.mh_moe_prefetch_overlap_layers == 1
+
+
+@pytest.mark.parametrize("overlap_layers", [True, "1", 1.0])
+def test_mh_moe_prefetch_overlap_layers_projection_rejects_non_integers(overlap_layers):
+    with pytest.raises(ValidationError):
+        omni_config_module._DiffusionConfigProjection(mh_moe_prefetch_overlap_layers=overlap_layers)
+
+
+@pytest.mark.parametrize("overlap_layers", [2, -1, True, "1"])
+def test_mh_moe_prefetch_overlap_layers_rejects_values_other_than_0_or_1(overlap_layers):
+    with pytest.raises(ValueError, match="mh_moe_prefetch_overlap_layers must be one of"):
+        OmniDiffusionConfig(mh_moe_prefetch_overlap_layers=overlap_layers)
+
+
+def test_mh_moe_prefetch_overlap_layers_defaults_to_zero():
+    assert OmniDiffusionConfig().mh_moe_prefetch_overlap_layers == 0
+    assert OmniDiffusionConfig(mh_moe_prefetch_overlap_layers=1).mh_moe_prefetch_overlap_layers == 1
+
+
 @pytest.mark.parametrize(
     "chunk_size_mb,kv_config,error",
     [
@@ -4124,3 +4159,73 @@ def test_native_034_defaults_and_explicit_v1_rejection():
     assert OmniEngineArgs.__dataclass_fields__["use_v2_model_runner"].default is True
     with pytest.raises(ValueError, match="Model Runner V1 is not supported"):
         OmniEngineArgs(model="unused", use_v2_model_runner=False)
+
+
+def create_tts_config(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object] | None = None, path: str | None = None
+) -> VllmOmniConfig:
+    pipeline = _resolve_pipeline_or_skip("qwen3_tts")
+    monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **kwargs: pipeline)
+    config = StageConfigFactory.create_from_model(
+        "test-model", trust_remote_code=True, cli_overrides=overrides or {}, deploy_config_path=path
+    )
+    assert config is not None
+    return config
+
+
+@pytest.mark.parametrize("platform", ["npu", "cuda", "rocm"])
+def test_qwen3_tts_default_prefill_grid(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+    config = create_tts_config(monkeypatch)
+    talker = config.stage_by_id(0)
+    compilation = talker.compilation_config
+    if platform == "npu":
+        default = [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64]
+        assert compilation.prefill_cudagraph_capture_token_sizes == [*default, 96, 128, 160]
+        assert compilation.decode_cudagraph_capture_request_sizes is None
+        assert compilation.cudagraph_capture_sizes is None
+        assert talker.scheduler_config.max_num_seqs == 64
+        assert talker.scheduler_config.max_num_batched_tokens == 512
+    else:
+        assert compilation is None or compilation.prefill_cudagraph_capture_token_sizes is None
+    decoder = config.stage_by_id(1).compilation_config
+    assert decoder is None or decoder.prefill_cudagraph_capture_token_sizes is None
+
+
+@pytest.mark.parametrize(
+    "overrides,expected_prefill,expected_limit,expected_sizes",
+    [
+        ({"stage_0_compilation_config": {"max_prefill_cudagraph_capture_tokens": 32}}, None, 32, None),
+        ({"stage_0_compilation_config": {"prefill_cudagraph_capture_token_sizes": [8, 16]}}, [8, 16], None, None),
+        ({"stage_0_compilation_config": {"cudagraph_capture_sizes": [1, 8]}}, None, None, [1, 8]),
+        ({"stage_0_max_num_seqs": 32}, None, None, None),
+        ({"stage_0_max_num_batched_tokens": 256}, None, None, None),
+        ({"stage_0_enforce_eager": True}, None, None, None),
+    ],
+)
+def test_qwen3_tts_prefill_grid_respects_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    overrides: dict[str, object],
+    expected_prefill: list[int] | None,
+    expected_limit: int | None,
+    expected_sizes: list[int] | None,
+) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
+    config = create_tts_config(monkeypatch, overrides)
+    compilation = config.stage_by_id(0).compilation_config
+    assert compilation.prefill_cudagraph_capture_token_sizes == expected_prefill
+    assert compilation.max_prefill_cudagraph_capture_tokens == expected_limit
+    assert compilation.cudagraph_capture_sizes == expected_sizes
+
+
+def test_qwen3_tts_explicit_deploy_unchanged(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(platforms.current_omni_platform, "device_name", "npu")
+    default = _DEPLOY_DIR / "qwen3_tts.yaml"
+    config = create_tts_config(monkeypatch, path=str(default))
+    assert not config.stage_by_id(0).compilation_config_overridden
+    assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None
+    custom = tmp_path / default.name
+    custom.write_bytes(default.read_bytes())
+    config = create_tts_config(monkeypatch, path=str(custom))
+    assert config.stage_by_id(0).compilation_config_overridden
+    assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None

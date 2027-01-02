@@ -10,7 +10,7 @@
 - Task: Omni multimodal chat — accepts text / image / audio / video input;
   emits text and 24 kHz mono speech in the same response
 - Mode: Online full-duplex serving over the OpenAI Realtime protocol
-  (`/v1/realtime?duplex=1`, alias `/v1/duplex`), the OpenAI-compatible
+  (`/v1/realtime?duplex=1`), the OpenAI-compatible
   `/v1/chat/completions` API (plus Gradio demo) on the same server, and
   offline turn-based inference via `Omni.generate`. Besides those the server
   exposes only `/v1/models` and `/health`; the other turn-based HTTP routes
@@ -140,6 +140,7 @@ dependencies and set the evaluation devices to match your GPU visibility.
 
 ## References
 
+- [Single-card Ascend 950DT serving](MiniCPM-o-4_5-NPU-950DT.md).
 - [Two-card Ascend features and serving](MiniCPM-o-4_5-Ascend.md).
 
 - Default deploy configs (auto-loaded by HF `model_type=minicpmo` +
