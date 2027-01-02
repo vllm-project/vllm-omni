@@ -2326,7 +2326,7 @@ stages:
         assert stages[1].yaml_engine_args["inline_diffusion"] is True
         sampling = stages[1].yaml_extras["default_sampling_params"]
         if "turbo" in deploy_name:
-            assert sampling["num_inference_steps"] == 5
+            assert sampling["num_inference_steps"] == 4
             assert sampling["extra_args"] == {"flow_shift": 6.0, "audio_flow_shift": 3.0}
         else:
             assert sampling["num_inference_steps"] == 50
@@ -2337,8 +2337,33 @@ stages:
         assert turbo_stages[1].yaml_engine_args["model_loaded"] == stages[1].yaml_engine_args["model_loaded"]
         assert turbo_stages[0].yaml_engine_args["hf_overrides"] == stages[0].yaml_engine_args["hf_overrides"]
         turbo_sampling = turbo_stages[1].yaml_extras["default_sampling_params"]
-        assert turbo_sampling["num_inference_steps"] == 5
+        assert turbo_sampling["num_inference_steps"] == 4
         assert turbo_sampling["extra_args"] == {"flow_shift": 6.0, "audio_flow_shift": 3.0}
+
+    @pytest.mark.parametrize(
+        "deploy_name",
+        [
+            "minimax_h3_disaggregated_turbo.yaml",
+            "minimax_h3_disaggregated_turbo_nixl.yaml",
+        ],
+    )
+    def test_minimax_h3_turbo_deploy_defaults_match_four_step_adapter(self, deploy_name):
+        from types import SimpleNamespace
+
+        from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+        from vllm_omni.diffusion.models.minimax_h3.lora import parse_turbo_filename
+
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated"]
+        deploy = load_deploy_config(Path(get_deploy_config_path(deploy_name)))
+        stages = merge_pipeline_deploy(pipeline, deploy)
+        sampling = stages[1].yaml_extras["default_sampling_params"]
+        spec = parse_turbo_filename("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors")
+        assert spec is not None
+        adapter_pipeline = object.__new__(MiniMaxH3Pipeline)
+        adapter_pipeline._validate_turbo_sampling(
+            SimpleNamespace(num_inference_steps=sampling["num_inference_steps"], extra_args=sampling["extra_args"]),
+            spec,
+        )
 
     @pytest.mark.parametrize(
         ("deploy_name", "pipeline_key"),
