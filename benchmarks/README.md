@@ -88,6 +88,14 @@ StreamOV repository (SOVBench-O: 172 sessions / 969 groups / 1739 turns).
   (Real-time / Recall / Proactive), per group size, per session length; per-turn predictions
   are saved for independent rescoring
 
+### [Robot](robot/README.md) — Multi-Robot Policy Serving
+
+Model-agnostic benchmark for robot policies served over the OpenPI endpoint (`/v1/realtime/robot/openpi`): N simulated robots, one websocket each, swept over robot counts.
+
+- **Layout**: `robot/bench_robot.py` (driver), `robot/robot_workload.py` (observation profiles, pacing), `robot/robot_metrics.py`
+- **Pacing**: back-to-back, synchronous at a control rate, or asynchronous with prefetch
+- **Key metrics**: latency percentiles (first step vs. steady state), throughput, robot stall time, deadline misses, robots per server under a deadline, concurrent-vs-alone action parity
+
 ### Common serving metrics framework
 
 `vllm_omni/benchmarks/` extends `vllm bench serve --omni` with Omni-specific datasets, backends, and multimodal metrics. Key metrics include:
