@@ -42,6 +42,11 @@ from vllm_omni.engine.stage_init_utils import (
     maybe_apply_cfg_scheduler_patches,
     set_death_signal,
 )
+from vllm_omni.engine.startup_timing_config import (
+    build_startup_timing_dir,
+    configure_process_startup_timing,
+    get_startup_timing_root,
+)
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -322,6 +327,7 @@ class StageEngineCoreProc(EngineCoreProc):
         omni_replica_id: int = 0,
         omni_parallel_stage_init: bool = False,
         omni_handshake_timeout_s: float | None = None,
+        omni_startup_launch_id: str | None = None,
         **kwargs: Any,
     ) -> None:
         """Launch StageEngineCoreProc busy loop in background process.
@@ -383,6 +389,15 @@ class StageEngineCoreProc(EngineCoreProc):
             # Setting this env var allows the same graceful fallback to work.
             os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
             os.environ["VLLM_OMNI_REPLICA_ID"] = str(max(int(omni_replica_id), 0))
+
+            configure_process_startup_timing(
+                build_startup_timing_dir(
+                    get_startup_timing_root(),
+                    stage_id=omni_stage_id,
+                    replica_id=omni_replica_id,
+                    launch_id=omni_startup_launch_id,
+                )
+            )
 
             vllm_config = kwargs.get("vllm_config")
             model_config = getattr(vllm_config, "model_config", None)
