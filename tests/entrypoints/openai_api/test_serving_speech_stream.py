@@ -25,6 +25,7 @@ from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
 from vllm_omni.entrypoints.openai.tts_adapters.base import TTSModelAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.qwen3_tts import Qwen3TTSAdapter
+from vllm_omni.errors import OmniServerError
 from vllm_omni.model_executor.stage_input_processors import streaming_text_frontend as frontend_module
 from vllm_omni.model_executor.stage_input_processors.forced_aligner import ALIGNER_WORDS_KEY
 from vllm_omni.model_executor.stage_input_processors.streaming_text_commitment import CommitmentTextFrontend
@@ -1859,7 +1860,18 @@ class TestStreamingSpeechWebSocket:
 
                 assert ws.receive_json() == {"type": "session.done", "utterance_index": 0, "total_sentences": 1}
 
-    def test_streaming_generation_error_marks_audio_done(self, mocker: MockerFixture):
+    @pytest.mark.parametrize(
+        ("failure", "metadata"),
+        [
+            pytest.param(RuntimeError("stream boom"), {}, id="generic"),
+            pytest.param(
+                OmniServerError("CFG companion deadline exceeded", status_code=504, error_type="GatewayTimeoutError"),
+                {"code": 504, "error_type": "GatewayTimeoutError"},
+                id="cfg-companion-timeout",
+            ),
+        ],
+    )
+    def test_streaming_generation_error_marks_audio_done(self, mocker: MockerFixture, failure, metadata):
         speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
         speech_service._generate_audio_bytes = mocker.AsyncMock(return_value=(b"", "audio/wav"))
         speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-stream-err", object(), {}))
@@ -1880,7 +1892,7 @@ class TestStreamingSpeechWebSocket:
         ):
             _fill_audio_format(audio_format)
             yield b"\x01\x02"
-            raise RuntimeError("stream boom")
+            raise failure
 
         speech_service._generate_pcm_chunks = mock_generate_pcm_chunks
         app, _ = _build_test_app(speech_service)
@@ -1902,7 +1914,8 @@ class TestStreamingSpeechWebSocket:
                 assert ws.receive_bytes() == b"\x01\x02"
                 assert ws.receive_json() == {
                     "type": "error",
-                    "message": "Generation failed for utterance 0, sentence 0: stream boom",
+                    "message": f"Generation failed for utterance 0, sentence 0: {failure}",
+                    **metadata,
                     "partial_audio": True,
                     "action": "discard",
                 }

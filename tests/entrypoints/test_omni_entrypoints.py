@@ -34,6 +34,7 @@ from vllm_omni.entrypoints.omni_base import OmniBase, OmniEngineDeadError
 from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.errors import (
     OmniClientError,
+    OmniServerError,
     client_error_from_metadata,
     client_error_metadata,
     is_client_error_status,
@@ -1340,6 +1341,35 @@ def test_non_fatal_non_4xx_status_raises_runtime(status_code: int | None):
 
     assert not isinstance(exc_info.value, OmniClientError)
     assert str(exc_info.value) == "server side failure"
+
+
+@pytest.mark.asyncio
+async def test_non_fatal_gateway_timeout_preserves_request_status(monkeypatch):
+    def enqueue_timeout(engine, msg):
+        engine.output_q.put_nowait(
+            ErrorMessage(
+                request_id=msg["request_id"],
+                stage_id=0,
+                error="CFG companion deadline exceeded",
+                status_code=504,
+                error_type="GatewayTimeoutError",
+            )
+        )
+
+    engine = FakeAsyncOmniEngine(stage_metadata=LLM_DIFFUSION_META, on_add_request=enqueue_timeout)
+    _patch_engine(monkeypatch, engine)
+    app = AsyncOmni("dummy-model")
+    try:
+        with pytest.raises(OmniServerError) as exc_info:
+            async for _ in app.generate(prompt="draw a lighthouse", request_id="req-1", output_modalities=["image"]):
+                pytest.fail("A timed-out request must not yield an image")
+        assert exc_info.value.status_code == 504
+        assert exc_info.value.error_type == "GatewayTimeoutError"
+        assert str(exc_info.value) == "CFG companion deadline exceeded"
+        assert "req-1" not in app.request_states
+        assert engine.is_alive()
+    finally:
+        app.shutdown()
 
 
 def _make_enqueue_client_error(

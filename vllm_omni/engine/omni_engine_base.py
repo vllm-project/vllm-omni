@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import math
 import queue
 import threading
 import time
@@ -163,6 +164,7 @@ class OmniEngineBase:
     _transfer_emitter: Any = None
     _prom_metrics: Any = None
     _enable_orch_monitor: bool = False
+    _cfg_companion_timeout_s: float = 600.0
     _client_config: OmniClientConfig | None = None
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
@@ -184,6 +186,7 @@ class OmniEngineBase:
         trust_remote_code: bool | None = None,
         client_config: OmniClientConfig | None = None,
         otlp_traces_endpoint: str | None = None,
+        cfg_companion_timeout: float = 600.0,
         **kwargs: Any,
     ) -> None:
         from vllm_omni.tracing import create_tracer_provider
@@ -239,6 +242,9 @@ class OmniEngineBase:
         self._omni_heartbeat_timeout: float = float(kwargs.get("omni_heartbeat_timeout") or 30.0)
         if self._omni_heartbeat_timeout <= 0:
             raise ValueError(f"--omni-heartbeat-timeout must be > 0, got {self._omni_heartbeat_timeout}")
+        self._cfg_companion_timeout_s = float(cfg_companion_timeout)
+        if not math.isfinite(self._cfg_companion_timeout_s) or self._cfg_companion_timeout_s <= 0:
+            raise ValueError(f"--cfg-companion-timeout must be finite and > 0, got {self._cfg_companion_timeout_s}")
         # Concurrent same-device stage init (admission + SH/EX phase locks).
         # Sourced from the parallel_stage_init orchestrator/CLI arg (config,
         # not an env var); default False preserves serial init.
@@ -572,6 +578,7 @@ class OmniEngineBase:
                 log_stats=self._log_stats,
                 collect_stage_metrics=self._collect_stage_metrics,
                 enable_orch_monitor=self._enable_orch_monitor,
+                cfg_companion_timeout=self._cfg_companion_timeout_s,
             )
             if self._weight_sharing_config is not None:
                 orchestrator.weight_sharing = self._runtime.sharing

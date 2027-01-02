@@ -54,7 +54,7 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _read_upload_limited,
     _reference_video_decode_spec,
 )
-from vllm_omni.errors import GuardrailViolationError
+from vllm_omni.errors import GuardrailViolationError, OmniServerError
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -6588,3 +6588,35 @@ async def test_repeated_video_delete_allows_pending_cleanup_to_finish(monkeypatc
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_async_cfg_timeout_preserves_504_on_retrieve(test_client, mocker: MockerFixture):
+    message = "CFG companion deadline exceeded: video__neg"
+    mocker.patch.object(
+        OmniOpenAIServingVideo,
+        "generate_video_bytes",
+        side_effect=OmniServerError(message, status_code=504, error_type="GatewayTimeoutError"),
+    )
+    response = test_client.post("/v1/videos", data={"prompt": "timeout prompt"})
+    assert response.status_code == 200
+    video_id = response.json()["id"]
+
+    failed = _wait_for_status(test_client, video_id, VideoGenerationStatus.FAILED.value)
+    assert failed["error"]["code"] == 504
+    assert failed["error"]["message"] == message
+
+    retrieve = test_client.get(f"/v1/videos/{video_id}")
+    assert retrieve.status_code == 504
+    assert retrieve.json()["error"]["code"] == 504
+
+
+def test_sync_cfg_timeout_preserves_504(test_client, mocker: MockerFixture):
+    message = "CFG companion deadline exceeded: video__neg"
+    mocker.patch.object(
+        OmniOpenAIServingVideo,
+        "generate_video_bytes",
+        side_effect=OmniServerError(message, status_code=504, error_type="GatewayTimeoutError"),
+    )
+    response = test_client.post("/v1/videos/sync", data={"prompt": "timeout prompt"})
+    assert response.status_code == 504
+    assert response.json()["detail"] == message

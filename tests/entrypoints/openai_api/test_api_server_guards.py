@@ -79,6 +79,7 @@ from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server, stores
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
+from vllm_omni.errors import OmniClientError, OmniServerError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1934,6 +1935,106 @@ def test_chat_cache_miss_preserves_native_retryable_error_at_http_boundary(mocke
         error = response.json()["error"]
     assert error["type"] == "ServiceUnavailableError"
     assert error["code"] == 503
+
+
+@pytest.mark.parametrize(
+    ("failure", "status_code", "error_type", "stream"),
+    [
+        pytest.param(
+            OmniServerError(
+                "CFG companion deadline exceeded: image__neg", status_code=504, error_type="GatewayTimeoutError"
+            ),
+            504,
+            "GatewayTimeoutError",
+            False,
+            id="cfg-companion-timeout",
+        ),
+        pytest.param(
+            OmniClientError("Request limit", status_code=429, error_type="RateLimitError"),
+            429,
+            "RateLimitError",
+            False,
+            id="request-limit",
+        ),
+        pytest.param(ValueError("Invalid sampling parameter"), 400, "BadRequestError", False, id="validation"),
+        pytest.param(asyncio.CancelledError("Client disconnected"), 400, "BadRequestError", False, id="cancellation"),
+        pytest.param(RetryableRequestError("Cache miss"), 503, "ServiceUnavailableError", False, id="retryable"),
+        pytest.param(
+            OmniServerError(
+                "CFG companion deadline exceeded: image__neg", status_code=504, error_type="GatewayTimeoutError"
+            ),
+            504,
+            "GatewayTimeoutError",
+            True,
+            id="streaming-cfg-companion-timeout",
+        ),
+        pytest.param(
+            OmniClientError("Request limit", status_code=429, error_type="RateLimitError"),
+            429,
+            "RateLimitError",
+            True,
+            id="streaming-request-limit",
+        ),
+    ],
+)
+def test_bagel_chat_preserves_request_errors(mocker, failure, status_code, error_type, stream):
+    from vllm.sampling_params import SamplingParams
+
+    from tests.helpers.serving_chat import build_serving_chat, parse_sse_chunks
+    from vllm_omni.config.stage_config import DeployConfig, merge_pipeline_deploy
+    from vllm_omni.entrypoints.openai.utils import get_stage_type
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.model_executor.models.bagel.pipeline import BAGEL_PIPELINE
+
+    engine = mocker.MagicMock(errored=False, output_modalities=["text", "image"])
+    engine.stage_configs = merge_pipeline_deploy(BAGEL_PIPELINE, DeployConfig())
+    assert [get_stage_type(stage) for stage in engine.stage_configs] == ["llm", "diffusion"]
+    engine.default_sampling_params_list = [SamplingParams(), OmniDiffusionSamplingParams()]
+    engine.resolve_entry_stage_id.return_value = 0
+    engine.renderer = mocker.Mock(spec=HfRenderer, tokenizer=None)
+    engine.renderer.resolve_chat_params.side_effect = lambda params: params
+
+    async def failed_generation(**_kwargs):
+        raise failure
+        yield  # pragma: no cover
+
+    engine.generate.side_effect = failed_generation
+    serving_chat = build_serving_chat(
+        engine_client=engine,
+        models=OpenAIServingModels(engine, [BaseModelPath(name="BAGEL", model_path="unused")]),
+    )
+    serving_chat.online_renderer.validate_chat_template.return_value = None
+    mocker.patch.object(serving_chat, "_check_model", return_value=None)
+    mocker.patch.object(serving_chat, "_maybe_get_adapters", return_value=None)
+    mocker.patch.object(serving_chat, "_preprocess_chat", return_value=([], [{"prompt": "draw a lighthouse"}]))
+    app = FastAPI()
+    app.state.openai_serving_chat = serving_chat
+    app.include_router(api_server.router)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "BAGEL",
+                "messages": [{"role": "user", "content": "draw a lighthouse"}],
+                "modalities": ["image"],
+                "negative_prompt": "blurry",
+                "stream": stream,
+            },
+        )
+
+    engine.generate.assert_called_once()
+    assert engine.generate.call_args.kwargs["prompt"]["negative_prompt"] == "blurry"
+    assert response.status_code == (200 if stream else status_code)
+    if stream:
+        events = parse_sse_chunks(response.text.splitlines())
+        errors = [event["error"] for event in events if "error" in event]
+        assert len(errors) == 1
+        assert response.text.endswith("data: [DONE]\n\n")
+        assert response.text.count("data: [DONE]") == 1
+        error = errors[0]
+    else:
+        error = response.json()["error"]
+    assert (error["code"], error["type"], error["message"]) == (status_code, error_type, str(failure))
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import math
 import os
 import shutil
 import threading
@@ -98,7 +99,12 @@ from vllm_omni.engine.shared_request_queue import SharedRequestQueue
 from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
 from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
 from vllm_omni.engine.stage_init_utils import StageMetadata
-from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
+from vllm_omni.engine.stage_pool import (
+    StageDispatchCancelledError,
+    StagePool,
+    StageRequestMetrics,
+    StageUnavailableError,
+)
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
 from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
 from vllm_omni.metrics import definitions as metric_defs
@@ -418,6 +424,7 @@ class OrchestratorRequestState:
     pending_upstream_first_audio: tuple[int, OmniEngineCoreOutput] | None = None
     pending_first_audio_outputs: list[tuple[int, int, Any]] = field(default_factory=list)
     trace: RequestTrace | None = None
+    cfg_companion_timed_out: bool = False
 
 
 @dataclass
@@ -504,6 +511,8 @@ class OrchestratorBase:
     _dit_load_fail_count: dict[tuple[int, int], int] | None = None
     _DIT_LOAD_POLL_INTERVAL_S: float = 0.01
     _DIT_LOAD_EVICT_THRESHOLD: int = 5
+    _cfg_companion_timeout_s: float = 600.0
+    _cfg_companion_reaper_interval_s: float = 1.0
 
     def __init__(
         self,
@@ -525,6 +534,7 @@ class OrchestratorBase:
         enable_orch_monitor: bool = False,
         tracer: Tracer | None = None,
         dit_load_aware_config: list[dict[str, Any]] | None = None,
+        cfg_companion_timeout: float = 600.0,
     ) -> None:
         self.tracer = tracer
         self.request_async_queue = request_async_queue
@@ -571,6 +581,10 @@ class OrchestratorBase:
         )
 
         self._cfg_tracker = CfgCompanionTracker()
+        self._cfg_companion_timeout_s = float(cfg_companion_timeout)
+        if not math.isfinite(self._cfg_companion_timeout_s) or self._cfg_companion_timeout_s <= 0:
+            raise ValueError(f"cfg_companion_timeout must be finite and > 0, got {self._cfg_companion_timeout_s}")
+        self._cfg_companion_reaper_interval_s = min(1.0, self._cfg_companion_timeout_s)
         self._stage_input_processors: dict[int, Any] = {}
         self._prompt_processing_lock = threading.RLock()
         self._stage_input_submission_locks: dict[int, asyncio.Lock] = {}
@@ -699,6 +713,12 @@ class OrchestratorBase:
                     name="shared-request-admission",
                 )
             )
+        tasks.append(
+            asyncio.create_task(
+                self._cfg_companion_reaper_loop(),
+                name="orchestrator-cfg-companion-reaper",
+            )
+        )
         for index, coro in enumerate(self._background_tasks()):
             tasks.append(asyncio.create_task(coro, name=f"orchestrator-background-{index}"))
         if membership_watcher is not None:
@@ -881,6 +901,62 @@ class OrchestratorBase:
                 break
             else:
                 logger.warning("[Orchestrator] Unknown message type: %s", msg_type)
+
+    async def _cfg_companion_reaper_loop(self) -> None:
+        """Fail deferred CFG parents whose companion bundle stops progressing."""
+        while not self._shutdown_event.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._shutdown_event.wait(),
+                    timeout=self._cfg_companion_reaper_interval_s,
+                )
+            except asyncio.TimeoutError:
+                await self._reap_expired_cfg_parents()
+
+    async def _reap_expired_cfg_parents(self, *, now: float | None = None) -> int:
+        """Claim the entire expired batch before yielding and report each timeout before aborting stages."""
+        expired = self._cfg_tracker.pop_expired_parents(
+            self._cfg_companion_timeout_s,
+            now=now,
+        )
+        for parent_id, _ in expired:
+            for request_id in [parent_id, *self._cfg_tracker.get_companion_request_ids(parent_id).values()]:
+                req_state = self.request_states.get(request_id)
+                if req_state is not None:
+                    req_state.cfg_companion_timed_out = True
+        for parent_id, deferred in expired:
+            companion_ids = list(self._cfg_tracker.get_companion_request_ids(parent_id).values())
+            pending_companions = [
+                companion_id for companion_id in companion_ids if not self._cfg_tracker.is_companion_done(companion_id)
+            ]
+            pending_summary = ", ".join(pending_companions) or "<unknown>"
+            logger.error(
+                "[Orchestrator] CFG companion deadline exceeded for parent %s after %.3fs; pending=%s",
+                parent_id,
+                self._cfg_companion_timeout_s,
+                pending_companions,
+            )
+            await self.output_async_queue.put(
+                ErrorMessage(
+                    request_id=parent_id,
+                    stage_id=deferred["stage_id"],
+                    status_code=HTTPStatus.GATEWAY_TIMEOUT.value,
+                    error_type="GatewayTimeoutError",
+                    error=(
+                        "CFG companion deadline exceeded after "
+                        f"{self._cfg_companion_timeout_s:g}s while waiting for "
+                        f"companion requests: {pending_summary}"
+                    ),
+                )
+            )
+        for parent_id, _ in expired:
+            await self._cleanup_request_ids(
+                [parent_id],
+                abort=True,
+                release_owners=True,
+                trace_error="GatewayTimeoutError",
+            )
+        return len(expired)
 
     # ---- Template seams filled by the turn-based / duplex subclasses ----
 
@@ -1242,7 +1318,7 @@ class OrchestratorBase:
                 req_state = self.request_states.get(parent_id) if parent_id is not None else None
                 if req_state is not None and (getattr(eco, "is_segment_finished", False) or req_state.session_owned):
                     req_state = None
-            if req_state is None:
+            if req_state is None or req_state.cfg_companion_timed_out:
                 # Stage 0's sender lives on the frontend. Deliver its cache
                 # feedback even after cancellation; consumers may drop the error
                 # only after the engine has invalidated those stale entries.
@@ -2060,6 +2136,9 @@ class OrchestratorBase:
         ``request_id`` overrides ``output.request_id``, e.g. the request of a failed n > 1 sample.
         """
         request_id = request_id or output.request_id
+        req_state = self.request_states.get(request_id)
+        if req_state is not None and req_state.cfg_companion_timed_out:
+            return
         if self._cfg_tracker.is_companion(request_id):
             parent_id = self._cfg_tracker.get_parent_id(request_id) or request_id
         else:
@@ -2190,7 +2269,7 @@ class OrchestratorBase:
         stage_has_live = bool(pool.live_replica_ids())
         failed_ids: list[str] = []
         for req_id, req_state in list(self.request_states.items()):
-            if stage_id not in req_state.stage_submit_ts:
+            if req_state.cfg_companion_timed_out or stage_id not in req_state.stage_submit_ts:
                 continue
             bound = pool.get_bound_replica_id(req_id)
             if bound == replica_id or not stage_has_live:
@@ -2320,6 +2399,8 @@ class OrchestratorBase:
         try:
             await dispatch()
             return True
+        except StageDispatchCancelledError:
+            return False
         except NativeKVHandoffError as e:
             await self._fail_request_client_error(
                 req_id,
@@ -2463,6 +2544,8 @@ class OrchestratorBase:
                 orphaned_parents.setdefault(pid, rid)
         for pid, cid in orphaned_parents.items():
             parent_state = self.request_states.get(pid)
+            if parent_state is not None and parent_state.cfg_companion_timed_out:
+                continue
             if parent_state is not None and parent_state.trace is not None:
                 parent_state.trace.fail("cfg_companion_lost")
             deferred = self._cfg_tracker.pop_pending_parent(pid)
@@ -2637,7 +2720,7 @@ class OrchestratorBase:
 
         for request_id in request_ids:
             req_state = self.request_states.get(request_id)
-            if req_state is None:
+            if req_state is None or req_state.cfg_companion_timed_out:
                 continue
             if req_state.session_owned:
                 await self._finish_session_owned_raw_terminal(stage_id, replica_id, request_id, req_state, pool)
@@ -2748,6 +2831,8 @@ class OrchestratorBase:
         stage_metrics: Any,
     ) -> None:
         """Route a processed output: send to frontend and/or forward."""
+        if req_state.cfg_companion_timed_out:
+            return
         req_id = output.request_id
         finished = output.finished
         submit_ts = req_state.stage_submit_ts.get(stage_id)
@@ -3316,7 +3401,7 @@ class OrchestratorBase:
 
             req_id = raw_output.request_id
             req_state = self.request_states.get(req_id)
-            if req_state is None:
+            if req_state is None or req_state.cfg_companion_timed_out:
                 continue
             if req_state.yield_stage_id == stage_id:
                 # A yielding request returns the next stage input once its stage finishes.
@@ -3445,7 +3530,7 @@ class OrchestratorBase:
         next_logical = self._resolve_next_stage_id(src_stage_id, target_stage_id)
         guard = self._shared_requests.submission(req_id) if self._shared_requests is not None else nullcontext(True)
         async with guard as allowed:
-            if not allowed:
+            if not allowed or req_state.cfg_companion_timed_out:
                 return
             await self._dispatch_or_fail_request(
                 lambda: self._forward_to_next_stage_unguarded(
@@ -4802,7 +4887,7 @@ class Orchestrator(OrchestratorBase):
         request = msg.prompt
         final_stage_id = msg.final_stage_id
         req_state = self.request_states.get(request_id)
-        if req_state is None:
+        if req_state is None or req_state.cfg_companion_timed_out:
             # Streaming updates always follow the first-chunk add_request
             # through the same ordered submission queue, so an unknown id
             # here can only mean the request already finished or was
@@ -4810,7 +4895,7 @@ class Orchestrator(OrchestratorBase):
             # resurrect a headless session that keeps cycling through the
             # stages with nobody consuming its outputs (issue #4271).
             logger.warning(
-                "[Orchestrator] streaming_update for unknown req=%s; dropping (request finished or aborted)",
+                "[Orchestrator] streaming_update for inactive req=%s; dropping (request finished or aborted)",
                 request_id,
             )
             return
@@ -4846,7 +4931,7 @@ class Orchestrator(OrchestratorBase):
         sampling_params_list = msg.sampling_params_list
 
         parent_state = self.request_states.get(parent_id)
-        if parent_state is None:
+        if parent_state is None or parent_state.cfg_companion_timed_out:
             logger.info(
                 "[Orchestrator] Dropping CFG companion %s (role=%s): parent %s is no longer active",
                 companion_id,

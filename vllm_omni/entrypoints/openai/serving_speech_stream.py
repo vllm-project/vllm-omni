@@ -50,6 +50,7 @@ Protocol:
         {"type": "session.done", "utterance_index": 0, "total_sentences": N}
         {"type": "session.pong"} # Response to ping message
         {"type": "error", "message": "..."}
+        {"type": "error", "message": "...", "code": 504, "error_type": "GatewayTimeoutError"}
         # session.done ends the flushed utterance, not the connection.
         # utterance_index counts input.done flushes. sentence_index counts
         # TTS requests inside one flush (always 0 of 1 when split_granularity
@@ -92,6 +93,7 @@ from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.speech_text_splitter import SpeechTextSplitter
 from vllm_omni.entrypoints.openai.speech_usage import SpeechOutputTokenCounter
 from vllm_omni.entrypoints.openai.tts_adapters.base import IncrementalInputNotReadyError, IncrementalTTSInput
+from vllm_omni.errors import OmniRequestError
 from vllm_omni.model_executor.stage_input_processors.streaming_text_frontend import (
     StreamingTextFrontend,
     StreamingTextFrontendConfig,
@@ -729,6 +731,8 @@ class OmniStreamingSpeechHandler:
                 await operation
             except asyncio.CancelledError:
                 raise
+            except OmniRequestError as exc:
+                self._record_incremental_failure(state, exc)
             except Exception as exc:
                 message = str(exc) or "Incremental streaming operation timed out"
                 self._record_incremental_failure(state, RuntimeError(f"Incremental generation failed: {message}"))
@@ -741,11 +745,11 @@ class OmniStreamingSpeechHandler:
         if state.request_id is not None:
             await self._send_incremental_start(websocket, state)
         if state.failure.done():
-            await self._send_error(
-                websocket,
-                str(state.failure.result()),
-                partial_audio=state.total_bytes > 0,
-            )
+            failure = state.failure.result()
+            message = str(failure)
+            if isinstance(failure, OmniRequestError):
+                message = f"Incremental generation failed: {message}"
+            await self._send_error(websocket, message, partial_audio=state.total_bytes > 0, error=failure)
         if state.request_id is not None:
             await websocket.send_json(
                 {
@@ -1370,6 +1374,7 @@ class OmniStreamingSpeechHandler:
                     websocket,
                     f"Generation failed for utterance {utterance_index}, sentence {sentence_index}: {e}",
                     partial_audio=total_bytes > 0,
+                    error=e,
                 )
         finally:
             if request_id is not None and active_request_ids is not None:
@@ -1492,13 +1497,17 @@ class OmniStreamingSpeechHandler:
         await send_chunk(b"", sample_rate, timestamps_payload, 0, sentence_end_ms)
 
     @staticmethod
-    async def _send_error(websocket: WebSocket, message: str, *, partial_audio: bool = False) -> None:
+    async def _send_error(
+        websocket: WebSocket, message: str, *, partial_audio: bool = False, error: Exception | None = None
+    ) -> None:
         """Send an error message to the client."""
         try:
             payload: dict[str, object] = {
                 "type": "error",
                 "message": message,
             }
+            if isinstance(error, OmniRequestError):
+                payload.update(code=error.status_code, error_type=error.error_type)
             if partial_audio:
                 payload.update(partial_audio=True, action="discard")
             await websocket.send_json(payload)

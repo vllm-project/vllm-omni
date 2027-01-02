@@ -168,6 +168,10 @@ def session_id_of(params: object) -> str | None:
     return _session_fields(params)[0]
 
 
+class StageDispatchCancelledError(RuntimeError):
+    """The request completed while waiting for a replica."""
+
+
 class StageUnavailableError(RuntimeError):
     """Raised when dispatch cannot reach a live replica of a stage.
 
@@ -592,6 +596,7 @@ class StagePool:
         *,
         affinity_request_id: str | None = None,
         session_id: str | None = None,
+        req_state: OrchestratorRequestState | None = None,
     ) -> int:
         """Return a replica id for ``request_id``.
 
@@ -654,6 +659,8 @@ class StagePool:
                     f"no UP replica for stage {self.stage_id} after {self.DISPATCH_WAIT_TIMEOUT_S:.1f}s"
                 )
             await asyncio.sleep(min(self.DISPATCH_RETRY_INTERVAL_S, deadline - now))
+            if req_state is not None and req_state.cfg_companion_timed_out:
+                raise StageDispatchCancelledError(request_id)
 
     def preselect_replica_id(
         self,
@@ -1779,6 +1786,7 @@ class StagePool:
                     request_id,
                     affinity_request_id=affinity_request_id,
                     session_id=session_id,
+                    req_state=req_state,
                 )
 
             if session_id is not None:
@@ -1800,6 +1808,7 @@ class StagePool:
             replica_id = await self._pick_or_select(
                 request_id,
                 affinity_request_id=affinity_request_id,
+                req_state=req_state,
             )
         # A request whose multimodal cache keys name a replica must not move: that
         # replica's sender-cache entries may omit media the new one never received.
@@ -1906,7 +1915,7 @@ class StagePool:
         else:
             bound_replica_id = self.get_bound_replica_id(request_id)
             if bound_replica_id is None or self.clients[bound_replica_id] is None:
-                replica_id = await self._pick_or_select(request_id)
+                replica_id = await self._pick_or_select(request_id, req_state=req_state)
             else:
                 replica_id = bound_replica_id
 
@@ -1983,10 +1992,13 @@ class StagePool:
         *,
         affinity_request_id: str | None = None,
         session_id: str | None = None,
+        req_state: OrchestratorRequestState | None = None,
     ) -> int:
         """Bridge to ``pick`` in distributed mode or ``select_replica_id`` legacy."""
         if self.is_distributed:
-            return await self.pick(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
+            return await self.pick(
+                request_id, affinity_request_id=affinity_request_id, session_id=session_id, req_state=req_state
+            )
         return self.select_replica_id(request_id, affinity_request_id=affinity_request_id, session_id=session_id)
 
     # ---- Stage-local polling ----
