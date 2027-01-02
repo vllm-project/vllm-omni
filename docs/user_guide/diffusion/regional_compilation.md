@@ -35,6 +35,42 @@ that provide their own `setup_compile()` implementation manage their compilation
 policy independently. Compilation is lazy, so backend or graph errors can first
 surface on the initial request.
 
+## MAGI-2 compiler settings
+
+MAGI-2 can select its compiler and compiler-assisted weight offload through the
+shared stage `additional_config` mapping. In a deploy YAML, `additional_config`
+is carried by `engine_extras`. The nested form is validated after base configs,
+platform overlays, and CLI stage overrides are merged:
+
+```yaml
+stages:
+  - stage_id: 0
+    engine_extras:
+      additional_config:
+        diffusion:
+          compilation:
+            backend: magi
+            graph_mode: PIECEWISE
+            aot: false
+            whole_block: true
+          offload:
+            enabled: false
+            resident_ratio: 0.3
+            policy: COST_EFFECTIVE
+            keep_on_device_mib: 0
+```
+
+`cudagraph_mode` remains accepted as a deprecated alias for `graph_mode` during
+the migration. The older flat `magi2_*` keys and the `MAGI2_*`/`MAGI_COMPILE_*` environment
+variables remain lower-precedence compatibility fallbacks while deployments
+migrate to the nested form. They are deprecated and will be removed after the
+migration period. A nested value takes precedence over a flat key, and a flat
+key takes precedence over its environment variable. The released
+`Magi2VideoPipeline` and the Preview `Magi2Pipeline` share this configuration
+contract. The current MagiCompiler consumer is the Preview pipeline. The
+released pipeline keeps its existing eager compile setup until its adapter is
+landed and covered by matched end-to-end tests.
+
 ## Pinning one packed shape (MiniMax-H3)
 
 Compiled regions are keyed by input shape. MiniMax-H3 packs a request into a

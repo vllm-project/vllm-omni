@@ -1954,6 +1954,20 @@ def _stage_engine_values(
     if topology.engine_args_validator is not None:
         topology.engine_args_validator(deploy.session_mode if deploy is not None else "turn", engine)
     if topology.execution_type == StageExecutionType.DIFFUSION:
+        # The shared config layer only owns the explicit compiler namespace.
+        # Other diffusion models may reserve sibling keys under
+        # ``additional_config.diffusion`` for model-specific settings.
+        additional_config = engine.get("additional_config")
+        if isinstance(additional_config, Mapping):
+            diffusion_config = additional_config.get("diffusion")
+            if isinstance(diffusion_config, Mapping):
+                from vllm_omni.diffusion.compile import parse_diffusion_compile_config
+
+                parse_diffusion_compile_config(
+                    {"diffusion": diffusion_config},
+                    path=f"stage {topology.stage_id}.engine_args.additional_config",
+                    allow_model_extensions=True,
+                )
         diffusion_kwargs = extract_diffusion_stage_config_kwargs(engine, stage_id=topology.stage_id)
     else:
         diffusion_kwargs = {}

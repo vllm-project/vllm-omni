@@ -724,6 +724,13 @@ class Magi2VideoPipeline(
     def vae(self) -> nn.Module:
         return self.video_decoder.module if self._distributed_video_decode else self.image_vae.module
 
+    def _get_compiler_adapter(self):
+        if not hasattr(self, "_compiler_adapter"):
+            from .compiler_adapter import make_magi2_compiler_adapter
+
+            self._compiler_adapter = make_magi2_compiler_adapter(self, od_config=self.od_config)
+        return self._compiler_adapter
+
     def setup_compile(self) -> None:
         """Keep the transformer eager.
 
@@ -732,7 +739,11 @@ class Magi2VideoPipeline(
         model runner does not apply to them.
         """
 
-        logger.info("MAGI-2 runs its transformer eagerly; torch.compile is not applied.")
+        self._get_compiler_adapter().setup()
+        logger.info(
+            "MAGI-2 released pipeline compiler adapter is ready in %s mode.",
+            self._compiler_adapter.state.mode,
+        )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load the dense tensors from ``weights`` and this rank's expert rows from the checkpoint directory."""
