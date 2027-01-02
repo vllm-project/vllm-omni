@@ -68,6 +68,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._online_tensor_files: dict[str, str] = {}
         self._online_num_layers: int = 0
         self._online_plans: dict[tuple[str, Any], dict[str, torch.Tensor]] = {}
+        self._staging_buffers: dict[str, torch.Tensor] = {}
 
     def clear(self) -> None:
         super().clear()
@@ -75,6 +76,32 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_signatures.clear()
         self._sidecar_plan = None
         self._online_plans.clear()
+        self._staging_buffers.clear()
+
+    def stage_tensor(
+        self,
+        slot: str,
+        source: torch.Tensor,
+        device: torch.device,
+        *,
+        inference: bool = False,
+    ) -> torch.Tensor:
+        """Copy ``source`` into the shared staging buffer for ``slot`` and return a flat view."""
+        numel = source.numel()
+        buf = self._staging_buffers.get(slot)
+        with torch.inference_mode(inference), torch.no_grad():
+            if (
+                buf is None
+                or buf.device != device
+                or buf.dtype != source.dtype
+                or buf.numel() < numel
+                or buf.is_inference() != inference
+            ):
+                buf = torch.empty(numel, dtype=source.dtype, device=device)
+                self._staging_buffers[slot] = buf
+            flat = buf[:numel]
+            flat.view(source.shape).copy_(source, non_blocking=False)
+        return flat
 
     def bind_online_checkpoint(
         self,

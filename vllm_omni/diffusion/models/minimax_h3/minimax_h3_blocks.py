@@ -42,7 +42,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 )
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
-from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
+from vllm_omni.diffusion.module_residency import is_dtensor, set_tensor_storage
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
@@ -738,6 +738,61 @@ class MiniMaxH3MLP(nn.Module):
         )
 
 
+class _SharedAdalnWeightStager:
+    """Stage one AdaLN projection at a time using a cache-owned device buffer."""
+
+    def __init__(self, module: nn.Module, device: torch.device, cache: MiniMaxH3RuntimeAdalnCache) -> None:
+        self._module = module
+        self.device = device
+        self._cache = cache
+        self.loaded = False
+        self._masters: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    @staticmethod
+    def _restore(masters: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        for target, original in masters:
+            with torch.inference_mode(target.is_inference()):
+                set_tensor_storage(target, original)
+
+    def _stage_once(self) -> None:
+        masters: list[tuple[torch.Tensor, torch.Tensor]] = []
+        seen: set[int] = set()
+        try:
+            for name, target in (*self._module.named_parameters(), *self._module.named_buffers()):
+                if id(target) in seen or target.is_meta:
+                    continue
+                seen.add(id(target))
+                original = target.to_local() if is_dtensor(target) else target.data
+                masters.append((target, original))
+                flat = self._cache.stage_tensor(name, original, self.device, inference=target.is_inference())
+                with torch.inference_mode(target.is_inference()):
+                    set_tensor_storage(target, flat.view(original.shape))
+            self._masters = masters
+            self.loaded = True
+        except BaseException:
+            self._restore(masters)
+            self._cache._staging_buffers.clear()
+            self.loaded = False
+            raise
+
+    def load(self) -> None:
+        if self.loaded:
+            return
+        try:
+            self._stage_once()
+        except torch.OutOfMemoryError:
+            current_omni_platform.empty_cache()
+            self._stage_once()
+
+    def offload(self) -> None:
+        if not self.loaded:
+            return
+        current_omni_platform.synchronize()
+        self._restore(self._masters)
+        self._masters.clear()
+        self.loaded = False
+
+
 class MiniMaxH3AdalnProj(nn.Module):
     """SiLU + zero-init linear over unique condition embeddings.
 
@@ -766,8 +821,7 @@ class MiniMaxH3AdalnProj(nn.Module):
         self._adaln_cache = adaln_cache
         self._offload_weights = adaln_cache is not None and adaln_cache.offload_weights
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
-        self._weight_stager: PinnedModuleStager | None = None
-        self._host_signature: tuple[Any, ...] | None = None
+        self._weight_stager: _SharedAdalnWeightStager | None = None
         if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
@@ -793,7 +847,6 @@ class MiniMaxH3AdalnProj(nn.Module):
 
     def _apply(self, fn, recurse=True):
         self._weight_stager = None
-        self._host_signature = None
         if self._adaln_cache is not None:
             self._adaln_cache.clear()
         if not self._offload_weights:
@@ -809,15 +862,6 @@ class MiniMaxH3AdalnProj(nn.Module):
 
         return super()._apply(keep_on_host, recurse=recurse)
 
-    def _offload_signature(self) -> tuple[Any, ...] | None:
-        assert self._adaln_cache is not None
-        try:
-            return self._adaln_cache._signature(self.linear)
-        except RuntimeError:
-            # Weights created in inference_mode have no version counter.
-            # Re-snapshot on every miss instead of trusting an immutable master.
-            return None
-
     def _prepare_weight_stager(self, device: torch.device) -> None:
         if not self._offload_weights:
             return
@@ -826,18 +870,8 @@ class MiniMaxH3AdalnProj(nn.Module):
         assert self._adaln_cache is not None
         if self._adaln_cache._has_forward_hooks(self.linear):
             raise RuntimeError("MiniMax H3 AdaLN offload does not support projection forward hooks")
-        signature = self._offload_signature()
-        if (
-            signature is None
-            or self._weight_stager is None
-            or self._weight_stager.device != device
-            or self._host_signature != signature
-        ):
-            # Re-snapshot on parameter replacement, in-place edits or moves.
-            # The CPU master remains the registered parameter storage between
-            # calls, so normal cache version checks and weight loaders apply.
-            self._weight_stager = PinnedModuleStager(self.linear, device, cache_retention=BoundedAllocatorCache(device))
-            self._host_signature = self._offload_signature()
+        if self._weight_stager is None or self._weight_stager.device != device:
+            self._weight_stager = _SharedAdalnWeightStager(self.linear, device, self._adaln_cache)
 
     def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
         stager = self._weight_stager

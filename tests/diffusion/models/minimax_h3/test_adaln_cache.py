@@ -1150,3 +1150,96 @@ def test_adaln_offload_keep_on_host_skips_full_device_move(monkeypatch, mode, ex
         assert seen_shapes and all(shape in {(0, 0), (0,)} for shape in seen_shapes)
     elif mode == "empty_tensor":
         assert tuple(proj.linear.weight.shape) == (0, 4)
+
+
+def test_shared_adaln_stager_reuses_one_buffer_and_preserves_cache_signature(mocker):
+    class Linear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x), None
+
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=1 << 20, offload_weights=True)
+    device = torch.device("cpu")
+    large_a = Linear(4, 144, dtype=torch.bfloat16)
+    large_b = Linear(4, 144, dtype=torch.bfloat16)
+    small = Linear(4, 16, dtype=torch.bfloat16)
+    stagers = [blocks._SharedAdalnWeightStager(mod, device, cache) for mod in (large_a, large_b, small)]
+    masters = [(mod.weight.data_ptr(), mod.weight._version, mod.weight.clone()) for mod in (large_a, large_b, small)]
+    x = torch.randn(2, 4, dtype=torch.bfloat16)
+
+    with torch.no_grad():
+        expected = [mod(x)[0] for mod in (large_a, large_b, small)]
+        stagers[0].load()
+        assert stagers[0].loaded
+        weight_buf = cache._staging_buffers["weight"]
+        bias_buf = cache._staging_buffers["bias"]
+        assert torch.equal(large_a(x)[0], expected[0])
+        stagers[0].offload()
+        assert not stagers[0].loaded
+
+        stagers[1].load()
+        assert cache._staging_buffers["weight"] is weight_buf
+        assert cache._staging_buffers["bias"] is bias_buf
+        assert torch.equal(large_b(x)[0], expected[1])
+        stagers[1].offload()
+
+        stagers[2].load()
+        assert cache._staging_buffers["weight"] is weight_buf
+        assert cache._staging_buffers["bias"] is bias_buf
+        assert torch.equal(small(x)[0], expected[2])
+        stagers[2].offload()
+
+        for mod, (ptr, version, ref) in zip((large_a, large_b, small), masters, strict=True):
+            assert mod.weight.data_ptr() == ptr
+            assert mod.weight._version == version
+            assert torch.equal(mod.weight, ref)
+
+        large_a.weight.add_(0.25)
+        updated_expected = large_a(x)[0]
+        with torch.inference_mode():
+            stagers[0].load()
+            assert torch.equal(large_a(x)[0], updated_expected)
+            stagers[0].offload()
+        assert large_a.weight.data_ptr() == masters[0][0]
+        assert not large_a.weight.is_inference()
+
+        with torch.inference_mode():
+            inf_mod = Linear(4, 16, dtype=torch.bfloat16)
+            inf_ptr = inf_mod.weight.data_ptr()
+            inf_ref = inf_mod(x)[0]
+            inf_stager = blocks._SharedAdalnWeightStager(inf_mod, device, cache)
+            inf_stager.load()
+            assert torch.equal(inf_mod(x)[0], inf_ref)
+            inf_stager.offload()
+            assert inf_mod.weight.data_ptr() == inf_ptr
+            assert inf_mod.weight.is_inference()
+
+        original_stage = cache.stage_tensor
+        oom_attempts = 0
+
+        def stage_oom_once(slot, src, dev, **kwargs):
+            nonlocal oom_attempts
+            if slot == "weight" and oom_attempts == 0:
+                oom_attempts += 1
+                raise torch.OutOfMemoryError("transient oom")
+            return original_stage(slot, src, dev, **kwargs)
+
+        mocker.patch.object(cache, "stage_tensor", side_effect=stage_oom_once)
+        stagers[0].load()
+        assert oom_attempts == 1
+        assert stagers[0].loaded
+        stagers[0].offload()
+
+        mocker.patch.object(
+            cache,
+            "stage_tensor",
+            side_effect=lambda slot, src, dev, **kwargs: (
+                (_ for _ in ()).throw(RuntimeError("oom"))
+                if slot == "bias"
+                else original_stage(slot, src, dev, **kwargs)
+            ),
+        )
+        with pytest.raises(RuntimeError, match="oom"):
+            stagers[0].load()
+        assert not stagers[0].loaded
+        assert large_a.weight.data_ptr() == masters[0][0]
+        assert not cache._staging_buffers
