@@ -71,6 +71,10 @@ from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual.utils import (
     iter_clean_commit_frames,
     prompt_token_hash,
 )
+from vllm_omni.diffusion.models.progress_bar import _is_rank_zero
+from vllm_omni.diffusion.utils.chunked_video import ChunkedVideoMP4Session
+from vllm_omni.diffusion.utils.guardrail_utils import is_guardrails_enabled
+from vllm_omni.diffusion.utils.media_utils import normalize_video_codec_options
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionRequestRejectedError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import (
@@ -217,7 +221,9 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
     _SESSION_CAPACITY = 1
     clean_commit_mode: str = "batched"
     overlap_vae_decode: bool = True
+    _supports_preencode_mp4: ClassVar[bool] = True
     _decode_queue: CausalDecodeQueue | None = None
+    _mp4_session: ChunkedVideoMP4Session | None = None
     _request_session_id: str | None = None
     _vae_decode_stream: torch.cuda.Stream | None = None
     _streaming_decoder: WanStreamingDecoder | None = None
@@ -1140,6 +1146,14 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
 
     @torch.no_grad()
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
+        """Run one request, then drain the decode queue, abort any MP4 session, and drop a failed session.
+
+        A failed MP4 encode leaves the session as the other tensor-parallel ranks leave it.
+
+        Returns the output of ``_forward_impl``. Raises ARDiffusionRequestRejectedError for a request refused
+        before any session change, which keeps the session. Any other error drops the session, except an MP4
+        encode error, which is raised after the rollout completed.
+        """
         try:
             try:
                 return self._forward_impl(req)
@@ -1147,9 +1161,15 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
                 # Drain before dropping/resetting session-owned VAE features,
                 # including when generation or decode submission raises.
                 queue = getattr(self, "_decode_queue", None)
-                if queue is not None:
-                    queue.close()
-                    self._decode_queue = None
+                session = getattr(self, "_mp4_session", None)
+                try:
+                    if queue is not None:
+                        queue.close()
+                        self._decode_queue = None
+                finally:
+                    if session is not None:
+                        self._mp4_session = None
+                        session.abort()
         except ARDiffusionRequestRejectedError:
             # Admission rejection: guaranteed to be raised before any session
             # or KV side effect, so the session (and its paid-for history)
@@ -1165,6 +1185,11 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
             self._request_session_id = None
 
     def _forward_impl(self, req: DiffusionRequestBatch) -> DiffusionOutput:
+        """Check a request before any session change, denoise its chunks, and return frames, latents, or MP4 bytes.
+
+        Raises ARDiffusionRequestRejectedError for an invalid request, RuntimeError when the decoder returns a
+        wrong frame count, and the first MP4 encoder error after the last chunk.
+        """
         # ---- Admission (pure) ------------------------------------------------
         # Everything in this section only reads request and session state and
         # raises ARDiffusionRequestRejectedError on invalid input. No session may be
@@ -1226,6 +1251,36 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
         fps = self._resolve_request_fps(sp, prompt_data)
         if not math.isfinite(fps) or fps <= 0:
             raise ARDiffusionRequestRejectedError(f"Cosmos3-Nano-Sim-Bimanual FPS must be positive, got {fps}.")
+        preencode_mp4 = extra.get("preencode_mp4")
+        if preencode_mp4 is None or not self._supports_preencode_mp4:
+            preencode_mp4 = False
+        elif not isinstance(preencode_mp4, bool):
+            raise ARDiffusionRequestRejectedError(
+                f"Cosmos3-Nano-Sim-Bimanual preencode_mp4 must be a boolean, got {preencode_mp4!r}."
+            )
+        preencode_mp4 = preencode_mp4 and not tick and state_was_new and not is_guardrails_enabled(self.od_config, sp)
+        if preencode_mp4:
+            if (sp.output_type or "np") != "np":
+                raise ARDiffusionRequestRejectedError(
+                    "Cosmos3-Nano-Sim-Bimanual preencode_mp4 requires output_type='np'."
+                )
+            if sp.enable_frame_interpolation:
+                raise ARDiffusionRequestRejectedError(
+                    "Cosmos3-Nano-Sim-Bimanual preencode_mp4 cannot be combined with enable_frame_interpolation."
+                )
+            if "preencode_batch_frames" in extra:
+                raise ARDiffusionRequestRejectedError(
+                    "Cosmos3-Nano-Sim-Bimanual preencode_mp4 cannot be combined with preencode_batch_frames."
+                )
+            try:
+                mp4_codec_options = normalize_video_codec_options(
+                    extra.get("video_codec_options", {"preset": "ultrafast", "threads": "0"})
+                )
+            except ValueError as exc:
+                raise ARDiffusionRequestRejectedError(str(exc)) from exc
+            mp4_fps = _admission_float(_first_not_none(sp.fps, 24.0), "fps")
+            if isinstance(sp.fps, bool) or not math.isfinite(mp4_fps) or mp4_fps <= 0:
+                raise ARDiffusionRequestRejectedError(f"Cosmos3-Nano-Sim-Bimanual fps must be positive, got {sp.fps}.")
         request = self._validate_conditioning_request(sp, controls, prompt_data=prompt_data)
 
         guidance_scale = _admission_float(
@@ -1346,17 +1401,50 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
         overlap_decode = (
             stream_video and getattr(self, "overlap_vae_decode", True) and torch.device(self.device).type == "cuda"
         )
+        mp4_session: ChunkedVideoMP4Session | None = None
+        mp4_frames = 0
+        mp4_error: Exception | None = None
+        if preencode_mp4 and _is_rank_zero():
+            mp4_session = self._mp4_session = ChunkedVideoMP4Session(
+                value_range=(0.0, 1.0),
+                fps=mp4_fps,
+                batch_frames=1,
+                video_codec_options=mp4_codec_options,
+            )
+
+        def push_mp4(video: torch.Tensor) -> None:
+            """Count the chunk's frames and feed the MP4 session.
+
+            The first encoder error is kept and raised after the last chunk, so rank zero leaves the chunk loop
+            together with the other tensor-parallel ranks.
+            """
+            nonlocal mp4_frames, mp4_error
+            mp4_frames += video.shape[2]
+            if mp4_error is not None:
+                return
+            try:
+                mp4_session.push(video.mul(0.5).add(0.5).float())
+            except Exception as exc:
+                logger.exception("Cosmos3-Nano-Sim-Bimanual MP4 encode failed")
+                mp4_error = exc
+
         if overlap_decode:
             # Reuse the stream across requests so library workspaces and warmup
             # belong to the same stream as measured/steady-state inference.
             if self._vae_decode_stream is None:
                 self._vae_decode_stream = torch.cuda.Stream(device=self.device)
             self._decode_queue = CausalDecodeQueue(
-                lambda chunk: self._decode_live_latents(state, chunk), self.device, stream=self._vae_decode_stream
+                lambda chunk: self._decode_live_latents(state, chunk),
+                self.device,
+                stream=self._vae_decode_stream,
+                sink=push_mp4 if mp4_session is not None else None,
             )
 
         def retain_output(chunk: torch.Tensor) -> None:
-            if stream_video:
+            """Send a clean chunk to the MP4 session, the decoded-frame list, or the latent list."""
+            if mp4_session is not None:
+                push_mp4(self._decode_live_latents(state, chunk).clamp(-1, 1))
+            elif stream_video:
                 decoded_chunks.append(self._decode_live_latents(state, chunk).clamp(-1, 1).cpu())
             else:
                 request_latent_chunks.append(chunk)
@@ -1422,6 +1510,23 @@ class Cosmos3NanoSimBimanualPipeline(Cosmos3OmniDiffusersPipeline):
 
         if overlap_decode:
             decoded_chunks = self._decode_queue.finish()
+        if mp4_session is not None:
+            if mp4_frames != processing_pixel_frames:
+                raise RuntimeError(f"Causal decoder returned {mp4_frames} frames; expected {processing_pixel_frames}.")
+            state.terminal = True
+            if close_session:
+                self._drop_session(session_id)
+            self._request_session_id = None
+            if mp4_error is not None:
+                raise mp4_error
+            videos = mp4_session.finish()
+            return DiffusionOutput(
+                output={
+                    "payload": {"video": videos},
+                    "metadata": {"video": {"fps": mp4_fps, "frame_counts": mp4_session.frame_counts}},
+                },
+                stage_durations=tick_durations,
+            )
         if not request_latent_chunks and not decoded_chunks:
             raise RuntimeError("Cosmos3-Nano-Sim-Bimanual request produced no new latent frames.")
         request_latents = torch.cat(request_latent_chunks, dim=2) if request_latent_chunks else None
