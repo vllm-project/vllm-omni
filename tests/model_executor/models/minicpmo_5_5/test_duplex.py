@@ -1023,7 +1023,7 @@ def test_duplex_sampler_uses_session_policy_in_batch_order():
     ("deploy_name", "expected_capacity", "expected_len", "expected_batched", "expected_util", "expected_skip_mm"),
     [
         ("minicpmo_5_5.yaml", 16, 32768, 2048, 0.94, True),
-        ("minicpmo_5_5_h200.yaml", 32, 98304, 8192, 0.91, False),
+        ("minicpmo_5_5_h200.yaml", 32, 98304, 8192, 0.92, False),
     ],
 )
 def test_duplex_deployment_shares_graphs_and_speech_settings(
@@ -1063,7 +1063,7 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(
     assert actual[1]["gpu_memory_utilization"] + actual[2]["gpu_memory_utilization"] < 1
     opts = actual[0]["additional_config"]
     assert all(opts[f"minicpmo_duplex_{kind}_graphs"] for kind in ("vision", "prefill", "sampling"))
-    assert opts["minicpmo_duplex_split_prefill_decode"] and opts["minicpmo_duplex_max_prefill_admissions"] == 1
+    assert opts["minicpmo_duplex_split_prefill_decode"] and opts["minicpmo_duplex_max_prefill_admissions"] == 2
     overrides = actual[0]["hf_overrides"]
     assert opts["minicpmo_duplex_early_cpu_preprocessing"] and overrides["duplex_overlap_encoders"]
     assert overrides["duplex_scaled_jpeg"]

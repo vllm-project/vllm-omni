@@ -3118,9 +3118,10 @@ When causal vocoder graphs are enabled, the worker folds weight normalization
 into the fixed convolution filters before capture. With `tts_hift_fp16`
 enabled, it also casts the waveform decoder's filters once while keeping
 the pitch predictor in its native precision.
-The Thinker admits one new prefill per scheduling step to limit the cost
-of uncommon batch layouts. Up to 16 sessions can remain active and
-share decode steps.
+The Thinker admits up to two prefills per prefill step so streams can
+advance together when their inputs arrive at once. Wider prefill batches
+can require additional CUDA graph captures. Up to 16 sessions can remain
+active and share decode steps in the default profile.
 
 With `duplex_cache_ref_audio` enabled and no LoRA, each Thinker worker
 caches one reference embedding keyed by the decoded PCM bytes, shape

@@ -10,7 +10,7 @@ stages:
     max_num_seqs: 32
     max_model_len: 98304
     max_num_batched_tokens: 8192
-    gpu_memory_utilization: 0.91
+    gpu_memory_utilization: 0.92
     skip_mm_profiling: false
     compilation_config:
       mode: 0

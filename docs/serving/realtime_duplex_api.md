@@ -572,8 +572,13 @@ On larger GPUs, you can use the
 From the repository root, pass
 `--deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml` (with
 `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`) to retain the
-32-session, 98,304-token context, 8,192-token batch budget, and 0.91 memory
+32-session, 98,304-token context, 8,192-token batch budget, and 0.92 memory
 fraction profile with multimodal profiling enabled.
+
+Both profiles admit up to two Thinker prefills per prefill step. To serialize
+prefill admissions, set `minicpmo_duplex_max_prefill_admissions: 1` in
+the Thinker's `additional_config` in a copy of the deployment YAML.
+
 The Thinker selects `attention_config.flash_attn_version: 3` for Hopper
 (SM90). On other CUDA architectures, override this setting in a deployment
 overlay if needed. Scaled JPEG decoding can change image pixels. Set
