@@ -26,6 +26,7 @@ from vllm_omni.entrypoints.openai.live.processor import LiveSessionProcessor, Pr
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 MODEL = "test-model"
+DELEGATION = {"type": "responses", "responses": {"model": MODEL}}
 RATE = 16_000
 UNIT_MS = 100
 UNIT_SAMPLES = RATE * UNIT_MS // 1000
@@ -195,8 +196,8 @@ class _Session:
         assert self.task is not None
         await asyncio.wait_for(self.task, 5)
 
-    async def start(self) -> None:
-        self.ws.send(_start_event())
+    async def start(self, **config: object) -> None:
+        self.ws.send(_start_event(**config))
         await _until(lambda: self.ws.of_type("session.started"))
 
     def errors(self) -> list[str]:
@@ -315,6 +316,76 @@ async def test_invalid_session_start_closes_with_policy_violation(session_config
         assert (error["code"], error.get("param")) == (code, param)
         assert session.ws.close_code == proto.CLOSE_POLICY_VIOLATION
     assert slots.active == 0
+
+
+@pytest.mark.parametrize(
+    ("initial", "update", "expected"),
+    [
+        pytest.param(None, {"delegation": DELEGATION}, DELEGATION, id="set"),
+        pytest.param(None, {"delegation": {"type": "responses", "responses": {}}}, DELEGATION, id="default-model"),
+        pytest.param(
+            DELEGATION,
+            {"delegation": {"type": "responses", "responses": {"tools": []}}},
+            DELEGATION,
+            id="replace",
+        ),
+        pytest.param(DELEGATION, {}, DELEGATION, id="omitted"),
+        pytest.param(DELEGATION, {"delegation": None}, None, id="clear"),
+    ],
+)
+async def test_session_update_delegation(initial, update, expected):
+    async with _Session() as session:
+        await session.start(delegation=initial)
+        session.ws.send({"type": "session.update", "event_id": "evt_update", "session": update})
+        session.ws.send({"type": "session.close"})
+        await session.finished()
+
+        assert session.errors() == []
+        (updated,) = session.ws.of_type("session.updated")
+        assert updated["client_event_id"] == "evt_update"
+        assert updated["session"]["delegation"] == expected
+        assert session.handler.state.delegation == expected
+        assert session.ws.of_type("session.closed")[0]["session"]["delegation"] == expected
+
+
+@pytest.mark.parametrize(
+    ("responses", "code", "param"),
+    [
+        pytest.param({"model": "other"}, "invalid_value", "delegation.responses.model", id="wrong-model"),
+        pytest.param(
+            {"model": MODEL, "tools": [{"type": "function", "name": "f"}]},
+            "unsupported_session_config",
+            "delegation.responses.tools",
+            id="tools",
+        ),
+    ],
+)
+async def test_session_update_rejects_invalid_delegation_without_changing_state(responses, code, param):
+    async with _Session() as session:
+        await session.start(delegation=DELEGATION)
+        update = {"delegation": {"type": "responses", "responses": responses}}
+        session.ws.send({"type": "session.update", "session": update})
+        session.ws.send({"type": "session.close"})
+        await session.finished()
+
+        assert session.errors() == [code]
+        assert session.ws.of_type("error")[0]["error"]["param"] == param
+        assert not session.ws.of_type("session.updated")
+        assert session.ws.of_type("session.closed")[0]["session"]["delegation"] == DELEGATION
+
+
+async def test_session_update_checks_model_specific_unsupported_config():
+    path = "delegation.responses.model"
+    async with _Session(unsupported=UnsupportedFeatures(session_configs=(path,))) as session:
+        await session.start()
+        session.ws.send({"type": "session.update", "session": {"delegation": DELEGATION}})
+        session.ws.send({"type": "session.close"})
+        await session.finished()
+
+        assert session.errors() == ["unsupported_session_config"]
+        assert session.ws.of_type("error")[0]["error"]["param"] == path
+        assert not session.ws.of_type("session.updated")
+        assert session.handler.state.delegation is None
 
 
 async def test_units_stream_as_updates_of_one_request():

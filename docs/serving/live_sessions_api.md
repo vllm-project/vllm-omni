@@ -66,7 +66,7 @@ models. Audio is base64 raw audio in the session format with no container:
 | Event | Behaviour |
 | ------- | ----------- |
 | `session.start` | Must be first. `model` must be the served model name. `audio.output.voice` is a model voice id (OpenAI voice names are rejected). Replies `session.started`, then `info` (`code: "capabilities"`). Invalid configuration: `error`, then close 1008. |
-| `session.update` | Nothing can change after `session.start`; any non-null field is `unsupported_session_config`. An empty update replies `session.updated`. |
+| `session.update` | Set or replace `delegation`, clear it with `"delegation": null`, or omit it to keep its current value. Other non-null fields return `unsupported_session_config`. Successful updates return `session.updated` with the resulting session. |
 | `session.input_audio.append` | Advances the session clock by the chunk's duration. Malformed audio: `error` `invalid_audio`. |
 | `session.input_audio.mute` / `.unmute` | While muted the model is fed silence. Replies `.muted` / `.unmuted`. |
 | `session.close` | Replies `session.usage.updated` and `session.closed` (`reason: "close_requested"`), then closes 1000. |
@@ -76,10 +76,11 @@ models. Audio is base64 raw audio in the session format with no container:
 `response.item.create`, `response.create` and unknown events get `error` with
 `code: "unsupported_event"`. Events other than `session.start` before the
 session starts get `session_not_started`. Non-null `store`, `client`,
-`delegation.client` and `delegation.responses.tools` are
-`unsupported_session_config`. A `delegation` of type `responses` that
-delegates nothing (as LiveKit's `GPTLiveModel` sends) is accepted and echoed;
-its `model` must be the served model.
+`delegation.client` and non-empty `delegation.responses.tools` are
+`unsupported_session_config`. The server accepts and echoes a `responses`
+delegation with no tools, as sent by LiveKit's `GPTLiveModel`. The model must
+match the served model. If a `session.update` supplies a `responses` delegation
+without a model, the server fills in the served model.
 
 When `max_sessions` sessions are active, a `session.start` gets an `error`
 (`type: "server_error"`, `code: "session_limit_reached"`, `client_event_id`
