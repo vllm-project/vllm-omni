@@ -334,20 +334,71 @@ def test_denoise_branch_keeps_rope_construction_on_the_reference_path_off_npu(
     assert model.forward_calls == 2
 
 
-def test_strict_sp_local_span_uses_rank_owned_rows(monkeypatch):
-    from vllm_omni.diffusion import forward_context
-    from vllm_omni.diffusion.distributed import parallel_state
+@pytest.mark.parametrize(("ulysses", "ring"), [(8, 1), (1, 2), (1, 8), (4, 2)])
+@torch.inference_mode()
+def test_real_sp_hooks_shard_the_local_span_rows(monkeypatch, ulysses, ring):
+    from vllm_omni.diffusion.distributed import parallel_state, sp_sharding
+    from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig
+    from vllm_omni.diffusion.forward_context import set_forward_context
+    from vllm_omni.diffusion.hooks.sequence_parallel import apply_sequence_parallel
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
 
-    monkeypatch.setattr(forward_context, "is_forward_context_available", lambda: True)
-    monkeypatch.setattr(forward_context, "get_ulysses_mode", lambda **kwargs: "strict")
-    monkeypatch.setattr(parallel_state, "get_sequence_parallel_world_size", lambda: 8)
-    monkeypatch.setattr(parallel_state, "get_sequence_parallel_rank", lambda: 3)
-    monkeypatch.setattr(parallel_state, "get_ulysses_parallel_world_size", lambda: 8)
-    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: 1)
+    world, seq_len, hidden = ulysses * ring, 64, 3
+    rank_box = [0]
+    for module in (parallel_state, sp_sharding):
+        monkeypatch.setattr(module, "get_sequence_parallel_world_size", lambda: world)
+        monkeypatch.setattr(module, "get_sequence_parallel_rank", lambda: rank_box[0])
+    monkeypatch.setattr(parallel_state, "get_ulysses_parallel_world_size", lambda: ulysses)
+    monkeypatch.setattr(parallel_state, "get_ring_parallel_world_size", lambda: ring)
     monkeypatch.setattr(parallel_state, "get_allgather_parallel_world_size", lambda: 1)
 
-    assert h3._sequence_parallel_local_span(16, hooks_applied=True) == (6, 2)
+    model = nn.Module()
+    model.sp_prepare = h3.MiniMaxH3SPPrepare()
+    model.local_sp_prepare = h3.MiniMaxH3SPPrepare()
+    model.sp_gather = h3.MiniMaxH3SPGather()
+    apply_sequence_parallel(
+        model,
+        SequenceParallelConfig(ulysses_degree=ulysses, ring_degree=ring),
+        {name: h3.MiniMaxH3DiTModel._sp_plan[name] for name in ("sp_prepare", "local_sp_prepare", "sp_gather")},
+    )
+
+    rows = torch.arange(seq_len * hidden, dtype=torch.float32).reshape(seq_len, hidden)
+    rope = torch.arange(seq_len * 2, dtype=torch.float32).reshape(seq_len, 2)
+    indices = torch.arange(seq_len)
+    local_rows = []
+    for rank in range(world):
+        rank_box[0] = rank
+        with set_forward_context():
+            start, length = h3._sequence_parallel_local_span(seq_len, hooks_applied=True)
+            assert (start, length) == (rank * seq_len // world, seq_len // world)
+            shard_rows, shard_rope, shard_indices = model.sp_prepare(rows, rope, indices)
+            torch.testing.assert_close(shard_rows, rows.narrow(0, start, length))
+            torch.testing.assert_close(shard_rope, rope.narrow(0, start, length))
+            assert torch.equal(shard_indices, indices.narrow(0, start, length))
+            span_rows, span_rope = rows.narrow(0, start, length), rope.narrow(0, start, length)
+            out_rows, out_rope, local_indices = model.local_sp_prepare(span_rows, span_rope, indices)
+            assert out_rows is span_rows and out_rope is span_rope
+            assert torch.equal(local_indices, indices.narrow(0, start, length))
+        local_rows.append(shard_rows)
+
+    gathered_ranks = []
+
+    class _Group:
+        @staticmethod
+        def all_gather(tensor, dim):
+            assert dim == 0
+            assert torch.equal(tensor, local_rows[rank_box[0]])
+            gathered_ranks.append(rank_box[0])
+            peers = list(local_rows)
+            peers[rank_box[0]] = tensor
+            return torch.cat(peers, dim=dim)
+
+    monkeypatch.setattr(sp_sharding, "get_sp_group", lambda: _Group())
+    for rank in range(world):
+        rank_box[0] = rank
+        with set_forward_context():
+            torch.testing.assert_close(model.sp_gather(local_rows[rank]), rows)
+    assert gathered_ranks == list(range(world))
 
 
 @pytest.mark.parametrize(
@@ -356,7 +407,7 @@ def test_strict_sp_local_span_uses_rank_owned_rows(monkeypatch):
         (False, "strict", 16, 8, 1, 1),
         (True, "advanced_uaa", 16, 8, 1, 1),
         (True, "strict", 17, 8, 1, 1),
-        (True, "strict", 16, 4, 2, 1),
+        (True, "strict", 16, 2, 2, 1),
         (True, "strict", 16, 1, 1, 8),
     ],
 )
