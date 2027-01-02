@@ -149,6 +149,24 @@ def test_omni_base_components_use_pinned_revision(tmp_path, monkeypatch):
     }
 
 
+def test_omni_ref_rainfusion_opt_in(monkeypatch):
+    monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: SimpleNamespace(type="npu"))
+    monkeypatch.delenv("FASTH3_OMNI_RAINFUSION", raising=False)
+    rf = {"sparse_type": "rf_v3", "precision": "mix", "parallel": {}}
+    config = OmniDiffusionConfig(
+        diffusion_attention_config={"default": {"backend": "RAINFUSION_ATTN", "block_sparse": rf}},
+        parallel_config={"ulysses_degree": 2},
+    )
+    spec = FastH3OmniCheckpointSpec()
+    with pytest.raises(ValueError, match="FASTVIDEO_VSA"):
+        spec.check_serving_contract(partition="ref2va", od_config=config)
+    monkeypatch.setenv("FASTH3_OMNI_RAINFUSION", "1")
+    with pytest.raises(ValueError, match="image sparsity"):
+        spec.check_serving_contract(partition="ref2va", od_config=config)
+    monkeypatch.setattr(config.diffusion_attention_config.default.block_sparse, "image_sparsity", 0.9, raising=False)
+    spec.check_serving_contract(partition="ref2va", od_config=config)
+
+
 def test_ascend_startup_only_requires_mindiesd_for_explicit_mode(monkeypatch):
     monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: SimpleNamespace(type="npu"))
     monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
