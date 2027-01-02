@@ -41,6 +41,9 @@ Use `http://localhost:8091/v1` as the `base_url` for an OpenAI SDK client. If
 the server was started with `--api-key`, include an `Authorization` header with
 `Bearer <api-key>` in requests.
 
+For distributed headless stages, see [headless worker readiness](headless_worker_health.md)
+for a per-worker Kubernetes readiness probe.
+
 ## Browser Access (CORS)
 
 A web page calling the server directly from another origin needs CORS

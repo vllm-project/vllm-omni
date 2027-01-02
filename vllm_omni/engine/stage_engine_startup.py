@@ -40,6 +40,7 @@ from vllm.v1.utils import shutdown
 from vllm_omni.config.omni_config import BaseVllmOmniStageConfig, OmniStageRuntimeConfig
 from vllm_omni.distributed.omni_connectors.utils import initialization
 from vllm_omni.engine import stage_init_utils
+from vllm_omni.engine.headless_health import HeadlessHealthServer
 from vllm_omni.engine.stage_init_deadline import wait_for_engine_startup_with_deadline
 from vllm_omni.engine.stage_init_utils import (
     acquire_device_locks,
@@ -177,6 +178,7 @@ class OmniMasterServer:
         *,
         coordinator_router_address: str | None = None,
         on_register: OnRegisterCallback | None = None,
+        on_readiness: Callable[[int, list[int]], bool] | None = None,
         head_local_replicas: dict[int, list[int]] | None = None,
         deployment_id: str | None = None,
     ) -> None:
@@ -215,6 +217,7 @@ class OmniMasterServer:
         # Fires only for *newly assigned* (auto-assigned) replicas, not for
         # head-side pre-allocated slots that already have head-side clients.
         self._on_register = on_register
+        self._on_readiness = on_readiness
         # Per-stage allocation lock + auto-assign cursor, so concurrent
         # registrations from multiple headless processes for the same stage
         # don't race on the routing table.
@@ -570,9 +573,28 @@ class OmniMasterServer:
         except Exception as exc:
             logger.warning("[OmniMasterServer] Failed to decode registration message: %s", exc)
             return None
+        if not isinstance(msg, dict):
+            logger.warning("[OmniMasterServer] Registration message must be a map")
+            return None
 
         if msg.get("query") == "deployment_id":
             reg_socket.send_multipart([identity, msgspec.msgpack.encode({"deployment_id": self.deployment_id})])
+            return None
+
+        if msg.get("query") == "replica_readiness":
+            query_stage_id = msg.get("stage_id")
+            replica_ids = msg.get("replica_ids")
+            ready = (
+                msg.get("deployment_id") == self.deployment_id
+                and type(query_stage_id) is int
+                and query_stage_id >= 0
+                and isinstance(replica_ids, list)
+                and bool(replica_ids)
+                and all(type(rid) is int and rid >= 0 for rid in replica_ids)
+                and self._on_readiness is not None
+                and self._on_readiness(query_stage_id, replica_ids)
+            )
+            reg_socket.send_multipart([identity, msgspec.msgpack.encode({"ready": ready})])
             return None
 
         stage_id_raw = msg.get("stage_id")
@@ -1348,6 +1370,7 @@ def launch_headless_llm_replica(
     coordinator: DPCoordinator | None = None,
     replica_bind_address: str | None = None,
     expected_deployment_id: str | None = None,
+    health_server: HeadlessHealthServer | None = None,
 ) -> CoreEngineProcManager:
     """Register and launch one headless LLM replica.
 
@@ -1375,6 +1398,8 @@ def launch_headless_llm_replica(
     )
     if expected_deployment_id is not None:
         ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
+    if health_server is not None:
+        health_server.add_replica(response.replica_id, response.deployment_id)
 
     manager = StageEngineCoreProcManager(
         local_engine_count=local_engine_count,
@@ -1411,6 +1436,7 @@ def launch_headless_llm_replicas(
     per_replica_devices: list[str | None],
     replica_bind_address: str | None = None,
     expected_deployment_id: str | None = None,
+    health_server: HeadlessHealthServer | None = None,
 ) -> None:
     """Launch, monitor, and clean up all local headless LLM replicas."""
     parallel_config = vllm_config.parallel_config
@@ -1455,6 +1481,7 @@ def launch_headless_llm_replicas(
                 coordinator=coordinator,
                 replica_bind_address=replica_bind_address,
                 expected_deployment_id=expected_deployment_id,
+                health_server=health_server,
             )
 
         launch_headless_replica_group(
@@ -1463,6 +1490,7 @@ def launch_headless_llm_replicas(
             omni_dp_size_local=omni_dp_size_local,
             per_replica_devices=per_replica_devices,
             launch_one=_launch_one,
+            health_server=health_server,
         )
     finally:
         if coordinator is not None:
@@ -1479,6 +1507,7 @@ def launch_headless_diffusion_replica(
     omni_master_port: int,
     replica_bind_address: str | None = None,
     expected_deployment_id: str | None = None,
+    health_server: HeadlessHealthServer | None = None,
 ) -> Any:
     """Register and launch one headless diffusion replica.
 
@@ -1495,6 +1524,8 @@ def launch_headless_diffusion_replica(
     )
     if expected_deployment_id is not None:
         ensure_matching_deployment_id(expected=expected_deployment_id, actual=response.deployment_id)
+    if health_server is not None:
+        health_server.add_replica(response.replica_id, response.deployment_id)
     from vllm_omni.diffusion import stage_diffusion_proc
 
     manager = stage_diffusion_proc.StageDiffusionProcManager.launch_headless(
@@ -1614,6 +1645,7 @@ def launch_headless_replica_group(
     per_replica_devices: list[str | None],
     launch_one: Callable[[int], Any],
     wait_for_replicas: Callable[[list[Any]], None] = wait_for_manager_liveness,
+    health_server: HeadlessHealthServer | None = None,
 ) -> None:
     """Launch, monitor, and clean up a group of local headless replicas."""
     runtime_cfg = get_headless_runtime_config(stage_config)
@@ -1627,6 +1659,8 @@ def launch_headless_replica_group(
                 managers.append(launch_one(rep_idx))
         wait_for_replicas(managers)
     finally:
+        if health_server is not None:
+            health_server.mark_stopping()
         logger.info("[Headless] Shutting down stage %d (%d manager(s)).", stage_id, len(managers))
         for manager in managers:
             try:
@@ -1648,6 +1682,7 @@ def launch_headless_diffusion_replicas(
     config_path: str,
     replica_bind_address: str | None = None,
     stage_init_timeout: int = _DEFAULT_STARTUP_TIMEOUT_S,
+    health_server: HeadlessHealthServer | None = None,
 ) -> None:
     """Prepare diffusion config, launch replicas, monitor, and clean up."""
     expected_deployment_id = fetch_deployment_id(
@@ -1705,6 +1740,7 @@ def launch_headless_diffusion_replicas(
             omni_master_port=omni_master_port,
             replica_bind_address=replica_bind_address,
             expected_deployment_id=expected_deployment_id,
+            health_server=health_server,
         )
 
     launch_headless_replica_group(
@@ -1713,6 +1749,7 @@ def launch_headless_diffusion_replicas(
         omni_dp_size_local=omni_dp_size_local,
         per_replica_devices=per_replica_devices,
         launch_one=_launch_one,
+        health_server=health_server,
         wait_for_replicas=wait_for_diffusion_manager_liveness,
     )
 

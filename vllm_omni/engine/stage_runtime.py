@@ -41,6 +41,7 @@ from vllm_omni.engine.cuda_mps import (
     physical_gpu_uuid,
     resolve_operator_pipe_directory,
 )
+from vllm_omni.engine.membership_controller import MembershipController
 from vllm_omni.engine.messages import (
     EngineQueueMessage,
     RegisterRemoteReplicaMessage,
@@ -1729,18 +1730,27 @@ class DistStageRuntime(StageRuntime):
         self._coordinator_runtime: Any | None = None
         self._omni_dp_size_local = omni_dp_size_local
         self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
+        self._membership_controller: MembershipController | None = None
 
-    def create_membership_controller(self) -> Any | None:
+    def create_membership_controller(self) -> MembershipController | None:
         if self._coordinator_runtime is None:
             return None
 
-        from vllm_omni.engine.membership_controller import MembershipController
-
-        return MembershipController(
+        self._membership_controller = MembershipController(
             stage_pools=self.stage_pools,
             coordinator_pub_address=self._coordinator_runtime.pub_address,
             load_balancer_factory=_build_load_balancer_factory(self._omni_lb_policy),
             remote_replica_factory=self._build_remote_replica,
+            heartbeat_timeout=self._omni_heartbeat_timeout,
+        )
+        return self._membership_controller
+
+    def _are_replicas_ready(self, stage_id: int, replica_ids: list[int]) -> bool:
+        controller = self._membership_controller
+        return (
+            not self._init_cancelled.is_set()
+            and controller is not None
+            and controller.are_replicas_ready(stage_id, replica_ids)
         )
 
     def _get_local_replica_counts(self) -> Mapping[int, int] | None:
@@ -1935,6 +1945,7 @@ class DistStageRuntime(StageRuntime):
             stage_replica_counts=stage_replica_counts,
             coordinator_router_address=self._coordinator_runtime.router_address,
             on_register=self._dispatch_master_register,
+            on_readiness=self._are_replicas_ready,
             head_local_replicas=head_local_replicas,
             deployment_id=self._deployment_id,
         )

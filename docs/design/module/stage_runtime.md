@@ -64,6 +64,25 @@ The stage runtime turns a logical stage definition into ready local or
 distributed replicas and provides the lifecycle boundary used by the
 orchestrator.
 
+## Headless worker readiness
+
+The optional `--headless-health-port` exposes a worker-local `GET /health`
+probe. The launcher retains the replica IDs and deployment ID returned by
+registration. Each probe asks the master registration socket whether all
+of those replicas are currently serviceable. `MembershipController` evaluates
+that query on the orchestrator event loop using the same UP-and-attached
+predicate as `StagePool` routing. Missing or stale coordinator state,
+shutdown and an unavailable orchestrator loop fail closed. The head rejects
+queries from a previous deployment before consulting membership.
+
+The launcher starts the probe before loading stage configuration and revokes
+readiness before shutting down its managers. No readiness flag is cached on
+the worker. The default headless launch remains unchanged when the option is
+omitted. See [headless worker readiness](../../serving/headless_worker_health.md)
+for the operator contract and supported launch modes. Network-level lifecycle
+coverage lives in `tests/engine/test_headless_health.py`. CLI coverage lives in
+`tests/entrypoints/test_serve.py`.
+
 ## Contract status
 
 This document describes the current `StageRuntime`, `StagePool`, stage-client,

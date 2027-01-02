@@ -731,6 +731,10 @@ class StagePool:
             return self._sync_session_route(request_id, replica_id)
         return replica_id
 
+    def serviceable_replica_ids(self) -> set[int]:
+        """Return the replica IDs eligible for distributed request routing."""
+        return {replica_id for _, replica_id in self._collect_serviceable_replicas()}
+
     def _collect_serviceable_replicas(self) -> list[tuple[ReplicaInfo, int]]:
         """Return list of ``(ReplicaInfo, replica_id)`` for UP, attached replicas."""
         if self._hub is None:

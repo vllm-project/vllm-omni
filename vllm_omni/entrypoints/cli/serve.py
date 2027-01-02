@@ -29,6 +29,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm_omni.config.watermarking import WATERMARK_CONFIG_EXAMPLE, WatermarkConfig
 from vllm_omni.diffusion.registry import resolve_native_single_file
 from vllm_omni.engine.arg_utils import FRONTEND_ONLY_ID_FILTER, is_frontend_only
+from vllm_omni.engine.headless_health import HeadlessHealthServer
 from vllm_omni.entrypoints.api_server_shared_dir import (
     create_api_server_shared_dir,
     remove_api_server_shared_dir,
@@ -281,6 +282,13 @@ class OmniServeCommand(CLISubcommand):
         # silently ignored.
         if getattr(args, "omni_replica_address", None) is not None and not args.headless:
             raise ValueError("--omni-replica-address requires --headless to be set")
+
+        health_port = getattr(args, "headless_health_port", None)
+        if health_port is not None:
+            if not args.headless:
+                raise ValueError("--headless-health-port requires --headless to be set")
+            if not 1 <= health_port <= 65535:
+                raise ValueError("--headless-health-port must be between 1 and 65535")
 
         api_server_count = getattr(args, "api_server_count", None)
         if api_server_count is not None and api_server_count < 1 and not args.headless:
@@ -649,6 +657,16 @@ class OmniServeCommand(CLISubcommand):
                 "routing probe against --omni-master-address. Override only "
                 "when the auto-detected IP is wrong (e.g. multi-NIC host "
                 "where the master is reachable on the wrong interface)."
+            ),
+        )
+        omni_config_group.add_argument(
+            "--headless-health-port",
+            type=int,
+            default=None,
+            help=(
+                "Expose GET /health for headless worker readiness on this port. "
+                "Returns 200 only when the head can route to all replicas launched "
+                "by this process. Binds to --host (default 0.0.0.0). Disabled by default."
             ),
         )
         omni_config_group.add_argument(
@@ -1738,6 +1756,30 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
 
 
 def run_headless(args: TrackingNamespace) -> None:
+    """Optionally expose readiness throughout headless startup and serving."""
+    health_port = getattr(args, "headless_health_port", None)
+    health_server = None
+    if health_port is not None:
+        if args.stage_id is None or args.omni_master_address is None or args.omni_master_port is None:
+            raise ValueError("Headless readiness requires --stage-id and --omni-master-address/port")
+        health_server = HeadlessHealthServer(
+            host=getattr(args, "host", None) or "0.0.0.0",
+            port=health_port,
+            master_address=args.omni_master_address,
+            master_port=args.omni_master_port,
+            stage_id=args.stage_id,
+            replica_count=max(1, int(getattr(args, "omni_dp_size_local", 1) or 1)),
+        )
+    try:
+        if health_server is not None:
+            health_server.start()
+        _run_headless(args, health_server=health_server)
+    finally:
+        if health_server is not None:
+            health_server.close()
+
+
+def _run_headless(args: TrackingNamespace, *, health_server: HeadlessHealthServer | None) -> None:
     """Run a single stage in headless mode.
 
     Honors ``--omni-dp-size-local``: launches that many replicas locally for
@@ -1795,6 +1837,7 @@ def run_headless(args: TrackingNamespace) -> None:
     # Filter down to a dict of things explicitly requested by the user
     args_dict = args.get_explicit_kwargs_dict()
     args_dict.pop("parallel_stage_init", None)
+    args_dict.pop("headless_health_port", None)
 
     # ``--replica-id`` is deprecated and ignored — replica ids are
     # auto-assigned by ``OmniMasterServer`` so headless processes carry
@@ -1855,6 +1898,7 @@ def run_headless(args: TrackingNamespace) -> None:
             config_path=cast(str, config_path),
             replica_bind_address=omni_replica_address,
             stage_init_timeout=args.stage_init_timeout,
+            health_server=health_server,
         )
         return
 
@@ -1918,6 +1962,8 @@ def run_headless(args: TrackingNamespace) -> None:
     signal.signal(signal.SIGINT, signal_handler)
 
     if parallel_config.node_rank_within_dp > 0:
+        if health_server is not None:
+            raise ValueError("--headless-health-port requires node_rank_within_dp=0, which registers with the head")
         head_node_address = f"{parallel_config.master_addr}:{parallel_config.master_port}"
         logger.info(
             "Launching vLLM-Omni (v%s) headless multiproc executor, "
@@ -1951,6 +1997,7 @@ def run_headless(args: TrackingNamespace) -> None:
         per_replica_devices=per_replica_devices,
         replica_bind_address=omni_replica_address,
         expected_deployment_id=expected_deployment_id,
+        health_server=health_server,
     )
 
 

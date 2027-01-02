@@ -12,9 +12,11 @@ clients via an injected factory and mutating StagePool membership.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from contextlib import contextmanager
+from time import time
 from typing import Any
 
 from vllm.logger import init_logger
@@ -48,9 +50,12 @@ class MembershipController:
         coordinator_pub_address: str,
         load_balancer_factory: Callable[[], LoadBalancer],
         remote_replica_factory: RemoteReplicaFactory,
+        heartbeat_timeout: float = 30.0,
     ) -> None:
         self._stage_pools = stage_pools
         self._remote_replica_factory = remote_replica_factory
+        self._heartbeat_timeout = heartbeat_timeout
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._membership_tasks: set[asyncio.Task[None]] = set()
         self._attaching_remote_replicas: set[tuple[int, int]] = set()
         self._attached_remote_replicas: set[tuple[int, int]] = set()
@@ -77,8 +82,39 @@ class MembershipController:
 
     def start(self) -> asyncio.Task[None]:
         """Start the replica watcher as a background task. Returns the task."""
+        self._loop = asyncio.get_running_loop()
         self._watcher_task = asyncio.create_task(self._watch_replica_list(), name="membership-watcher")
         return self._watcher_task
+
+    def are_replicas_ready(self, stage_id: int, replica_ids: list[int]) -> bool:
+        """Answer a registration-thread probe on the pool's owning event loop."""
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return False
+        result: concurrent.futures.Future[bool] = concurrent.futures.Future()
+
+        def check() -> None:
+            if not result.set_running_or_notify_cancel():
+                return
+            pool = self._pool_for_stage_id(stage_id)
+            ready = (
+                not self._shutdown_event.is_set()
+                and self._watcher_task is not None
+                and not self._watcher_task.done()
+                and self._hub is not None
+                and time() - self._hub.get_replica_list().timestamp <= self._heartbeat_timeout
+                and pool is not None
+                and bool(replica_ids)
+                and set(replica_ids).issubset(pool.serviceable_replica_ids())
+            )
+            result.set_result(ready)
+
+        try:
+            loop.call_soon_threadsafe(check)
+            return result.result(timeout=0.5)
+        except (RuntimeError, concurrent.futures.TimeoutError):
+            result.cancel()
+            return False
 
     async def handle_register(self, stage_id: int, replica_id: int) -> None:
         """Handle a register_remote_replica message (fire-and-forget)."""

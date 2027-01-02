@@ -1885,3 +1885,46 @@ def test_serve_parser_rejects_removed_shm_threshold_bytes() -> None:
 
     with pytest.raises(SystemExit):
         _parse_serve_args(["serve", "fake-model", "--omni", "--shm-threshold-bytes", "1048576"])
+
+
+@pytest.mark.parametrize("port", [0, -1, 65536])
+def test_headless_health_port_rejects_invalid_port(port) -> None:
+    args = _make_headless_args(headless=True, headless_health_port=port)
+    with pytest.raises(ValueError, match="--headless-health-port must be"):
+        OmniServeCommand().validate(args)
+
+
+def test_headless_health_port_requires_headless() -> None:
+    args = _make_headless_args(headless=False, headless_health_port=8092)
+    with pytest.raises(ValueError, match="--headless-health-port requires --headless"):
+        OmniServeCommand().validate(args)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_headless_health_lifecycle_and_registration(headless_llm, mocker, fail) -> None:
+    import vllm_omni.config.resolver as resolver_module
+
+    probe = mocker.patch("vllm_omni.entrypoints.cli.serve.HeadlessHealthServer").return_value
+    manager = mocker.patch("vllm_omni.engine.stage_engine_core_proc_manager.StageEngineCoreProcManager").return_value
+    if fail:
+        manager.monitor_engine_liveness.side_effect = RuntimeError("worker failed")
+    resolver = mocker.spy(resolver_module, "resolve_omni_config")
+    args = _make_headless_args(headless_health_port=8092)
+    if fail:
+        with pytest.raises(RuntimeError, match="worker failed"):
+            run_headless(args)
+    else:
+        run_headless(args)
+    probe.start.assert_called_once()
+    probe.add_replica.assert_called_once_with(0, _HEADLESS_DEPLOYMENT_ID)
+    probe.mark_stopping.assert_called_once()
+    probe.close.assert_called_once()
+    assert "headless_health_port" not in resolver.call_args.kwargs["cli_overrides"]
+
+
+def test_headless_health_rejects_secondary_tp_node(headless_llm, mocker) -> None:
+    probe = mocker.patch("vllm_omni.entrypoints.cli.serve.HeadlessHealthServer").return_value
+    headless_llm.parallel.node_rank_within_dp = 1
+    with pytest.raises(ValueError, match="node_rank_within_dp=0"):
+        run_headless(_make_headless_args(headless_health_port=8092))
+    probe.close.assert_called_once()

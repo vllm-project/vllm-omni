@@ -95,6 +95,12 @@ output parsing belong to the model plugin, as in
 `model_executor/models/joyai_vl_interaction/duplex`. See the
 [full-duplex design](../fullduplex.md) for the plugin contract.
 
+Headless CLI serving optionally exposes a worker-local readiness endpoint via
+`--headless-health-port`. The launcher owns its HTTP lifecycle, while the
+head confirms per-replica routability. See
+[headless worker readiness](../../serving/headless_worker_health.md) and the
+[stage runtime contract](stage_runtime.md#headless-worker-readiness).
+
 ## Contract status
 
 This document describes current entrypoint responsibilities plus the boundary
