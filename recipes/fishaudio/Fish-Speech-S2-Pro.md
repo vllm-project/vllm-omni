@@ -83,7 +83,11 @@ connectors:
 
 - It was tested on an RTX PRO 6000 (server, vLLM 0.36.0,
   `fish_qwen3_omni_high_concurrency_single_gpu.yaml`) and an L4 (kernel tests).
-  Other GPUs and configs were not tested.
+  A reviewer also ran the server on an H20. Other GPUs and configs were not
+  tested.
+- Time to first audio can go up or down, depending on the GPU and the number of
+  users. At 16 users the mean went from 182 to 163 ms on the RTX PRO 6000, but
+  from 254 to 311 ms on the H20.
 - It needs an NVIDIA CUDA GPU, Triton, BF16 weights, and a Slow AR and Fast AR
   of the same width. Otherwise the server starts with the original path and logs
   the reason once.

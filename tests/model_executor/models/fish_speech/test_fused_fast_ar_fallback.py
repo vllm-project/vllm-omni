@@ -145,7 +145,7 @@ def test_unsupported_setup_uses_the_original_path(supported, monkeypatch, warnin
 
 @pytest.mark.parametrize("nvidia,device,expected", [(True, "cuda", True), (False, "cuda", False), (True, "cpu", False)])
 def test_amd_reports_cuda_devices_but_is_not_nvidia(monkeypatch, nvidia, device, expected):
-    monkeypatch.setattr(type(fish_speech_fast_ar.current_omni_platform), "is_cuda", lambda self: nvidia)
+    monkeypatch.setattr(fish_speech_fast_ar, "current_omni_platform", SimpleNamespace(is_cuda=lambda: nvidia))
     assert fish_speech_fast_ar._is_nvidia_gpu(torch.device(device)) is expected
 
 
