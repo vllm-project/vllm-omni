@@ -4229,3 +4229,227 @@ def test_qwen3_tts_explicit_deploy_unchanged(monkeypatch: pytest.MonkeyPatch, tm
     config = create_tts_config(monkeypatch, path=str(custom))
     assert config.stage_by_id(0).compilation_config_overridden
     assert config.stage_by_id(0).compilation_config.prefill_cudagraph_capture_token_sizes is None
+
+
+@pytest.mark.parametrize(
+    "execution_type",
+    [StageExecutionType.LLM_AR, StageExecutionType.LLM_GENERATION],
+)
+@pytest.mark.parametrize("override_key", ["stage_0_tensor_parallel_size", "tensor_parallel_size"])
+def test_flat_cli_parallel_override_wins_over_deploy_yaml_parallel_config_on_llm_stage(
+    execution_type: StageExecutionType,
+    override_key: str,
+) -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=execution_type,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={
+                    "parallel_config": {
+                        "tensor_parallel_size": 2,
+                        "pipeline_parallel_size": 2,
+                    }
+                },
+            )
+        ]
+    )
+
+    cfg = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=deploy,
+        cli_overrides={"model": "dummy-model", override_key: 4},
+    )
+
+    stage = cfg.stage_by_id(0)
+    assert stage.parallel_config.tensor_parallel_size == 4
+    assert stage.parallel_config.pipeline_parallel_size == 2
+    assert stage.runtime_config.num_gpus == 8
+
+
+def test_flat_cli_parallel_alias_overrides_deploy_yaml_parallel_config_without_collision() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_alias",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={"parallel_config": {"data_parallel_master_ip": "10.0.0.1"}},
+            )
+        ]
+    )
+
+    cfg = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=deploy,
+        cli_overrides={"model": "dummy-model", "stage_0_data_parallel_address": "10.0.0.2"},
+    )
+    assert cfg.stage_by_id(0).parallel_config.data_parallel_master_ip == "10.0.0.2"
+
+
+def test_nested_cli_parallel_config_takes_precedence_over_flat_and_deploy_yaml() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_nested",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={
+                    "parallel_config": {
+                        "tensor_parallel_size": 2,
+                        "data_parallel_address": "10.0.0.1",
+                    }
+                },
+            )
+        ]
+    )
+
+    cfg = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=deploy,
+        cli_overrides={
+            "model": "dummy-model",
+            "stage_0_tensor_parallel_size": 4,
+            "stage_0_parallel_config": {
+                "tensor_parallel_size": 8,
+                "data_parallel_master_ip": "10.0.0.3",
+            },
+        },
+    )
+    stage = cfg.stage_by_id(0)
+    assert stage.parallel_config.tensor_parallel_size == 8
+    assert stage.parallel_config.data_parallel_master_ip == "10.0.0.3"
+    assert stage.runtime_config.num_gpus == 8
+
+
+def test_flat_non_engine_arg_parallel_field_still_rejected_by_ownership_check() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_non_engine_arg",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={"parallel_config": {"data_parallel_master_ip": "10.0.0.1"}},
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="data_parallel_master_ip"):
+        VllmOmniConfig.from_pipeline_config(
+            pipeline,
+            user_deploy_config=deploy,
+            cli_overrides={
+                "model": "dummy-model",
+                "stage_0_data_parallel_master_ip": "10.0.0.2",
+            },
+        )
+
+
+def test_nested_cli_engine_alias_overrides_deploy_yaml_canonical_key() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_nested_alias",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={"parallel_config": {"data_parallel_master_ip": "10.0.0.1"}},
+            )
+        ]
+    )
+
+    cfg = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        user_deploy_config=deploy,
+        cli_overrides={
+            "model": "dummy-model",
+            "stage_0_parallel_config": {"data_parallel_address": "10.0.0.2"},
+        },
+    )
+    assert cfg.stage_by_id(0).parallel_config.data_parallel_master_ip == "10.0.0.2"
+
+
+def test_nested_cli_duplicate_parallel_aliases_raise_value_error() -> None:
+    pipeline = PipelineConfig(
+        model_type="repro_llm_nested_dup_alias",
+        stages=[
+            StagePipelineConfig(
+                stage_id=0,
+                model_stage="thinker",
+                execution_type=StageExecutionType.LLM_AR,
+                final_output=True,
+                final_output_type="text",
+            )
+        ],
+    )
+    deploy = DeployConfig(
+        stages=[
+            StageDeployConfig(
+                stage_id=0,
+                engine_extras={"parallel_config": {"data_parallel_master_ip": "10.0.0.1"}},
+            )
+        ]
+    )
+
+    with pytest.raises(ValueError, match="data_parallel_master_ip"):
+        VllmOmniConfig.from_pipeline_config(
+            pipeline,
+            user_deploy_config=deploy,
+            cli_overrides={
+                "model": "dummy-model",
+                "stage_0_parallel_config": {
+                    "data_parallel_address": "10.0.0.2",
+                    "data_parallel_master_ip": "10.0.0.3",
+                },
+            },
+        )

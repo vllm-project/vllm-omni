@@ -1919,6 +1919,63 @@ def _stage_engine_overrides(stage_deploy: StageDeployConfig | None) -> dict[str,
     return overrides
 
 
+def _apply_llm_parallel_runtime_overrides(
+    engine: dict[str, Any],
+    stage_cli_overrides: dict[str, Any],
+) -> None:
+    """Fold flat LLM parallel CLI overrides into nested ``parallel_config``.
+
+    Mirrors ``_apply_diffusion_parallel_runtime_overrides`` so deploy YAML
+    nested ``parallel_config`` values do not overwrite flat CLI flags,
+    ``--stage-overrides``, or ``--strategy-config`` parallel overrides when
+    ``_build_parallel_config`` merges nested values over flat ones.
+    """
+    parallel_config = engine.get("parallel_config")
+    if not isinstance(parallel_config, Mapping):
+        return
+    if "parallel_config" in stage_cli_overrides and not isinstance(stage_cli_overrides["parallel_config"], Mapping):
+        return
+
+    engine_to_config = {
+        engine_name: config_name for config_name, engine_name in _PARALLEL_CONFIG_ENGINE_FIELD_MAP.items()
+    }
+    parallel_config_dict = dict(parallel_config)
+
+    for key in list(stage_cli_overrides):
+        value = stage_cli_overrides.get(key)
+        if value is None or key not in _LLM_PARALLEL_CONFIG_ENGINE_FIELDS:
+            continue
+        config_name = engine_to_config[key]
+        parallel_config_dict.pop(config_name, None)
+        parallel_config_dict.pop(key, None)
+        parallel_config_dict[config_name] = stage_cli_overrides.pop(key)
+
+    cli_nested = stage_cli_overrides.get("parallel_config")
+    if isinstance(cli_nested, Mapping):
+        accepted_nested = _LLM_PARALLEL_CONFIG_ENGINE_FIELDS | _LLM_PARALLEL_CONFIG_FIELDS
+        seen_nested: dict[str, str] = {}
+        for key, value in cli_nested.items():
+            if value is None:
+                continue
+            if key not in accepted_nested:
+                parallel_config_dict[key] = _copy_value(value)
+                continue
+            config_name = key if key in _PARALLEL_CONFIG_ENGINE_FIELD_MAP else engine_to_config[key]
+            if config_name in seen_nested:
+                raise ValueError(
+                    f"Config mapping specifies both {seen_nested[config_name]!r} and {key!r} "
+                    f"for upstream field {config_name!r}"
+                )
+            seen_nested[config_name] = key
+            engine_name = _PARALLEL_CONFIG_ENGINE_FIELD_MAP[config_name]
+            parallel_config_dict.pop(config_name, None)
+            parallel_config_dict.pop(engine_name, None)
+            parallel_config_dict[config_name] = _copy_value(value)
+        stage_cli_overrides.pop("parallel_config")
+
+    engine["parallel_config"] = parallel_config_dict
+
+
 def _stage_engine_values(
     stage_deploy: StageDeployConfig | None,
     topology: StagePipelineConfig,
@@ -1943,6 +2000,8 @@ def _stage_engine_values(
             # flags when ``_build_parallel_config`` merges nested over flat.
             _apply_diffusion_parallel_runtime_overrides(engine, stage_cli_overrides)
             reconcile_diffusion_attention_overrides(engine, stage_cli_overrides)
+        else:
+            _apply_llm_parallel_runtime_overrides(engine, stage_cli_overrides)
         for key, value in stage_cli_overrides.items():
             existing = engine.get(key)
             if key == "additional_config":
