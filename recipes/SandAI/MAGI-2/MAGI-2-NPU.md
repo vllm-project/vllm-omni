@@ -1,11 +1,36 @@
-# MAGI-2 Base — NPU online serving
+# MAGI-2 on Ascend NPUs
 
-## Summary
+## Interactive recipe
 
-Serve [SandAI MAGI-2 Base](https://huggingface.co/sand-ai/MAGI-2) with
-`Magi2BasePipeline`. One server handles [T2V](#online-t2v) from a prompt,
+Start with the [Ascend installation guide](../../../docs/getting_started/installation/npu.md)
+and check which pipeline your vLLM-Omni build provides.
+The interactive recipe uses `Magi2VideoPipeline` with BF16 weights. Select
+your eight-device profile to generate the launch command.
+
+| Hardware | Host memory settings |
+| --- | --- |
+| [Ascend 910B](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910b) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
+| [Ascend 910C (A3)](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_910c) | Use eight logical NPUs and reserve 16 GiB of pinned cache per worker. See the [tested A3 image command](#ascend-a3) for `Magi2BasePipeline`. |
+| [Ascend 950PR](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950pr_8x) | Use unpinned staging and 16,384-row MoE chunks. Leave `magi2_dlo_cache_gib` unset. |
+| [Ascend 950DT](https://recipes.vllm.ai/sand-ai/MAGI-2?hardware=ascend_950dt) | Reserve 16 GiB of pinned cache per worker, in addition to weights and staging. |
+
+All four profiles request text TP8 and VAE8 with rank-local offload.
+These combinations still need end-to-end validation. Start with the
+[asynchronous text request](MAGI-2-requests.md#text) and
+[download the result](MAGI-2-requests.md#poll-and-download).
+
+## Builds with Magi2BasePipeline
+
+The rest of this guide applies to [MAGI-2](https://huggingface.co/sand-ai/MAGI-2)
+builds that register `Magi2BasePipeline`. The [MX examples](#quantization-config)
+also require NPU MX support.
+
+One server handles [T2V](#online-t2v) from a prompt,
 [I2V](#online-i2v) from a first frame and [Ref2V](#online-ref2v) from
 ordered reference videos. Send one request at a time.
+
+On a single Ascend A3 host with eight 64 GiB NPUs, use the
+[A3 BF16 command](#ascend-a3) for TP1 and Ulysses 8 (USP8).
 
 | Setting | Example |
 | --- | --- |
@@ -19,23 +44,34 @@ ordered reference videos. Send one request at a time.
 
 ## Hardware
 
-Allocate eight NPUs on one host. The reference run used eight Ascend
-950DT devices with 96 GiB of HBM each. The server streams transformer
+Allocate eight NPUs on one host. The server streams transformer
 layers from host memory using distributed layerwise offload (DLO).
 For BF16, budget up to 128 GiB of pinned host memory for the cache alone
 (16 GiB per worker), plus memory for weights, staging and the runtime.
 
 ## Software environment
 
-Reuse the vLLM 0.35.0 container if available. The table records the
-950DT environment. The combined text TP8 and VAE8 launch still needs
-end-to-end validation. For A2, select a matching
-[NPU image](../../../docs/getting_started/installation/npu.md) and host driver.
-The eight-card A2 deployment has not been validated.
+### Choose an image
 
-| Component | Reference environment |
+Run the pull command for your hardware on the host. Use the same image
+tag when [starting the NPU container](../../../docs/getting_started/installation/npu.md)
+with a compatible host driver.
+
+| Hardware | Pull command |
 | --- | --- |
-| Container image | `quay.io/ascend/vllm-omni:nightly-20261221-9946268-a5` |
+| Ascend A2 | `docker pull quay.io/ascend/vllm-omni:magi-2` |
+| Ascend A3 | `docker pull quay.io/ascend/vllm-omni:magi-2-a3` |
+| Ascend A5 (950DT) | `docker pull quay.io/ascend/vllm-omni:magi-2-a5` |
+
+The eight-device A2 setup and the combined text TP8 and VAE8 launch on 950DT still need end-to-end validation.
+
+### Reference environment
+
+The table records the 950DT reference run. Package versions may differ
+between images.
+
+| Component | 950DT reference environment |
+| --- | --- |
 | Host OS and driver | openEuler 24.03 LTS-SP3, Ascend driver `25.6.rc3.1` |
 | Container OS and Python | Ubuntu 22.04.5 LTS, aarch64, Python 3.12.13 |
 | CANN | `9.3.0.P253` |
@@ -48,66 +84,93 @@ The eight-card A2 deployment has not been validated.
 Keep the image's CANN environment and matched PyTorch and `torch_npu`
 packages. Native BF16 grouped matmul (GMM) works without MindIE-SD.
 
-For MXFP8 experts and RainFusion on Ascend 950, install the latest
-MindIE-SD `dev` branch inside the serving container. Use the same Python
-environment as `vllm`, with Git, the CANN development environment and
-[MindIE-SD dependencies](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/installation.md)
-already installed. The command builds against the container's PyTorch
-and `torch_npu` and reinstalls MindIE-SD even if its version is unchanged.
-
-```bash
-python -m pip install --no-build-isolation --no-deps --force-reinstall \
-  "mindiesd @ git+https://gitcode.com/Ascend/MindIE-SD.git@dev"
-```
+The A3 command requires `Magi2BasePipeline` and MindIE-SD with RainFusion RF-v2 support for grouped query attention (GQA) and log-sum-exp (LSE) output.
 
 ## Checkpoint and setup
 
-Use an existing Base checkpoint or follow the
-[weight download commands](MAGI-2-B300.md#prepare-the-checkpoint) to assemble
-one. Allow about 955 GB of disk space. The checkpoint directory should
-contain the following subdirectories.
+### Download the weights
+
+On the host, choose a writable directory with at least 1 TiB of free space.
+The five components take about 955 GiB. If you already have the complete
+checkpoint, skip the download and [mount it in the container](#mount-the-checkpoint).
+
+```bash
+export MODEL_DIR=/data/MAGI-2
+mkdir -p "$MODEL_DIR"
+python -m pip install huggingface_hub
+
+hf download sand-ai/MAGI-2 --local-dir "$MODEL_DIR/base"
+hf download sand-ai/MAGI-2-TurboVAED --local-dir "$MODEL_DIR/turbo_vae"
+hf download Qwen/Qwen3.5-27B --local-dir "$MODEL_DIR/text_encoder"
+hf download Wan-AI/Wan2.2-TI2V-5B Wan2.2_VAE.pth --local-dir "$MODEL_DIR/vae"
+hf download earlab/EAR_VAE pretrained_weight/ear_vae_44k.pyt --local-dir "$MODEL_DIR/ear_vae"
+```
+
+The `sand-ai/MAGI-2` repository stores the transformer shards at its root.
+Download them into `base/` and pass the parent directory to `vllm serve`.
+Check that the following files are present before starting the server.
 
 | Directory | Contents |
 | --- | --- |
-| `base/` and `turbo_vae/` | MAGI-2 transformer shards, audio latent statistics and Turbo video decoder |
+| `base/` | 41 transformer shards, `model.safetensors.index.json` and `audio_latent_stats.safetensors` |
+| `turbo_vae/` | `config.json` and `model.safetensors` for the Turbo video decoder |
 | `text_encoder/` | Qwen3.5-27B weights, processor and tokenizer with a chat template |
 | `vae/` | Wan2.2 image encoder weights (`Wan2.2_VAE.pth`) |
 | `ear_vae/pretrained_weight/` | EAR audio codec weights (`ear_vae_44k.pyt`) |
 
-Mount the repository checkout and the checkpoint in the container. Mount
-the checkpoint read-only. If any weights are symlinks, make sure their
-targets are also accessible inside the container. If the host provides an
-HCCL topology file, mount it read-only where HCCL expects it in the container.
+### Mount the checkpoint
 
-From the host, replace `YOUR_CONTAINER` with the running container name.
+Run this example in Bash on the host. For A2 or A5, replace the A3 image with the [matching image](#choose-an-image).
+
+- If you skipped the download, set `MODEL_DIR` to the directory containing all five components.
+- If the checkpoint uses symlinks, mount their targets at the same paths inside the container.
+- If the host provides `/etc/hccn.conf`, add `-v /etc/hccn.conf:/etc/hccn.conf:ro` to the command.
 
 ```bash
-docker exec -it YOUR_CONTAINER bash
+docker run --rm -it --name magi2 \
+  --network host --shm-size 128g --ulimit memlock=-1:-1 \
+  --device=/dev/davinci{0..7} \
+  --device /dev/davinci_manager \
+  --device /dev/devmm_svm \
+  --device /dev/hisi_hdc \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v /usr/local/dcmi:/usr/local/dcmi:ro \
+  -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi:ro \
+  -v /etc/ascend_install.info:/etc/ascend_install.info:ro \
+  -v "${MODEL_DIR:?Set MODEL_DIR to the checkpoint directory}:/models/MAGI-2:ro" \
+  --entrypoint /bin/bash quay.io/ascend/vllm-omni:magi-2-a3
+```
+
+For RainFusion or MXFP8 experts, install MindIE-SD inside the container in the same Python environment as `vllm`.
+
+```bash
+pip install mindiesd
+```
+
+### Optional network interface selection
+
+If the host has multiple interfaces, run `ip -br -4 addr` on the host. Set the interface name and IPv4 address in the container before starting the server.
+
+```bash
+export HCCL_SOCKET_IFNAME=eth0
+export GLOO_SOCKET_IFNAME="$HCCL_SOCKET_IFNAME"
+export HCCL_IF_IP=192.0.2.10
 ```
 
 ## Online serving
 
 ### Start the server
 
-Replace the example paths with the repository and checkpoint directories
-inside the container. Select the eight allocated devices. The settings below apply
-only to this server and its workers. The HTTP request, model execution RPC and
-background output each have a separate 600-second default timeout.
-A ten-second video can take longer, so the example sets all three to
-7,200 seconds.
+Run one command inside the container.
 
-Keep `pin_cpu_memory` at its default of `true` in all modes. Each
-rank streams its own expert weights, so the launch disables weight
-AllGather. Text TP8 and VAE8 reuse the transformer ranks. VAE8 distributes
-video decoding only. Audio decoding stays on rank 0.
+- **Ascend A2** — [BF16](#ascend)
+- **Ascend A3** — [BF16 with RainFusion](#ascend-a3)
+- **Ascend A5** — [BF16](#ascend) or [W8A8F8 with sparse attention](#ascend-a5)
 
-Choose one of the following commands. Both use the same BF16 checkpoint.
-
-#### BF16
+#### Ascend
 
 ```bash
-cd "/path/to/vllm-omni"
-export MODEL_PATH="/path/to/MAGI-2-Dev"
+export MODEL_PATH=/models/MAGI-2
 
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 VLLM_TARGET_DEVICE=npu \
@@ -140,15 +203,51 @@ vllm serve "$MODEL_PATH" \
   --stage-init-timeout 7200
 ```
 
-#### W8A8F8 with sparse attention
+#### Ascend A3
+
+```bash
+export MODEL_PATH=/models/MAGI-2
+
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+VLLM_TARGET_DEVICE=npu \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+PYTORCH_NPU_ALLOC_CONF=expandable_segments:True \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=7200 \
+VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200 \
+VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=7200 \
+vllm serve "$MODEL_PATH" \
+  --omni \
+  --model-class-name Magi2BasePipeline \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --max-num-seqs 1 \
+  --num-gpus 8 \
+  --dtype bfloat16 \
+  --diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"precision":"bf16","sparse_type":"rf_v2","sparsity":0.0,"image_sparsity":0.0}}}' \
+  --enforce-eager \
+  --tensor-parallel-size 1 \
+  --ulysses-degree 8 \
+  --ring-degree 1 \
+  --text-encoder-tp-size 8 \
+  --vae-patch-parallel-size 8 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --dlo-resident-layers 0 \
+  --custom-pipeline-args '{"magi2_dlo_cache_gib":16,"magi2_moe_chunk_rows":32768}' \
+  --init-timeout 7200 \
+  --stage-init-timeout 7200
+```
+
+#### Ascend A5
 
 On Ascend 950, this command enables online MXFP8 for all experts and
 the QKV and output projections. Keep `--dtype bfloat16`. RainFusion uses
 `mix` precision independently of the weight quantization setting.
 
 ```bash
-cd "/path/to/vllm-omni"
-export MODEL_PATH="/path/to/MAGI-2-Dev"
+export MODEL_PATH=/models/MAGI-2
 
 ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 VLLM_TARGET_DEVICE=npu \
@@ -184,8 +283,8 @@ vllm serve "$MODEL_PATH" \
 
 ### Quantization config
 
-The [BF16 command](#bf16) omits the quantization flag. The
-[MXFP8 command](#w8a8f8-with-sparse-attention) includes it. To change modes,
+The [BF16 command](#ascend) omits the quantization flag. The
+[MXFP8 command](#ascend-a5) includes it. To change modes,
 use at most one `--diffusion-quantization-config` line per command.
 For MXFP8 and Mixed, keep rank-local DLO enabled and omit
 `magi2_dlo_cache_gib`. The checkpoint cache requires unquantized BF16 weights.
@@ -220,11 +319,12 @@ Native MoE and NPU MHMoE process up to `250000` token rows per chunk by
 default. Set `magi2_moe_chunk_rows` to a positive integer to change the
 limit or to `0` to disable chunking.
 
-On Ascend A2/A3, you may need to lower the limit to fit the available HBM.
+The [A3 BF16 command](#ascend-a3) already lowers the limit to 32768.
+On other devices, adjust the limit to fit the available HBM.
 Smaller chunks can reduce peak memory use during expert computation but
 may increase latency.
 
-For BF16, replace the `--custom-pipeline-args` line to try 125,000 rows
+For the [general BF16 command](#ascend), replace the `--custom-pipeline-args` line to try 125,000 rows
 per chunk while keeping the 16 GiB cache.
 
 ```bash
@@ -239,8 +339,7 @@ For MXFP8 and Mixed, add only the chunk limit.
 
 ### Optional RainFusion attention
 
-RainFusion uses block-sparse attention to reduce computation during denoising.
-The [MXFP8 command](#w8a8f8-with-sparse-attention) already includes this option.
+The following example uses `mix` precision on Ascend 950 and is included in the [MXFP8 command](#ascend-a5). On A3, keep the BF16 attention configuration in the [A3 command](#ascend-a3).
 
 ```bash
 --diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"precision":"mix","sparsity":0.8,"dense_steps":[0,1,14,15]}}}'
@@ -267,7 +366,7 @@ export MAGI2_BASE_MHC_FUSION=0
 
 ### Check readiness
 
-Open a second shell in the same container. Wait for HTTP 200, then run
+From the host, run `docker exec -it magi2 bash` to open a second shell. Wait for HTTP 200, then run
 one request at a time in a writable directory. The synchronous endpoint
 returns an MP4 directly. Set `seconds` to an integer from 1 to 30.
 

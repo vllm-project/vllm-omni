@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from opentelemetry import context as otel_context
@@ -31,6 +32,16 @@ def capture_trace_headers(headers: Mapping[str, str] | None = None) -> dict[str,
         context = trace.set_span_in_context(trace.get_current_span(), context)
     _PROPAGATOR.inject(carrier, context=context)
     return carrier
+
+
+@contextmanager
+def use_trace_headers(headers: Mapping[str, str]) -> Iterator[None]:
+    """Run a private peer handler in the ingress WebSocket's trace."""
+    token = otel_context.attach(_PROPAGATOR.extract(headers))
+    try:
+        yield
+    finally:
+        otel_context.detach(token)
 
 
 def create_tracer_provider(endpoint: str | None) -> sdk_trace.TracerProvider | None:

@@ -76,18 +76,26 @@ Capability queries at the local attention boundary report the composed Ulysses
 path via `resolve_execution_path(..., inputs_are_local=True)`.
 
 ```bash
-python -m pytest -q tests/diffusion/models/minimax_h3/test_minimax_h3_strategy_ulysses.py
+test_file=tests/diffusion/models/minimax_h3/test_minimax_h3_strategy_ulysses.py
+python -m pytest -q "$test_file" -m cpu
+python -m pytest -q "$test_file" -m 'core_model and L4'
+python -m pytest -q "$test_file" -m 'local_model and H100'
 ```
 
 The test spawns two ranks; do not launch it with `torchrun`. CPU/Gloo coverage
 uses SDPA in place of CUDA providers and checks production communication,
 dense/mixed/sparse layout switching, padded/unpadded inputs, prepared/on-demand
 RoPE, changed conditioning, eager/regional parity and warmed graph reuse.
-CUDA cases add actual FA4 dispatch, head-shard geometry, capability queries,
-and no/model/layerwise offload. Run those with two Hopper GPUs and FA4
-`4.0.0b33`.
+Ready runs the packed MiniMax-H3 forward on two L4 GPUs with FlashInfer FA2.
+It checks eager parity, local RoPE, padding removal, token refiner replication
+and sparse head sharding. The shared test in
+`tests/diffusion/attention/test_sparse_ulysses.py` checks regional compilation,
+graph reuse and offload on two L4 GPUs.
 
-All three CUDA cases passed on two NVIDIA H100 NVL GPUs in 191.57 seconds
+The three local FA4 cases cover resident, model-level and layerwise execution
+on two Hopper GPUs with FA4 `4.0.0b33`.
+
+All three FA4 cases passed on two NVIDIA H100 NVL GPUs in 191.57 seconds
 (3m11s), using the x86 v0.31.0rc1 image, vLLM `0.31.0`, PyTorch
 `2.13.0+cu130` and FA4 `4.0.0b33`.
 This validates the small-model two-GPU strategy cases with resident, model-level

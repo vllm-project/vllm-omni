@@ -2,10 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Two-way turn decisions and within-unit text sampling."""
 
+import math
+from collections import Counter
 from dataclasses import dataclass
+from functools import lru_cache
 
+import numpy as np
 import torch
 
+from vllm_omni.utils.device_copy import index_to_device
+
+from ..graphs import UnitGraphs
 from .config import DuplexOptions
 
 _CONTROL_TOKENS = (
@@ -42,13 +49,96 @@ def _sampling_logits(logits: torch.Tensor, options: DuplexOptions) -> torch.Tens
     return logits.clone()
 
 
-def _penalize(logits: torch.Tensor, history: list[int], options: DuplexOptions) -> None:
-    if not history or not options.repetition_window_size or options.repetition_penalty == 1:
+@lru_cache(maxsize=16)
+def _control_index(ids: tuple[int, ...], device: torch.device) -> torch.Tensor:
+    """Cache only immutable tokenizer masks, never session token histories."""
+    return index_to_device(ids, device)
+
+
+class SpokenHistory:
+    """Session-local dense set of IDs for the worker's replayable token list.
+
+    While cached, only append() may mutate the list. Restore or reset by
+    replacing state.generated_tokens so for_session() rebuilds the cache.
+    """
+
+    def __init__(self, tokens: list[int], window: int, logits: torch.Tensor):
+        if window <= 0:
+            raise ValueError("Spoken history window must be positive")
+        self.tokens = tokens
+        self.window = window
+        self.counts = Counter(tokens[-window:])
+        self.unique = list(self.counts)
+        self.slots = {token: i for i, token in enumerate(self.unique)}
+        self.buffer = logits.new_empty(min(window, logits.shape[-1]), dtype=torch.long)
+        if self.unique:
+            self.ids.copy_(index_to_device(self.unique, logits.device))
+
+    @property
+    def ids(self) -> torch.Tensor:
+        return self.buffer[: len(self.unique)]
+
+    @classmethod
+    def for_session(cls, state, logits: torch.Tensor) -> "SpokenHistory | list[int]":
+        options = state.options
+        window = options.repetition_window_size
+        if not window or options.repetition_penalty == 1:
+            state.spoken_history = None
+            return state.generated_tokens
+        cache = getattr(state, "spoken_history", None)
+        if (
+            cache is None
+            or cache.tokens is not state.generated_tokens
+            or cache.window != window
+            or cache.buffer.device != logits.device
+        ):
+            state.spoken_history = cache = cls(state.generated_tokens, window, logits)
+        return cache
+
+    def append(self, token: int) -> None:
+        self.tokens.append(token)
+        self.counts[token] += 1
+        expired = self.tokens[-self.window - 1] if len(self.tokens) > self.window else None
+        del self.tokens[: -self.window]
+        if expired is not None:
+            self.counts[expired] -= 1
+        if expired is not None and not self.counts[expired]:
+            del self.counts[expired]
+            slot = self.slots.pop(expired)
+            if token not in self.slots:
+                self._write(slot, token)
+                return
+            last = self.unique.pop()
+            if slot < len(self.unique):
+                self._write(slot, last)
+        if token not in self.slots:
+            self.unique.append(token)
+            self._write(len(self.unique) - 1, token)
+
+    def _write(self, slot: int, token: int) -> None:
+        self.unique[slot] = token
+        self.slots[token] = slot
+        self.buffer[slot].fill_(token)
+
+
+def _penalize(logits: torch.Tensor, history: list[int] | SpokenHistory, options: DuplexOptions) -> None:
+    if not options.repetition_window_size or options.repetition_penalty == 1:
         return
-    ids = sorted(set(history[-options.repetition_window_size :]))
-    values = logits[ids]
+    if isinstance(history, SpokenHistory) and (
+        history.window != options.repetition_window_size or history.buffer.device != logits.device
+    ):
+        history = history.tokens
+    if isinstance(history, SpokenHistory):
+        if not history.unique:
+            return
+        ids = history.ids
+    elif history:
+        ids = index_to_device(sorted(set(history[-options.repetition_window_size :])), logits.device)
+    else:
+        return
+    values = logits.index_select(0, ids)
     factor = options.repetition_penalty
-    logits[ids] = torch.where(values > 0, values / factor, values * factor)
+    logits.index_copy_(0, ids, torch.where(values > 0, values / factor, values * factor))
 
 
 def _validate_logits(logits: torch.Tensor, phase: str) -> None:
@@ -56,20 +146,35 @@ def _validate_logits(logits: torch.Tensor, phase: str) -> None:
         raise FloatingPointError(f"Invalid {phase} logits")
 
 
-def _draw(logits: torch.Tensor, options: DuplexOptions, generator: torch.Generator | None) -> int:
-    greedy = not options.temperature or (options.sampling_dtype == "float32" and options.top_k == 1)
-    values = logits if greedy else logits / options.temperature
-    _validate_logits(values, "sampling")
-    if greedy:
-        return int(values.argmax())
+def _distribution(logits: torch.Tensor, options: DuplexOptions) -> torch.Tensor:
+    values = logits / options.temperature
     if 0 < options.top_k < values.numel():
         cutoff = values.topk(options.top_k).values[-1]
         values.masked_fill_(values < cutoff, -torch.inf)
     if options.top_p < 1:
         sorted_values, indices = values.sort(descending=True)
         remove = sorted_values.softmax(-1).cumsum(-1) > options.top_p
-        values[indices[1:][remove[:-1]]] = -torch.inf
-    return int(torch.multinomial(values.softmax(-1), 1, generator=generator))
+        sorted_values[1:].masked_fill_(remove[:-1], -torch.inf)
+        values.scatter_(0, indices, sorted_values)
+    return values.softmax(-1)
+
+
+def _draw(
+    logits: torch.Tensor,
+    options: DuplexOptions,
+    generator: torch.Generator | None,
+    graphs: UnitGraphs | None = None,
+) -> int:
+    if not options.temperature or (options.sampling_dtype == "float32" and options.top_k == 1):
+        _validate_logits(logits, "sampling")
+        return int(logits.argmax())
+    if graphs is None:
+        probs = _distribution(logits, options)
+    else:
+        key = (options.temperature, options.top_k, options.top_p)
+        (probs,) = graphs.run(key, lambda x: (_distribution(x, options),), logits)
+    _validate_logits(probs, "sampling")
+    return int(torch.multinomial(probs, 1, generator=generator))
 
 
 @dataclass(frozen=True)
@@ -117,13 +222,16 @@ class UnitSampler:
         generator: torch.Generator | None,
     ) -> int:
         actions = (self.listen, self.speak)
-        pair = logits[[*actions]].float()
-        _validate_logits(pair, "listen/speak")
+        pair = torch.stack((logits[self.listen], logits[self.speak])).float()
         if options.ls_decision_mode == "binary":
-            p_speak = pair.softmax(-1)[1]
-            if options.sampling_dtype == "model":
-                p_speak = p_speak.item()
-            return self.speak if p_speak > options.ls_speak_threshold else self.listen
+            probability = pair.softmax(-1)[1].item()
+            threshold = options.ls_speak_threshold
+            if options.sampling_dtype == "float32":
+                threshold = float(np.float32(threshold))
+            if not math.isfinite(probability):
+                raise FloatingPointError("Invalid listen/speak logits")
+            return self.speak if probability > threshold else self.listen
+        _validate_logits(pair, "listen/speak")
         _penalize(pair, history, options)
         action = int(pair.argmax()) if options.top_k == 1 else _draw(pair, options, generator)
         history.append(action)
@@ -141,12 +249,14 @@ class UnitSampler:
         self,
         logits: torch.Tensor,
         options: DuplexOptions,
-        history: list[int],
+        history: list[int] | SpokenHistory,
         slot_ids: tuple[int, ...],
         generator: torch.Generator | None,
+        graphs: UnitGraphs | None = None,
     ) -> int:
         values = self.text_logits(logits, options)
-        values[[self.listen, self.speak, *slot_ids, *self.private_tokens]] = -torch.inf
+        blocked = (self.listen, self.speak, *slot_ids, *self.private_tokens)
+        values.index_fill_(0, _control_index(blocked, values.device), -torch.inf)
         _validate_logits(values, "chunk boundary")
         pre = (
             values.argmax()
@@ -155,6 +265,6 @@ class UnitSampler:
         )
         if int(pre) == self.chunk_eos:
             return self.chunk_eos
-        values[[self.chunk_eos, *self.forbidden]] = -torch.inf
+        values.index_fill_(0, _control_index((self.chunk_eos, *self.forbidden), values.device), -torch.inf)
         _penalize(values, history, options)
-        return _draw(values, options, generator)
+        return _draw(values, options, generator, graphs)

@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import astuple, dataclass
 from typing import Any
 
 import torch
@@ -13,10 +15,11 @@ from PIL import Image
 
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 
+from ..graphs import UnitGraphs
 from .config import OPTIONS_KEY, DuplexOptions
 from .geometry import vision_embedding_count
 from .tools import CONTEXT
-from .vision import prepare_frame
+from .vision import normalize_pixels, prepare_frame, resize_filters, resize_rgb
 
 
 @dataclass(frozen=True)
@@ -56,12 +59,58 @@ class DuplexSlotTokenIds:
 
 class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
     _backend_text_opens_turn = False
+    _reuse_running_vision = True
+    _scaled_jpeg = False
+    _pinned_camera_bytes = False
+    _camera_lut: torch.Tensor | None = None
+    _camera_graphs: UnitGraphs | None = None
+    _marker_ids = frozenset()
+    _cache_markers = False
+    _cache_ref_audio = False
+    _last_ref = None
+    _silent_prefix = None
 
-    def __init__(self, stage_model, *, model_path: str, device: str):
-        super().__init__(stage_model, model_path=model_path, device=device)
+    def __init__(self, stage_model, *, model_path: str, device: str, early_cpu_preprocessing: bool = False):
+        super().__init__(
+            stage_model, model_path=model_path, device=device, early_cpu_preprocessing=early_cpu_preprocessing
+        )
         if self.processor is None:
             raise ValueError("MiniCPM-o 5.5 requires a streaming processor")
         self.slot_ids = None
+        self._marker_embeddings = {}
+        no_lora = getattr(getattr(stage_model, "vllm_config", None), "lora_config", None) is None
+        self._cache_markers = early_cpu_preprocessing and no_lora
+        config = getattr(stage_model, "config", None)
+        self._scaled_jpeg = getattr(config, "duplex_scaled_jpeg", False) is True
+        self._overlap_camera_decode = self._scaled_jpeg
+        self._pinned_camera_bytes = early_cpu_preprocessing and torch.device(device).type == "cuda"
+        if self._pinned_camera_bytes and getattr(self.thinker, "_vision_graphs", None) is not None:
+            self._camera_graphs = UnitGraphs("camera resize", 8)
+        self._cache_ref_audio = no_lora and getattr(config, "duplex_cache_ref_audio", False) is True
+
+        if no_lora and getattr(config, "duplex_cache_silent_prefix", False) is True:
+            from .silent_prefix import SilentPrefix
+
+            self._silent_prefix = SilentPrefix()
+
+    def clear_weight_caches(self) -> None:
+        self._marker_embeddings.clear()
+        self._last_ref = None
+        if self._silent_prefix is not None:
+            self._silent_prefix.units.clear()
+
+    def _stage_audio_embeddings_batch(self, requests, *, streams=None):
+        encode = super()._stage_audio_embeddings_batch
+        prefix = self._silent_prefix
+        if prefix is None:
+            return encode(requests, streams=streams)
+        if len(requests) == 1 and self._batched_audio_encoder() is not None:
+            chunk = self._batched_audio_chunk(requests[0])
+            if chunk is not None:
+                return prefix.encode(requests[0], chunk, lambda: encode(requests, streams=streams))
+        for request in requests:
+            prefix.take_cursor(request.state)
+        return encode(requests, streams=streams)
 
     def _sync_session_runtime_config(self, state, runtime_config):
         super()._sync_session_runtime_config(state, runtime_config)
@@ -69,6 +118,25 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         state.options = DuplexOptions.model_validate(runtime_config[OPTIONS_KEY])
         if state.options.slot_protocol and self.slot_ids is None:
             self.slot_ids = DuplexSlotTokenIds.from_tokenizer(self.tokenizer)
+            if self._cache_markers:
+                self._marker_ids = frozenset(
+                    (
+                        *astuple(self.slot_ids),
+                        self.unit_token_id,
+                        self.unit_end_token_id,
+                        self.image_start_token_id,
+                        self.image_end_token_id,
+                        self.audio_start_token_id,
+                        self.audio_end_token_id,
+                    )
+                )
+
+    def _embed_token(self, token_id):
+        if token_id not in self._marker_ids:
+            return super()._embed_token(token_id)
+        if token_id not in self._marker_embeddings:
+            self._marker_embeddings[token_id] = super()._embed_token(token_id)
+        return self._marker_embeddings[token_id]
 
     def _prepare_session_context(self, state, session_config, *, runtime_config=None):
         if runtime_config and CONTEXT in runtime_config:
@@ -96,8 +164,67 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
             state.context_embeds.append(embed(torch.tensor(ids, device=self._model_device(), dtype=torch.long)))
             state.context_token_ids.extend(ids)
 
+    def _stage_ref_audio_embeddings(self, ref_audio, *, state=None):
+        if not (
+            self._cache_ref_audio
+            and callable(getattr(self.processor, "process_audio", None))
+            and callable(getattr(self.thinker, "get_audio_embedding", None))
+        ):
+            return super()._stage_ref_audio_embeddings(ref_audio, state=state)
+        key = (ref_audio.dtype.str, ref_audio.shape, hashlib.sha256(ref_audio.tobytes()).digest())
+        if self._last_ref is not None and self._last_ref[0] == key:
+            return self._last_ref[1].clone()
+        embeds = super()._stage_ref_audio_embeddings(ref_audio, state=state)
+        if embeds is not None:
+            self._last_ref = (key, embeds.clone())
+        return embeds
+
+    def _decode_video_frames_payload(self, payload):
+        return super()._decode_video_frames_payload(payload, lazy_jpeg=self._scaled_jpeg)
+
     def _preprocess_frames(self, frames: list[Image.Image]) -> list[dict]:
-        return [prepare_frame(frame) for frame in frames]
+        device = torch.device(self.device) if getattr(self, "device", None) is not None else None
+        ctx = (
+            torch.get_device_module(device.type).device(device)
+            if self._pinned_camera_bytes and device is not None and device.type == "cuda"
+            else nullcontext()
+        )
+        with ctx:
+            return [
+                prepare_frame(frame, scaled_jpeg=self._scaled_jpeg, pinned_bytes=self._pinned_camera_bytes)
+                for frame in frames
+            ]
+
+    def _upload_camera_frame(self, frame):
+        if self._camera_lut is None:
+            values = torch.arange(256, device="cpu", dtype=torch.float32)
+            self._camera_lut = normalize_pixels(values).to(self.device)
+        pixels = frame["pixel_values"][0][0]
+        device = self._camera_lut.device
+        if self._camera_graphs is None or "camera_grid" not in frame:
+            pixels = pixels.to(device, non_blocking=True)
+        if "camera_grid" in frame:
+            rows, cols = frame["camera_grid"]
+
+            filters = resize_filters(pixels, rows * 14, cols * 14, device=device)
+
+            def pack(rgb, *axes):
+                image = resize_rgb(rgb, rows * 14, cols * 14, axes)
+                packed = image.view(rows, 14, cols, 14, 3).permute(4, 1, 0, 2, 3).reshape(3, 14, -1)
+                return (self._camera_lut[packed.int()],)
+
+            if self._camera_graphs is None:
+                (normalized,) = pack(pixels, *filters)
+            else:
+                (normalized,) = self._camera_graphs.run_with_upload((rows, cols), pack, device, pixels, *filters)
+        else:
+            normalized = self._camera_lut[pixels.int()]
+        return {"tgt_sizes": frame["tgt_sizes"], "pixel_values": [[normalized]]}
+
+    def _encode_processed_vision_batch(self, processed):
+        if self._pinned_camera_bytes:
+            processed = [self._upload_camera_frame(frame) for frame in processed]
+        return super()._encode_processed_vision_batch(processed)
 
     def _vision_block_length(self, grid: torch.Tensor) -> int:
         return vision_embedding_count((int(grid[0]), int(grid[1])))

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -38,10 +40,45 @@ class FlashInferExperts(nn.Module):
             _ExpertPair(bank, precision, first, device) for first in range(0, bank.local_heads, 2)
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @property
+    def protected(self) -> nn.Module | None:
+        return self.pairs[0].protected
+
+    def _run_pairs(self, x: torch.Tensor) -> torch.Tensor:
         if len(self.pairs) == 1:
             return self.pairs[0](x)
         return torch.cat([pair(chunk) for pair, chunk in zip(self.pairs, x.split(2, dim=1), strict=True)], dim=1)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        video_rows: int | None = None,
+        route: Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]] | None = None,
+    ) -> torch.Tensor:
+        if self.protected is not None:
+            if type(video_rows) is not int or not 0 <= video_rows <= len(x):
+                raise ValueError("Mixed MAGI-2 NVFP4 requires a valid global video prefix length")
+            if video_rows < len(x):
+                if route is None:
+                    raise ValueError("Mixed MAGI-2 NVFP4 requires the local router for non-video rows")
+                tail = x[video_rows:].contiguous()
+                probs, ids = route(tail)
+                other = torch.cat(
+                    [
+                        pair.protected(chunk.contiguous(), p, i)
+                        for pair, chunk, p, i in zip(
+                            self.pairs, tail.split(2, dim=1), probs.split(2), ids.split(2), strict=True
+                        )
+                    ],
+                    dim=1,
+                )
+                if not video_rows:
+                    return other
+                return torch.cat((self._run_pairs(x[:video_rows]), other), dim=0)
+            if not video_rows:
+                return torch.empty_like(x)
+        return self._run_pairs(x)
 
 
 class _ExpertPair(nn.Module):
@@ -62,6 +99,11 @@ class _ExpertPair(nn.Module):
         down = bank.W_down.detach()[local].to(device)
         router = bank.router.weight.detach()[rows].view(2, bank.num_experts, bank.d_head)
         packed = prepare(gate.mT, up.mT, down.mT, router.to(device), quantization=precision)
+        self.protected = None
+        if precision == "nvfp4" and os.getenv("MAGI2_NVFP4_PROTECT_NONVIDEO", "0") == "1":
+            from .protected_nvfp4 import ProtectedExperts
+
+            self.protected = ProtectedExperts(gate, up, down)
         self.packed = packed
         self.top_k = bank.top_k
         self.route_scale = bank.route_scale

@@ -1,0 +1,456 @@
+# yaml-language-server: $schema=https://recipes.vllm.ai/recipe.schema.json
+meta:
+  title: "MiniCPM-o 5.5"
+  slug: "minicpm-o-5-5"
+  provider: "MiniCPM (OpenBMB)"
+  description: >-
+    Serve MiniCPM-o 5.5 on two NVIDIA GPUs for realtime conversations or
+    turn-based speech. Try experimental audio duplex on two Ascend 910B2
+    NPUs or one Ascend 950DT with an NPU port of StepAudio2.
+  date_added: "2026-12-23"
+  date_updated: "2026-12-30"
+  tasks: [omni]
+  related_recipes:
+    - openbmb/MiniCPM-o-4_5
+    - openbmb/VoxCPM2
+  default_hardware: h100
+  default_variant:
+    nvidia: default
+    ascend_910b: ascend_910b2
+    ascend_950dt: ascend_950dt
+  hardware:
+    h100: supported
+    ascend_910b: supported
+    ascend_950dt: supported
+  supported_variants:
+    h100: [default, thinker]
+    h200: &cuda_profiles [default, thinker, duplex, turn]
+    b200: *cuda_profiles
+    gb200: *cuda_profiles
+    b300: *cuda_profiles
+    gb300: *cuda_profiles
+    ascend_910b: [ascend_910b2]
+    ascend_950dt: [ascend_950dt]
+
+model:
+  model_id: "openbmb/MiniCPM-o-5_5"
+  min_vllm_version: "0.36.0"
+  install:
+    pip:
+      note: >-
+        The current vLLM-Omni checkout provides MiniCPMO5_5 on vLLM 0.36.0.
+        Run the server and clients from the vllm-omni repository root.
+      command: |
+        uv pip install vllm==0.36.0 --torch-backend=auto
+        git clone https://github.com/vllm-project/vllm-omni.git
+        cd vllm-omni
+        uv pip install -e .
+        python -c "import vllm_omni; from vllm.model_executor.models.minicpmo5_5 import MiniCPMO5_5"
+    docker: false
+  architecture: moe
+  parameter_count: "35B"
+  active_parameters: "3B"
+  context_length: 262144
+  base_args: []
+  base_env: {}
+
+dependencies:
+  - brand: NVIDIA
+    note: >-
+      For speech, install cosyvoice2 for turn mode and StepAudio2 for
+      realtime synthesis. Skip the TTS extra's conflicting Transformers
+      and ONNX Runtime pins and restore Omni's standalone s3tokenizer.
+    command: |
+      uv pip install step-audio2==1.0.0
+      uv pip install --no-deps minicpmo-utils==2.0.2
+      uv pip install --no-deps --reinstall s3tokenizer==0.3.0
+      python -c "from stepaudio2 import Token2wav; import cosyvoice2"
+
+features: {}
+opt_in_features: []
+
+variants:
+  default:
+    label: "Speech (TP2)"
+    precision: bf16
+    vram_minimum_gb: 160
+    supported_hardware: &cuda_pairs [h100, h200, b200, gb200, b300, gb300]
+    description: >-
+      Realtime speech on two 80 GB H100s. Split the BF16 Thinker across
+      both GPUs and run the Talker on GPU 0 and the vocoder on GPU 1.
+    base_args: ["--deploy-config", "vllm_omni/deploy/minicpmo_5_5_audio.yaml"]
+  thinker:
+    label: "Thinker only (TP2)"
+    precision: bf16
+    vram_minimum_gb: 160
+    supported_hardware: *cuda_pairs
+    description: >-
+      Realtime Listen/Speak decisions and text replies on two GPUs.
+      This profile skips the Talker and vocoder.
+    extra_env:
+      VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "thinker"
+  duplex:
+    label: "Speech (CUDA graphs)"
+    precision: bf16
+    vram_minimum_gb: 240
+    supported_hardware: [h200, b200, gb200, b300, gb300]
+    description: >-
+      Realtime speech with CUDA graphs and pipelined synthesis for up to
+      16 sessions with a 32,768-token context. Allow more than 80 GB on
+      GPU 0 for the unsharded BF16 Thinker, KV cache and graphs.
+    extra_env:
+      VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "duplex"
+  turn:
+    label: "Turn-based chat and TTS"
+    precision: bf16
+    vram_minimum_gb: 160
+    supported_hardware: *cuda_pairs
+    description: >-
+      Serve HTTP chat completions and speech with four API processes,
+      a dedicated Thinker GPU and two Code2Wav replicas on the second GPU.
+    extra_env:
+      VLLM_OMNI_MINICPMO_5_5_SESSION_MODE: "turn"
+    extra_args: ["--api-server-count", "4"]
+  ascend_910b2:
+    label: "2× 910B2 (TP2)"
+    precision: bf16
+    vram_minimum_gb: 128
+    supported_hardware: [ascend_910b]
+    description: >-
+      Experimental audio duplex on exactly two 64 GiB 910B2 NPUs.
+      Start the stages in parallel. The Thinker shares NPU 0 with the
+      Talker and NPU 1 with Code2Wav.
+    extra_args: ["--deploy-config", "recipes/OpenBMB/MiniCPM-o-5_5-910B2.yaml", "--parallel-stage-init"]
+    hardware_overrides: &ascend_install
+      npu:
+        install:
+          docker: false
+          pip:
+            note: >-
+              Requires vLLM-Ascend with V2 hybrid states, vLLM with #76852
+              and an external NPU port of StepAudio2. See Ascend prerequisites
+              below. Set MODEL_PATH to the absolute path of a trusted local
+              checkpoint. This checkout pins the overlays and runtime from #13228.
+            command: |
+              : "${MODEL_PATH:?Set the absolute path to MiniCPM-o-5_5}"
+              git init vllm-omni-ascend
+              cd vllm-omni-ascend
+              git fetch --depth=1 https://github.com/vllm-project/vllm-omni.git 053e2b07b117e1a3dd679d972981ed09a396d3f9
+              git switch --detach FETCH_HEAD
+              VLLM_OMNI_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation \
+                --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
+              mkdir -p openbmb
+              ln -sT "$MODEL_PATH" openbmb/MiniCPM-o-5_5
+  ascend_950dt:
+    label: "1× 950DT (TP1)"
+    precision: bf16
+    vram_minimum_gb: 80
+    supported_hardware: [ascend_950dt]
+    description: >-
+      Experimental audio duplex on one 950DT with about 80 GiB visible.
+      Start all three stages serially on logical NPU 0 to fit in memory.
+    extra_args: ["--deploy-config", "recipes/OpenBMB/MiniCPM-o-5_5-950DT.yaml"]
+    hardware_overrides: *ascend_install
+
+compatible_strategies: []
+hardware_overrides:
+  nvidia:
+    extra_args: ["--stage-init-timeout", "1800", "--init-timeout", "1800"]
+  npu:
+    extra_args: ["--host", "127.0.0.1", "--stage-init-timeout", "650", "--init-timeout", "750"]
+strategy_overrides: {}
+
+notes:
+  - title: "Two Ascend 910B2 NPUs"
+    when:
+      variants: [ascend_910b2]
+    body: |
+      Before launch, check the scheduler's device assignment with
+      `python -c 'import torch, torch_npu; assert torch.npu.device_count() == 2'`.
+      In the client shell set `TAIL=2` for two seconds of trailing silence.
+  - title: "One Ascend 950DT"
+    when:
+      variants: [ascend_950dt]
+    body: |
+      Before launch, check `python -c 'import torch, torch_npu; assert torch.npu.device_count() == 1'`.
+      Keep parallel stage initialization off. In the client shell set `TAIL=0.5`.
+      A longer tail can cause the client to wait for a second reply.
+
+      For the earlier model, use the [MiniCPM-o 4.5 single-950DT recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/OpenBMB/MiniCPM-o-4_5-NPU-950DT.md).
+  - title: "Verify Ascend audio duplex and Flow replay"
+    when:
+      variants: [ascend_910b2, ascend_950dt]
+    body: |
+      From the pinned checkout, run the client with a mono 16 kHz PCM16
+      `question.wav`. The original check used “中国的首都是哪里？”.
+
+      ```bash
+      : "${TAIL:?Set TAIL to 2 for 910B2 or 0.5 for 950DT}"
+      curl -fsS http://127.0.0.1:8099/health
+      python examples/online_serving/minicpmo/realtime_duplex_demo.py \
+        --url 'ws://127.0.0.1:8099/v1/realtime?duplex=1' \
+        --model openbmb/MiniCPM-o-5_5 --input-wav question.wav \
+        --ref-audio openbmb/MiniCPM-o-5_5/assets/ref_audio_zh.wav \
+        --modalities audio,text --temperature 0 --require-audio --final-create-response \
+        --tail-silence-s "$TAIL" --timeout-s 192 --output-dir ./minicpmo-duplex
+      ```
+
+      Check `minicpmo-duplex/result.json` for `ok: true`, a transcript and
+      positive `audio_bytes`. Play the mono 24 kHz `output.wav`. Repeat the
+      request and look for `causal Flow started NPUGraph replay` in the
+      server log after graph capture.
+  - title: "Verify realtime speech over WebSocket"
+    when:
+      variants: [default, duplex]
+    body: |
+      In a second terminal, supply two mono 16 kHz PCM16 WAV files. The
+      `minicpmo_4_5` preset selects the shared transport for both model
+      versions. Add `--ref-audio reference.wav` to change the bundled voice.
+
+      ```bash
+      python examples/online_serving/barge_in_client.py \
+        --url 'ws://127.0.0.1:8099/v1/realtime?duplex=1' \
+        --model openbmb/MiniCPM-o-5_5 --preset minicpmo_4_5 \
+        --question-wav question.wav --interrupt-wav follow_up.wav \
+        --output-dir ./duplex_out
+      ```
+
+      Inspect `duplex_out/summary.json` and play the 24 kHz WAV files.
+      A Listen decision alone produces no waveform. For audio latency and
+      real-time factor, add `audio_ttfp,audio_rtf` to the benchmark metrics.
+  - title: "Verify text replies over WebSocket"
+    when:
+      variants: [thinker]
+    body: |
+      Stream a spoken question in a mono 16 kHz PCM16 WAV file. Check
+      `transcript` in the printed JSON after the model decides to speak.
+
+      ```bash
+      python examples/online_serving/minicpmo/realtime_duplex_demo.py \
+        --url 'ws://127.0.0.1:8099/v1/realtime?duplex=1' \
+        --model openbmb/MiniCPM-o-5_5 --modalities text \
+        --input-wav question.wav --tail-silence-s 10 \
+        --output-dir ./thinker_out
+      ```
+  - title: "Benchmark realtime sessions with Omni-DuplexEval"
+    when:
+      variants: [default, thinker, duplex]
+    body: |
+      This one-session check uses the output modalities advertised by the
+      server. It measures time to first token and end-to-end latency.
+
+      ```bash
+      vllm-omni bench serve --omni --host 127.0.0.1 --port 8099 \
+        --model openbmb/MiniCPM-o-5_5 --trust-remote-code \
+        --backend openai-realtime-duplex --endpoint /v1/realtime \
+        --dataset-name omni-duplex-eval --dataset-path Hothan/Omni-DuplexEval \
+        --duplex-eval-split PR_correction --duplex-eval-mix question \
+        --duplex-eval-ids 0 --extra-body '{"unit_receipts":true}' \
+        --max-concurrency 1 --num-prompts 1 --num-warmups 0 --ready-check-timeout-sec 0 \
+        --duplex-metric-aggregation response --percentile-metrics ttft,e2el
+      ```
+  - title: "Verify turn-based TTS over HTTP"
+    when:
+      variants: [turn]
+    body: |
+      Check that `nvidia-cuda-mps-control` is on PATH and that the
+      environment has `s3tokenizer==0.3.0` from the Omni requirements.
+      Leave `VLLM_USE_BREAKABLE_CUDAGRAPH` unset or enabled. Request
+      greedy text decoding with the TTS template and check the response
+      for audio in `choices[0].message.audio.data`.
+
+      ```bash
+      curl -fsS http://127.0.0.1:8099/v1/chat/completions \
+        -H 'Content-Type: application/json' \
+        -d '{
+          "model": "openbmb/MiniCPM-o-5_5",
+          "messages": [{"role": "user", "content": "Welcome to the demo."}],
+          "modalities": ["text", "audio"],
+          "temperature": 0,
+          "chat_template_kwargs": {"enable_thinking": false, "use_tts_template": true}
+        }'
+      ```
+  - title: "Benchmark turn-based speech with Seed-TTS"
+    when:
+      variants: [turn]
+    body: |
+      Set `SEED_TTS_ROOT` to the local Seed-TTS evaluation directory.
+
+      ```bash
+      vllm-omni bench serve --omni --host 127.0.0.1 --port 8099 \
+        --model openbmb/MiniCPM-o-5_5 --trust-remote-code \
+        --backend openai-chat-omni --endpoint /v1/chat/completions \
+        --dataset-name seed-tts --dataset-path "$SEED_TTS_ROOT" --seed-tts-locale en \
+        --num-prompts 1 --max-concurrency 1 --num-warmups 0 --temperature 0 \
+        --ready-check-timeout-sec 0 \
+        --extra-body '{"modalities":["text","audio"],"chat_template_kwargs":{"enable_thinking":false,"use_tts_template":true}}'
+      ```
+
+troubleshooting:
+  - title: "ModuleNotFoundError for vllm.model_executor.models.minicpmo5_5"
+    body: |
+      On vLLM 0.36.0, import `vllm_omni` before importing `MiniCPMO5_5`.
+      The CUDA instructions use the [runtime compatibility patch](https://github.com/vllm-project/vllm-omni/pull/13375).
+      The Ascend recipes pin an older checkout and still require a vLLM build
+      containing [vLLM PR #76852](https://github.com/vllm-project/vllm/pull/76852).
+  - title: "StepAudio2 import or reference WAV decoding fails"
+    when:
+      variants: [default, duplex]
+    body: |
+      Check the vocoder package and load a reference WAV before launching.
+      TorchCodec needs the FFmpeg shared libraries on the library path.
+
+      ```bash
+      python -c "from stepaudio2 import Token2wav; import torchaudio; torchaudio.load('reference.wav')"
+      ```
+  - title: "The unsharded Thinker runs out of memory on an 80 GB H100"
+    when:
+      hardware: [h100]
+    body: |
+      Launching without a profile selector places the entire Thinker on GPU 0.
+      On two 80 GB H100s, select Speech (TP2) or Thinker only (TP2) to split
+      the weights across both GPUs.
+
+omni:
+  port: 8099
+  variant_label: "Profile"
+  variant_hint: >-
+    Restart the server to switch profiles. Open the configuration notes
+    for the matching client. Ascend speech requires an external NPU port
+    of StepAudio2 and the checkout from PR #13228.
+  tasks:
+    - id: t2a
+      key: readiness
+      label: "Server readiness"
+      endpoint: /ping
+      extra_args: ["--trust-remote-code"]
+      curl: |
+        curl -fsS -X POST http://127.0.0.1:8099/ping -w 'HTTP %{http_code}\n'
+        # After HTTP 200, run the client in the notes for this profile.
+      benchmark: |
+        # Expand the configuration notes below the server command.
+        # On NVIDIA, run the benchmark for the selected profile.
+        # On Ascend, repeat the audio check to verify Flow replay.
+
+guide: |
+  ## Overview
+
+  [MiniCPM-o 5.5](https://huggingface.co/openbmb/MiniCPM-o-5_5) uses a
+  Qwen3.5 MoE Thinker. Select the hardware before choosing a profile.
+  Run server and client commands from the same vLLM-Omni checkout.
+
+  ## Prerequisites
+
+  ### Ascend prerequisites
+
+  The experimental 5.5 audio profiles require the runtime and YAML files
+  from [PR #13228](https://github.com/vllm-project/vllm-omni/pull/13228).
+  The install command pins that revision and links the local checkpoint.
+  Keep the deployment files together so their relative imports resolve.
+
+  - Start with the [NPU installation guide](https://github.com/vllm-project/vllm-omni/blob/053e2b07b117e1a3dd679d972981ed09a396d3f9/docs/getting_started/installation/npu/npu.inc.md).
+    The reported tests used Linux aarch64, Python 3.12, PyTorch 2.13.0,
+    torch-npu 2.13.0.post1+dev20261216, vLLM 0.36.0 with
+    [#76852](https://github.com/vllm-project/vllm/pull/76852) and a
+    vLLM-Ascend build with V2 hybrid model states.
+  - Supply an **external NPU port** of `minicpmo-utils[tts]` 2.0.2 for
+    StepAudio2 reference encoding, Flow and HiFT. The stock decoder uses
+    CUDA. PR #13228 does not include this port.
+  - Check for `assets/token2wav_causal_vocoder` and `assets/ref_audio_zh.wav`
+    in the trusted local snapshot. Keep the scheduler's device assignment.
+
+  | Hardware | Driver | CANN | Stage startup | Client tail |
+  | --- | --- | --- | --- | --- |
+  | [2× 910B2, 64 GiB each](https://github.com/vllm-project/vllm-omni/blob/053e2b07b117e1a3dd679d972981ed09a396d3f9/recipes/OpenBMB/MiniCPM-o-5_5-910B2.md) | 26.1.1.1 | 9.3.0.P036 | Parallel | 2 s |
+  | [1× 950DT, about 80 GiB visible](https://github.com/vllm-project/vllm-omni/blob/053e2b07b117e1a3dd679d972981ed09a396d3f9/recipes/OpenBMB/MiniCPM-o-5_5-950DT.md) | 25.6.rc3 | 9.3.0.P253 | Serial | 0.5 s |
+
+  Select Ascend 910B for the two-card **910B2** configuration. Both
+  profiles limit the Thinker to 8,192 tokens and two sessions, disable
+  video and multimodal memory profiling, and enable NPU graph replay
+  with ten FP16 Flow steps and FP32 HiFT. The reported single-session
+  checks returned text and speech. Playback may need buffering.
+
+  ### MiniCPM-o 4.5 on one Ascend 950DT
+
+  The [existing 4.5 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/OpenBMB/MiniCPM-o-4_5-NPU-950DT.md)
+  covers installation, launch and verification with `assets/token2wav`.
+  Its default `minicpmo_4_5.yaml` places all three stages on logical NPU 0
+  with graph capture enabled. The same server on port 19356 handles Chat
+  Completions and realtime audio and video.
+
+  ### NVIDIA prerequisites
+
+  - Use two visible NVIDIA GPUs per server. On two 80 GB H100s, select
+    TP2 speech or the TP2 Thinker. Without a profile selector the runtime
+    defaults to CUDA-graph speech (`minicpmo_5_5.yaml`), which places the
+    full Thinker on GPU 0.
+  - Use a trusted checkpoint with `text_model_type: qwen3_5_moe_text` and
+    `downsample_mode: 16x`. For a local snapshot, replace
+    `openbmb/MiniCPM-o-5_5` with the same path in the server, client and
+    benchmark commands.
+  - Speech needs `assets/token2wav_causal_vocoder` in the checkpoint.
+    Realtime speech uses `assets/ref_audio_en.wav` by default and falls back
+    to `assets/ref_audio_zh.wav`. Turn mode needs the English asset for warmup.
+  - Allow up to 30 minutes for cold startup. Set `FLASHINFER_WORKSPACE_BASE`
+    to a persistent writable directory to reuse compiled kernels on the
+    same GPU and CUDA configuration.
+
+  ## NVIDIA deployment profiles
+
+  | Profile | GPU 0 | GPU 1 | Thinker context | Session or sequence limit |
+  | --- | --- | --- | ---: | --- |
+  | Speech (TP2) | Thinker rank 0 + Talker | Thinker rank 1 + vocoder | 98,304 | 8 realtime sessions |
+  | Thinker only (TP2) | Thinker rank 0 | Thinker rank 1 | 98,304 | 8 realtime sessions |
+  | Speech (CUDA graphs) | Full Thinker | Talker + vocoder | 32,768 | 16 realtime sessions |
+  | Speech (CUDA graphs, H200) | Full Thinker | Talker + vocoder | 98,304 | 32 realtime sessions |
+  | Turn-based chat and TTS | Full Thinker | Talker + two vocoder replicas | 4,096 | 64 sequences per stage |
+
+  The checkpoint's 262,144 positions exceed the serving limits above.
+  Realtime session counts are admission limits. They do not guarantee that
+  every concurrent session can use its full context or meet realtime deadlines.
+
+  **Realtime** uses WebSocket `/v1/realtime?duplex=1` and one API process.
+  Send mono 16 kHz PCM16 audio in one-second units, optionally with a video
+  frame. Keep sliding-window eviction off and the slot protocol fixed for the
+  session. When using tools, declare them at session creation and return each
+  result before the next observation. The Talker's 4,096 positions per turn
+  cover text conditions and audio codes.
+
+  **CUDA-graph speech** calls for more than 80 GB on GPU 0. The TP1 Thinker
+  uses a memory fraction of 0.94, a 32,768-token context and a 2,048-token
+  batch budget. With `skip_mm_profiling: true`, startup skips the estimate
+  for multimodal activations. Large inputs can exhaust GPU memory. GPU 1
+  holds the Talker (0.25) and vocoder (0.58). The profile targets
+  FlashAttention 3 on Hopper. Check the attention backend on other architectures.
+
+  For the previous 32-session, 98,304-token profile on larger GPUs, pass
+  `--deploy-config vllm_omni/deploy/minicpmo_5_5_h200.yaml` with
+  `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE` unset or set to `duplex`.
+
+  **Turn mode** serves `POST /v1/chat/completions`. The four API processes
+  share one set of workers. The current layout gives the Thinker 0.93 of
+  GPU 0 so its KV cache fits on an RTX 6000D. On GPU 1 the Talker uses 0.15
+  and each Code2Wav replica uses 0.40.
+
+  ## NVIDIA validation history
+
+  The current TP2 speech profile awaits validation on two 80 GB H100s.
+  The earlier run predates Talker ngram decoding, CUDA decode graphs, the
+  4 GiB KV cache and the 13-frame opening block.
+
+  The [H100 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/OpenBMB/MiniCPM-o-5_5-H100.md)
+  records tests on two 80 GB H100s at `133588dc5`. TP2 speech completed five
+  two-turn sessions with the bundled voice. Across two batches of eight
+  tool-enabled sessions, seven function names and five complete calls matched
+  per batch. The TP2 Thinker returned text from interleaved audio and video.
+
+  [PR #13260](https://github.com/vllm-project/vllm-omni/pull/13260) reports
+  the turn-mode startup and Seed-TTS checks on two RTX 6000D GPUs.
+
+  ## References
+
+  - [MiniCPM-o 5.5 realtime API and turn-mode setup](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/realtime_duplex_api.md#minicpm-o-55)
+  - [Deployment profiles](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5.yaml)
+  - [H200 deployment profile](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5_h200.yaml)
+  - [TP2 speech deployment](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/deploy/minicpmo_5_5_audio.yaml)
+  - [Omni-DuplexEval benchmark](https://github.com/vllm-project/vllm-omni/blob/main/docs/cli/bench/serve.md#omni-duplexeval-realtime-benchmark)
