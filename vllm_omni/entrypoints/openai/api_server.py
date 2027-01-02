@@ -2492,15 +2492,24 @@ def _image_json_response(response: Any) -> Any:
     """Serialize an image response with orjson.
 
     Image responses carry multi-megabyte base64 strings, which the default
-    FastAPI JSON path (``json.dumps``) serializes several times slower. The
-    JSON document is the same; streaming responses pass through unchanged.
+    FastAPI JSON path (``json.dumps``) serializes several times slower. Prefer
+    ``orjson``; when it is unavailable, use vLLM's ``meteorjson`` so environments
+    that ship only ``meteorjson`` keep the fast path. The JSON document is the
+    same; streaming responses pass through unchanged.
     """
     if not isinstance(response, ImageGenerationResponse):
         return response
     try:
         import orjson
     except ImportError:
-        return response
+        try:
+            import meteorjson as orjson
+        except ImportError:
+            logger.warning_once(
+                "Neither orjson nor meteorjson is available; image responses will "
+                "use FastAPI's default JSON serialization."
+            )
+            return response
     return Response(content=orjson.dumps(response.model_dump(mode="json")), media_type="application/json")
 
 
