@@ -55,6 +55,10 @@ Accuracy benchmarks for image generation/editing models, adapting external suite
 - **Layout**: `accuracy/text_to_image/` (GEBench), `accuracy/image_to_image/` (GEdit-Bench)
 - **Method**: generation and judge scoring both run through local `vllm-omni serve` endpoints
 
+### [SocialOmni](socialomni/README.md) — Audio-Visual Social Interaction
+
+Evaluate speaker attribution with video and embedded audio through the chat completions endpoint.
+
 ### [MammothModa2](mammoth_moda2/README.md) — Startup and Weight Loading
 
 Startup / model-loading benchmark for the two-stage MammothModa2 (AR → DiT) deployment, plus a raw safetensors loading micro-benchmark.
