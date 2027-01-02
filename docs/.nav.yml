@@ -53,6 +53,7 @@ nav:
     - models/supported_models.md
     - Motubrain 2.0: models/motubrain2/deployment.md
     - SeedVR2: models/seedvr2.md
+    - SenseNova-Vision: models/sensenova_vision.md
     - Praxis-1: models/praxis1.md
   - Features:
     - Overview: features/README.md

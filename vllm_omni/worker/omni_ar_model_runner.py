@@ -1080,7 +1080,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
         if hasattr(self.model, "get_kv_transfer_metadata"):
             for req_id, data in finished.items():
                 try:
-                    meta = self.model.get_kv_transfer_metadata(req_id)
+                    # The scheduler's transfer length excludes async placeholders.
+                    # Image-prefill RoPE offsets must advance by the cached decode tokens.
+                    meta = self.model.get_kv_transfer_metadata(req_id, num_computed_tokens=data.get("seq_len"))
                     if meta:
                         existing = data.get("custom_metadata") or {}
                         existing.update(meta)

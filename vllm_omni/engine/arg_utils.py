@@ -49,6 +49,8 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "MisoTTSTalkerForConditionalGeneration": "miso_tts",
     "MisoTTSMimiDecoder": "miso_tts",
     "OmniVoiceModel": "omnivoice",
+    # SenseNova uses BagelConfig with separate Qwen2 and SigLIP configs.
+    "OmniSenseNovaVisionForConditionalGeneration": "bagel",
     # PersonaPlex ships an empty config.json, so create_model_config() must patch
     # model_type=personaplex from the arch name or the staged pipeline can't load
     # the HF config without manual overrides.
@@ -585,7 +587,7 @@ class OmniEngineArgs(EngineArgs):
         try:
             from transformers import PretrainedConfig
 
-            config_dict, _ = PretrainedConfig.get_config_dict(self.model)
+            config_dict, _ = PretrainedConfig.get_config_dict(self.model, revision=self.revision)
             if config_dict.get("model_type"):
                 return  # config.json already has model_type, no patching needed
         except Exception:
@@ -665,8 +667,14 @@ class OmniEngineArgs(EngineArgs):
                 if model_type is not None:
                     self._patch_empty_hf_config(model_type)
 
-        tokenizer = cast(str | None, getattr(self, "tokenizer", None))
+            if self.model_arch == "OmniSenseNovaVisionForConditionalGeneration":
+                from vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision import (
+                    prepare_sensenova_vision_config,
+                )
 
+                prepare_sensenova_vision_config(self.model, getattr(self, "_temp_config_dir", None), self.revision)
+
+        tokenizer = cast(str | None, getattr(self, "tokenizer", None))
         # NemotronVoiceChat: the checkpoint's only tokenizer subfolder is the
         # auxiliary rnnt_tokenizer/ (ASR loss vocab), which the generic
         # subfolder auto-detect below would wrongly pick up. The text tokenizer
