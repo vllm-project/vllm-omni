@@ -305,7 +305,16 @@ class TestReturnResultSyncPath:
             proc._worker_busy_loop()
 
         reserve.assert_called_once()
-        proc.result_mq.enqueue.assert_called_once_with({"status": "error", "error": str(error), "wave_id": 7})
+        # No client-error status: running out of shared memory is a server fault.
+        proc.result_mq.enqueue.assert_called_once_with(
+            {
+                "status": "error",
+                "error": str(error),
+                "error_status_code": None,
+                "error_type": None,
+                "wave_id": 7,
+            }
+        )
 
     def test_legacy_output_other_packing_failures_still_enqueue(self, mocker):
         proc = _make_worker_proc(step_execution=True)

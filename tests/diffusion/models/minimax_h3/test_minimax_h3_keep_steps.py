@@ -802,11 +802,10 @@ def test_local_continue_from_fails_before_any_encoder_pass(monkeypatch: pytest.M
 def test_local_long_video_continuation_fails_before_any_encoder_pass(monkeypatch: pytest.MonkeyPatch):
     """keep_steps plus a long-video continuation rejects with zero Qwen passes.
 
-    request_context={} is what makes _prepare_local_conditioning resolve the
-    continuation at all (it only calls resolve_continuation when prompts or a
-    ref2va request_context is present, matching _prepare_request_inputs); the
-    stub then mirrors the real resolver's long-video return (upstream
-    contract: (277, 22)) so the helper's continuation rejection fires.
+    _prepare_local_conditioning resolves the continuation unconditionally on
+    rank 0, before any encoder work; the stub mirrors the real resolver's
+    long-video return (upstream contract: (277, 22)) so the helper's
+    continuation rejection fires.
     """
     pipeline, _, encode_prompt, _ = _local_pipeline(monkeypatch)
     resolve_continuation = Mock(return_value=(277, 22))
