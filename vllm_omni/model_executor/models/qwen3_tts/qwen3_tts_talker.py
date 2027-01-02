@@ -28,6 +28,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.data_entry_keys import OmniPayload, unflatten_payload
 from vllm_omni.engine.serialization import deserialize_additional_information
+from vllm_omni.model_executor.model_loader.weight_utils import cached_snapshot_or_repo_id
 from vllm_omni.model_executor.models.common.ecapa_tdnn import ECAPATimeDelayNet
 from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
 from vllm_omni.utils.device_copy import DeviceStager, index_to_device, to_device_nonblocking
@@ -197,7 +198,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
             apply_qwen3_tts_patches()
 
         self.vllm_config = vllm_config
-        model_path = vllm_config.model_config.model
+        model_path = cached_snapshot_or_repo_id(vllm_config)
         self.config: Qwen3TTSConfig = vllm_config.model_config.hf_config  # type: ignore[assignment]
         self.talker_config: Qwen3TTSTalkerConfig = self.config.talker_config
 
@@ -1547,7 +1548,7 @@ class Qwen3TTSTalkerForConditionalGeneration(nn.Module, WeightReloadValidator):
         # subfolder.  Skip decoder weights — the Talker only uses the
         # encoder for ref_audio encoding.
         model_loader = DefaultModelLoader(self.vllm_config.load_config)
-        model_path = self.vllm_config.model_config.model
+        model_path = cached_snapshot_or_repo_id(self.vllm_config)
         source = DefaultModelLoader.Source(
             model_or_path=model_path,
             revision=self.vllm_config.model_config.revision,

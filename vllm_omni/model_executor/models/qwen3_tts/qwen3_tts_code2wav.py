@@ -20,6 +20,7 @@ from vllm.model_executor.model_loader import DefaultModelLoader
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
 from vllm_omni.data_entry_keys import FIRST_AUDIO_REQUIRED_KEY
+from vllm_omni.model_executor.model_loader.weight_utils import cached_snapshot_or_repo_id
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.stage_input_processors.chunk_size_utils import parse_chunk_ramp
 from vllm_omni.outputs import StagePostWarmupMemoryStats
@@ -244,7 +245,7 @@ class Qwen3TTSCode2Wav(nn.Module):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.vllm_config = vllm_config
-        self.model_path = vllm_config.model_config.model
+        self.model_path = cached_snapshot_or_repo_id(vllm_config)
         self._async_chunk = bool(getattr(vllm_config.model_config, "async_chunk", False))
 
         self.have_multimodal_outputs = True
@@ -982,7 +983,7 @@ class Qwen3TTSCode2Wav(nn.Module):
         # "decoder.*" weights to self.decoder and skips encoder weights.
         model_loader = DefaultModelLoader(self.vllm_config.load_config)
         source = DefaultModelLoader.Source(
-            model_or_path=self.model_path,
+            model_or_path=cached_snapshot_or_repo_id(self.vllm_config),
             revision=self.vllm_config.model_config.revision,
             subfolder=self.tokenizer_subfolder,
         )

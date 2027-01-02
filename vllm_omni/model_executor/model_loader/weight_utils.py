@@ -7,6 +7,7 @@ from pathlib import Path
 
 import huggingface_hub
 import vllm.envs as envs
+from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_utils import DisabledTqdm, get_lock
 
@@ -102,6 +103,7 @@ def resolve_model_to_local_path(
     allow_download: bool = False,
     allow_patterns: list[str] | None = None,
     cache_dir: str | None = None,
+    revision: str | None = None,
 ) -> str:
     """Resolve a model reference to a local directory.
     Failure is always raised: whether a failure is fatal is the caller's decision.
@@ -113,6 +115,7 @@ def resolve_model_to_local_path(
         allow_patterns: Restrict the fetch to these glob patterns.
             Defaults to the whole repository. Ignored when model is already a directory.
         cache_dir: Download cache location; None uses the HF default.
+        revision: Branch, tag or commit to resolve; None uses the default branch.
 
     Returns:
         Path to a local directory containing the model files.
@@ -125,6 +128,7 @@ def resolve_model_to_local_path(
             model_name_or_path=model,
             cache_dir=cache_dir,
             allow_patterns=allow_patterns or ["*"],
+            revision=revision,
             require_all=True,
         )
 
@@ -135,5 +139,24 @@ def resolve_model_to_local_path(
         model,
         cache_dir=cache_dir,
         allow_patterns=allow_patterns,
+        revision=revision,
         local_files_only=True,
     )
+
+
+def cached_snapshot_or_repo_id(vllm_config: VllmConfig) -> str:
+    """Return this node's cached snapshot of the stage's model, or the configured ``model`` if it is not fully cached.
+
+    The lookup is by the commit vLLM resolved for the stage, never by branch name, so it cannot
+    return an outdated snapshot. It sends no Hub request and does not modify ``vllm_config``.
+    """
+    config = vllm_config.model_config
+    commit = getattr(getattr(config, "revision", None), "resolved", None)
+    if commit is None or os.path.isdir(config.model):
+        return config.model
+    cache_dir = vllm_config.load_config.download_dir
+    try:
+        huggingface_hub.get_cached_repo_tree(config.model, revision=commit, cache_dir=cache_dir)
+        return resolve_model_to_local_path(config.model, revision=commit, cache_dir=cache_dir)
+    except (huggingface_hub.errors.CachedRepoTreeNotFoundError, huggingface_hub.errors.LocalEntryNotFoundError):
+        return config.model
