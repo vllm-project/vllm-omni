@@ -264,7 +264,7 @@ class CEOverlapUlysses:
 
 
 _RUNNERS: dict[tuple, CEOverlapUlysses] = {}
-# Whether the overlap is bit-identical to the standard exchange, per (group, attention kernel, shape, dtype, chunks).
+# Bitwise agreement per group, attention kernel, query shape, valid K/V length, dtype and head chunk layout.
 # Shared by every layer; all ranks run the layers in the same order, so they fill it identically.
 VERDICTS: dict[tuple, bool] = {}
 

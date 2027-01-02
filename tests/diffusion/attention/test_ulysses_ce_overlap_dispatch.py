@@ -150,15 +150,16 @@ def _verifying_layer(monkeypatch, *, match=True, fail=None):
     strategy = SimpleNamespace(_ulysses_pg=SimpleNamespace(group_name="pg"))
     attention.strategy = strategy
 
-    def call():
+    def call(attn_metadata=None):
         query = torch.empty(1, 8, 8, 16)
-        return layer.Attention._ulysses_ce_overlap_or_none(attention, strategy, query, query, query, None, 2)
+        return layer.Attention._ulysses_ce_overlap_or_none(attention, strategy, query, query, query, attn_metadata, 2)
 
     def overlap(strategy, q, k, v, m, chunks):
         calls.append("overlap")
         if fail == "overlap":
             raise RuntimeError("overlap failed")
-        return reference.clone() if match else reference + 1
+        matches = match(m) if callable(match) else match
+        return reference.clone() if matches else reference + 1
 
     def standard(q, k, v, m):
         # The reference run re-enters the dispatch; the pending verdict sends it down the standard exchange.
@@ -187,6 +188,24 @@ def test_overlap_is_verified_once_then_reused(monkeypatch, match):
         assert second is not None and calls == ["overlap"]
     else:
         assert second is None and calls == []
+
+
+def test_verdict_is_keyed_by_valid_kv_length(monkeypatch):
+    _, call, calls, reference, _ = _verifying_layer(monkeypatch, match=lambda meta: meta.extra["valid_kv_length"] == 13)
+
+    def run(length):
+        return call(AttentionMetadata(extra={"valid_kv_length": length}))
+
+    assert run(13) is reference
+    assert run(15) is reference
+    assert calls.count("all_reduce") == 2
+
+    verified = len(calls)
+    assert run(13) is not None
+    assert calls[verified:] == ["overlap"]
+    assert run(15) is None
+    assert calls[verified:] == ["overlap"]
+    assert calls.count("all_reduce") == 2
 
 
 def test_verdict_is_keyed_by_ordered_chunk_sizes(monkeypatch):
