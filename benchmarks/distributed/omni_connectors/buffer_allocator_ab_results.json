@@ -1,0 +1,570 @@
+{
+  "benchmark": "BufferAllocator alternating A/B",
+  "base_sha": "a623d2a2e6e5c21a82e6349de2a92a5c599b722d",
+  "environment": {
+    "python_version": "3.12.16",
+    "torch_version": "2.16.0+cpu",
+    "os_arch": "Linux-x86_64",
+    "device": "cpu",
+    "omp_num_threads": "1"
+  },
+  "protocol": {
+    "warmups": 1,
+    "rounds": 5,
+    "reverse_20k_rounds": 1,
+    "order": "alternating_base_head_per_round"
+  },
+  "reproducer_command": "OMP_NUM_THREADS=1 PYTHONPATH=. python benchmarks/distributed/omni_connectors/bench_buffer_allocator.py --rounds 5 --output benchmarks/distributed/omni_connectors/buffer_allocator_ab_results.json",
+  "workloads": [
+    {
+      "name": "Same-size N=64",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 64,
+      "mode": "same",
+      "rounds": 5,
+      "steady_iters_per_round": 4,
+      "baseline_build_ms_per_round": [
+        0.659,
+        0.702,
+        0.635,
+        0.678,
+        0.626
+      ],
+      "optimized_build_ms_per_round": [
+        0.382,
+        0.25,
+        0.255,
+        0.234,
+        0.237
+      ],
+      "baseline_build_median_ms": 0.659,
+      "baseline_build_stdev_ms": 0.031,
+      "optimized_build_median_ms": 0.25,
+      "optimized_build_stdev_ms": 0.062,
+      "build_speedup": 2.63,
+      "baseline_alloc_free_us_per_round": [
+        14.334,
+        15.121,
+        12.851,
+        12.884,
+        12.835
+      ],
+      "optimized_alloc_free_us_per_round": [
+        3.303,
+        3.228,
+        3.311,
+        3.19,
+        3.367
+      ],
+      "baseline_alloc_free_median_us": 12.884,
+      "baseline_alloc_free_stdev_us": 1.062,
+      "optimized_alloc_free_median_us": 3.303,
+      "optimized_alloc_free_stdev_us": 0.071,
+      "alloc_free_speedup": 3.9,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Same-size N=256",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 256,
+      "mode": "same",
+      "rounds": 5,
+      "steady_iters_per_round": 4,
+      "baseline_build_ms_per_round": [
+        8.841,
+        8.91,
+        8.875,
+        8.89,
+        9.178
+      ],
+      "optimized_build_ms_per_round": [
+        1.032,
+        1.029,
+        1.036,
+        1.013,
+        1.062
+      ],
+      "baseline_build_median_ms": 8.89,
+      "baseline_build_stdev_ms": 0.136,
+      "optimized_build_median_ms": 1.032,
+      "optimized_build_stdev_ms": 0.018,
+      "build_speedup": 8.61,
+      "baseline_alloc_free_us_per_round": [
+        48.561,
+        48.447,
+        47.899,
+        51.322,
+        48.562
+      ],
+      "optimized_alloc_free_us_per_round": [
+        3.266,
+        3.376,
+        3.37,
+        3.315,
+        3.336
+      ],
+      "baseline_alloc_free_median_us": 48.561,
+      "baseline_alloc_free_stdev_us": 1.349,
+      "optimized_alloc_free_median_us": 3.336,
+      "optimized_alloc_free_stdev_us": 0.045,
+      "alloc_free_speedup": 14.56,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Same-size N=1000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 1000,
+      "mode": "same",
+      "rounds": 5,
+      "steady_iters_per_round": 4,
+      "baseline_build_ms_per_round": [
+        162.81,
+        147.792,
+        164.958,
+        207.554,
+        145.573
+      ],
+      "optimized_build_ms_per_round": [
+        4.584,
+        4.48,
+        4.535,
+        4.635,
+        4.541
+      ],
+      "baseline_build_median_ms": 162.81,
+      "baseline_build_stdev_ms": 24.932,
+      "optimized_build_median_ms": 4.541,
+      "optimized_build_stdev_ms": 0.058,
+      "build_speedup": 35.85,
+      "baseline_alloc_free_us_per_round": [
+        228.627,
+        227.553,
+        226.128,
+        228.882,
+        225.354
+      ],
+      "optimized_alloc_free_us_per_round": [
+        3.771,
+        3.667,
+        3.771,
+        3.636,
+        3.785
+      ],
+      "baseline_alloc_free_median_us": 227.553,
+      "baseline_alloc_free_stdev_us": 1.54,
+      "optimized_alloc_free_median_us": 3.771,
+      "optimized_alloc_free_stdev_us": 0.069,
+      "alloc_free_speedup": 60.35,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Same-size N=5000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 5000,
+      "mode": "same",
+      "rounds": 5,
+      "steady_iters_per_round": 1,
+      "baseline_build_ms_per_round": [
+        4226.006,
+        4513.963,
+        4399.778,
+        6199.283,
+        6040.352
+      ],
+      "optimized_build_ms_per_round": [
+        29.963,
+        27.774,
+        31.139,
+        29.915,
+        41.468
+      ],
+      "baseline_build_median_ms": 4513.963,
+      "baseline_build_stdev_ms": 960.129,
+      "optimized_build_median_ms": 29.963,
+      "optimized_build_stdev_ms": 5.402,
+      "build_speedup": 150.65,
+      "baseline_alloc_free_us_per_round": [
+        2423.925,
+        1033.216,
+        1266.245,
+        3326.817,
+        2407.917
+      ],
+      "optimized_alloc_free_us_per_round": [
+        5.092,
+        4.631,
+        5.503,
+        4.915,
+        5.354
+      ],
+      "baseline_alloc_free_median_us": 2407.917,
+      "baseline_alloc_free_stdev_us": 940.431,
+      "optimized_alloc_free_median_us": 5.092,
+      "optimized_alloc_free_stdev_us": 0.347,
+      "alloc_free_speedup": 472.92,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Distinct-size N=1000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 1000,
+      "mode": "distinct",
+      "rounds": 5,
+      "steady_iters_per_round": 4,
+      "baseline_build_ms_per_round": [
+        183.791,
+        186.092,
+        151.857,
+        185.5,
+        186.493
+      ],
+      "optimized_build_ms_per_round": [
+        6.103,
+        4.374,
+        5.794,
+        5.591,
+        7.133
+      ],
+      "baseline_build_median_ms": 185.5,
+      "baseline_build_stdev_ms": 15.067,
+      "optimized_build_median_ms": 5.794,
+      "optimized_build_stdev_ms": 0.993,
+      "build_speedup": 32.02,
+      "baseline_alloc_free_us_per_round": [
+        338.616,
+        261.314,
+        238.8,
+        204.5,
+        266.761
+      ],
+      "optimized_alloc_free_us_per_round": [
+        3.646,
+        3.463,
+        4.445,
+        4.107,
+        4.404
+      ],
+      "baseline_alloc_free_median_us": 261.314,
+      "baseline_alloc_free_stdev_us": 49.34,
+      "optimized_alloc_free_median_us": 4.107,
+      "optimized_alloc_free_stdev_us": 0.443,
+      "alloc_free_speedup": 63.62,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Distinct-size N=5000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 5000,
+      "mode": "distinct",
+      "rounds": 5,
+      "steady_iters_per_round": 1,
+      "baseline_build_ms_per_round": [
+        3127.066,
+        2704.774,
+        2167.093,
+        2157.201,
+        2185.822
+      ],
+      "optimized_build_ms_per_round": [
+        24.659,
+        30.074,
+        16.242,
+        15.892,
+        16.058
+      ],
+      "baseline_build_median_ms": 2185.822,
+      "baseline_build_stdev_ms": 435.085,
+      "optimized_build_median_ms": 16.242,
+      "optimized_build_stdev_ms": 6.481,
+      "build_speedup": 134.58,
+      "baseline_alloc_free_us_per_round": [
+        1172.847,
+        637.62,
+        701.298,
+        649.808,
+        696.812
+      ],
+      "optimized_alloc_free_us_per_round": [
+        3.89,
+        3.899,
+        2.632,
+        2.672,
+        2.616
+      ],
+      "baseline_alloc_free_median_us": 696.812,
+      "baseline_alloc_free_stdev_us": 226.008,
+      "optimized_alloc_free_median_us": 2.672,
+      "optimized_alloc_free_stdev_us": 0.687,
+      "alloc_free_speedup": 260.75,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Reverse-sorted N=1000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 1000,
+      "mode": "reverse",
+      "rounds": 5,
+      "steady_iters_per_round": 4,
+      "baseline_build_ms_per_round": [
+        64.944,
+        63.663,
+        63.17,
+        63.023,
+        62.655
+      ],
+      "optimized_build_ms_per_round": [
+        2.588,
+        2.537,
+        2.665,
+        2.65,
+        2.585
+      ],
+      "baseline_build_median_ms": 63.17,
+      "baseline_build_stdev_ms": 0.889,
+      "optimized_build_median_ms": 2.588,
+      "optimized_build_stdev_ms": 0.052,
+      "build_speedup": 24.41,
+      "baseline_alloc_free_us_per_round": [
+        139.678,
+        124.643,
+        124.544,
+        151.948,
+        144.094
+      ],
+      "optimized_alloc_free_us_per_round": [
+        2.471,
+        2.465,
+        2.504,
+        2.688,
+        2.473
+      ],
+      "baseline_alloc_free_median_us": 139.678,
+      "baseline_alloc_free_stdev_us": 12.132,
+      "optimized_alloc_free_median_us": 2.473,
+      "optimized_alloc_free_stdev_us": 0.095,
+      "alloc_free_speedup": 56.49,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Reverse-sorted N=5000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 5000,
+      "mode": "reverse",
+      "rounds": 5,
+      "steady_iters_per_round": 1,
+      "baseline_build_ms_per_round": [
+        1826.049,
+        2194.004,
+        2134.894,
+        2016.427,
+        1621.956
+      ],
+      "optimized_build_ms_per_round": [
+        21.57,
+        21.141,
+        19.025,
+        18.362,
+        13.397
+      ],
+      "baseline_build_median_ms": 2016.427,
+      "baseline_build_stdev_ms": 234.914,
+      "optimized_build_median_ms": 19.025,
+      "optimized_build_stdev_ms": 3.261,
+      "build_speedup": 105.99,
+      "baseline_alloc_free_us_per_round": [
+        715.436,
+        753.496,
+        915.321,
+        701.464,
+        630.819
+      ],
+      "optimized_alloc_free_us_per_round": [
+        4.034,
+        3.241,
+        3.146,
+        3.001,
+        2.484
+      ],
+      "baseline_alloc_free_median_us": 715.436,
+      "baseline_alloc_free_stdev_us": 105.917,
+      "optimized_alloc_free_median_us": 3.146,
+      "optimized_alloc_free_stdev_us": 0.559,
+      "alloc_free_speedup": 227.44,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "Reverse-sorted N=20000",
+      "kind": "fragmented_alloc_free",
+      "num_segments": 20000,
+      "mode": "reverse",
+      "rounds": 1,
+      "steady_iters_per_round": 1,
+      "baseline_build_ms_per_round": [
+        47390.998
+      ],
+      "optimized_build_ms_per_round": [
+        92.146
+      ],
+      "baseline_build_median_ms": 47390.998,
+      "baseline_build_stdev_ms": 0.0,
+      "optimized_build_median_ms": 92.146,
+      "optimized_build_stdev_ms": 0.0,
+      "build_speedup": 514.3,
+      "baseline_alloc_free_us_per_round": [
+        4959.774
+      ],
+      "optimized_alloc_free_us_per_round": [
+        4.55
+      ],
+      "baseline_alloc_free_median_us": 4959.774,
+      "baseline_alloc_free_stdev_us": 0.0,
+      "optimized_alloc_free_median_us": 4.55,
+      "optimized_alloc_free_stdev_us": 0.0,
+      "alloc_free_speedup": 1090.01,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "TinyHoles N=5000 (5000x64B + 1x4096B)",
+      "kind": "tiny_holes_first_fit",
+      "num_segments": 5000,
+      "rounds": 5,
+      "baseline_build_ms_per_round": [
+        3880.867,
+        2958.817,
+        3681.103,
+        4919.571,
+        4708.487
+      ],
+      "optimized_build_ms_per_round": [
+        24.716,
+        25.661,
+        25.783,
+        23.222,
+        26.994
+      ],
+      "baseline_alloc_free_us_per_round": [
+        1831.25,
+        1032.706,
+        1743.732,
+        1741.93,
+        1730.073
+      ],
+      "optimized_alloc_free_us_per_round": [
+        9.97,
+        9.845,
+        10.749,
+        9.227,
+        10.917
+      ],
+      "baseline_alloc_free_median_us": 1741.93,
+      "baseline_alloc_free_stdev_us": 328.539,
+      "optimized_alloc_free_median_us": 9.97,
+      "optimized_alloc_free_stdev_us": 0.694,
+      "alloc_free_speedup": 174.72,
+      "offsets_match": true,
+      "free_blocks_match": true
+    },
+    {
+      "name": "free_blocks snapshot (N=5000)",
+      "kind": "free_blocks_snapshot",
+      "num_segments": 5000,
+      "rounds": 5,
+      "baseline_us_per_round": [
+        0.027,
+        0.037,
+        0.014,
+        0.037,
+        0.017
+      ],
+      "optimized_us_per_round": [
+        619.695,
+        469.994,
+        445.916,
+        585.551,
+        734.611
+      ],
+      "baseline_median_us": 0.027,
+      "optimized_median_us": 585.551,
+      "snapshots_match": true
+    },
+    {
+      "name": "8-thread contention (N=1000, 800 ops)",
+      "kind": "concurrent_alloc_free",
+      "num_segments": 1000,
+      "num_threads": 8,
+      "total_ops": 800,
+      "rounds": 5,
+      "baseline_ms_per_round": [
+        162.187,
+        218.414,
+        201.84,
+        209.996,
+        163.319
+      ],
+      "optimized_ms_per_round": [
+        2.925,
+        3.147,
+        3.048,
+        15.573,
+        3.081
+      ],
+      "baseline_ops_per_sec_per_round": [
+        4932.6,
+        3662.8,
+        3963.5,
+        3809.6,
+        4898.4
+      ],
+      "optimized_ops_per_sec_per_round": [
+        273480.0,
+        254242.4,
+        262508.5,
+        51370.2,
+        259638.6
+      ],
+      "baseline_median_ms": 201.84,
+      "baseline_stdev_ms": 26.581,
+      "optimized_median_ms": 3.081,
+      "optimized_stdev_ms": 5.601,
+      "baseline_median_ops_per_sec": 3963.5,
+      "optimized_median_ops_per_sec": 259638.6,
+      "speedup": 65.51,
+      "full_recovery": true
+    },
+    {
+      "name": "ManagedBuffer.as_tensor (float32, 4096 B)",
+      "kind": "as_tensor",
+      "rounds": 5,
+      "iters_per_round": 2000,
+      "baseline_us_per_round": [
+        6.29,
+        17.006,
+        10.933,
+        14.337,
+        12.652
+      ],
+      "optimized_us_per_round": [
+        13.509,
+        4.292,
+        9.477,
+        9.47,
+        11.627
+      ],
+      "baseline_median_us": 12.652,
+      "baseline_stdev_us": 4.012,
+      "optimized_median_us": 9.477,
+      "optimized_stdev_us": 3.448,
+      "speedup": 1.33,
+      "values_match": true
+    }
+  ]
+}
