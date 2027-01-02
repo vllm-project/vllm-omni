@@ -2238,10 +2238,7 @@ class WorkerProc:
 
         # Sync path (original, or async fallback).
         try:
-            if self._video_shm is None:
-                pack_diffusion_output_shm(output)
-            else:
-                pack_diffusion_output_shm(output, video_shm=self._video_shm)
+            output = pack_diffusion_output_shm(output, video_shm=self._video_shm, record_rpc_allocations=True)
         except (TypeError, ValueError):
             raise
         except Exception as e:
