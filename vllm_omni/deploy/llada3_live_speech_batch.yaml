@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_speech.yaml
+duplex_session:
+  max_sessions: 4
+stages:
+  - stage_id: 0
+    max_num_seqs: 4
+    compilation_config:
+      cudagraph_mode: FULL_AND_PIECEWISE
+      decode_cudagraph_capture_request_sizes: [1, 2, 3, 4]
+      # Audio blocks have 17 tokens plus an optional deferred im_end.
+      prefill_cudagraph_capture_token_sizes: [1, 2, 3, 4, 17, 18, 34, 36, 51, 54, 68, 72, 128, 256, 512]
+  - stage_id: 1
+    max_num_seqs: 4

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+base_config: llada3_live_thinker_only.yaml
+pipeline: llada3_live
+session_mode: duplex
+duplex_session:
+  max_sessions: 1
+stages:
+  - stage_id: 0
+    max_model_len: 4096
