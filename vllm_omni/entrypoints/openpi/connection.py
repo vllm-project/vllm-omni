@@ -65,23 +65,20 @@ class RobotRealtimeConnection:
         self._session_prefix = "openpi-" + uuid.uuid4().hex + ":"
         self._current_session_id: str | None = None
         # Session ids seen on this connection, most-recently-used last.
-        self._seen_sessions: OrderedDict[str, None] = OrderedDict()
+        self._seen_sessions: OrderedDict[str, bool] = OrderedDict()
 
     def reset(self) -> None:
         self._current_session_id = None
         self._seen_sessions.clear()
 
-    async def _mark_session_seen(self, session_id: str) -> bool:
-        """Record ``session_id``; return True when it is the first sighting.
-
-        A session's first observation is the one that carries ``reset`` to the
-        policy, so this needs per-session memory.
-        """
+    async def _track_session(self, session_id: str) -> bool:
+        """Track the attempt for cleanup and return whether the policy needs reset."""
         if session_id in self._seen_sessions:
             self._seen_sessions.move_to_end(session_id)
-            return False
+            initialized = self._seen_sessions[session_id]
+            return not initialized
 
-        self._seen_sessions[session_id] = None
+        self._seen_sessions[session_id] = False
         if len(self._seen_sessions) > MAX_TRACKED_SESSIONS:
             evicted, _ = self._seen_sessions.popitem(last=False)
             await self.serving.close_sessions([evicted])
@@ -176,10 +173,12 @@ class RobotRealtimeConnection:
                                 )
                             self._current_session_id = session_id
 
-                        reset = await self._mark_session_seen(session_id)
+                        reset = await self._track_session(session_id)
                         actions = await await_policy(
                             self.serving.infer(obs, session_id=session_id, reset=reset), receive, self.websocket
                         )
+                        if reset:
+                            self._seen_sessions[session_id] = True
                         await self.websocket.send_bytes(_pack(actions))
                 except WebSocketDisconnect:
                     break
