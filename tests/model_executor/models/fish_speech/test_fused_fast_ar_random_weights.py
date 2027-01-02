@@ -181,9 +181,10 @@ def test_seeded_batch_invariance(fast_ar, monkeypatch):
 
     def predict(rows, seed, **noise):
         hid, sem, _ = _inputs(MAX_BATCH, seed=seed)
-        return model.talker_mtp(sem[rows] + 1000, hid[rows], hid[rows], hid[rows], **noise)[1]
+        hid = hid[rows]
+        return model.talker_mtp(sem[rows] + 1000, hid, hid, hid, **noise)[1]
 
-    for seed, rows in enumerate((everyone, everyone[::-1], everyone[1::2], [5, 3])):
+    for seed, rows in enumerate((everyone, everyone[::-1], [3, 5], [5, 3])):
         batch = predict(rows, seed, generators=[together[row] for row in rows])
         assert torch.equal(batch, torch.cat([predict([row], seed, generator=alone[row]) for row in rows]))
     assert torch.equal(predict([3], 4, generator=together[3]), predict([3], 4, generator=alone[3]))

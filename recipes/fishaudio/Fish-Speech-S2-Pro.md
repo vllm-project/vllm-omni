@@ -93,8 +93,8 @@ connectors:
   the reason once.
 - The server always samples the Fast AR at temperature 0.8, top-k 30 and top-p
   0.9. A request's temperature does not reach it, with the setting on or off.
-- Requests with a `seed` also run in one batch. To get the same audio alone
-  and in a batch, also set `VLLM_BATCH_INVARIANT=1`, which is slower.
+- Requests with a `seed` can share a batch. To get the same audio alone and in
+  a batch, also set `VLLM_BATCH_INVARIANT=1`, which is slower.
 - Code that calls the Fast AR module directly with sampling off or temperature 0
   gets the original path. With a seed, a direct call gives different codes than
   with the setting off, because the random numbers are drawn differently.
