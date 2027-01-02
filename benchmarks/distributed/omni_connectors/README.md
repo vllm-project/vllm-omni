@@ -177,6 +177,17 @@ pytest test_mooncake_transfer_engine_buffer.py -v -s -m "not slow"
 pytest test_mooncake_transfer_engine_buffer.py -v -s
 ```
 
+### Run BufferAllocator CPU Microbenchmark
+
+```bash
+OMP_NUM_THREADS=1 PYTHONPATH=. python \
+    benchmarks/distributed/omni_connectors/bench_buffer_allocator.py \
+    --rounds 5 \
+    --output benchmarks/distributed/omni_connectors/buffer_allocator_ab_results.json
+```
+
+Compares the frozen linear-scan baseline (`a623d2a2e`) against the current `BufferAllocator` and `ManagedBuffer.as_tensor` on CPU, checking exact first-fit offset parity on every round.
+
 ### Run Specific Test Classes
 
 ```bash
