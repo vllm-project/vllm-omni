@@ -38,3 +38,8 @@ We timed one request per input after warmup with `sand-ai/MAGI-2` at 1280×720,
 
 See the [test setup](MAGI-2-CUDA.md#four-second-serving-measurements) and
 [Sol-Attn option](MAGI-2-CUDA.md#sol-serving-results).
+
+## Single-GPU NVFP4 streaming
+
+See the [single-GPU guide](MAGI-2-single-GPU.md) for requirements, benchmarks and
+the [RTX PRO 6000 launch command](MAGI-2-single-GPU.md#rtx-pro-6000).

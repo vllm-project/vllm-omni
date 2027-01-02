@@ -59,12 +59,17 @@ curl --noproxy localhost -fsS http://localhost:8000/v1/videos/VIDEO_ID/content -
 
 ### Check the output
 
-For a four-second request, expect 102 frames at 25 fps (4.08 seconds).
-The MP4 should contain 1280×720 video and 44.1 kHz stereo audio.
+Expect 1280×720 video and 44.1 kHz stereo audio. Check the frame count,
+frame rate and duration on the video stream.
+
+| Request | Frames | Frame rate | Video duration |
+| --- | ---: | ---: | ---: |
+| Single-GPU text | 65 | 12.5 fps (`25/2`) | 5.20 s |
+| Four-second request | 102 | 25 fps (`25/1`) | 4.08 s |
 
 ```console
 ffprobe -v error -count_frames \
-  -show_entries stream=codec_name,width,height,r_frame_rate,nb_read_frames,sample_rate,channels \
+  -show_entries stream=codec_type,codec_name,width,height,r_frame_rate,nb_read_frames,duration,sample_rate,channels \
   -of json output.mp4
 ```
 

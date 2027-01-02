@@ -12,7 +12,8 @@ import os
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from weakref import finalize
 
 import torch
 from vllm.logger import init_logger
@@ -27,9 +28,52 @@ if TYPE_CHECKING:
     from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
     from .configuration import Magi2Config
+    from .layers.cuda.nvfp4_stream import StreamConfig
     from .modeling import Magi2Transformer
 
 logger = init_logger(__name__)
+
+
+def pipeline_arg(od_config: OmniDiffusionConfig, key: str, default: Any = None) -> Any:
+    for source in (getattr(od_config, "custom_pipeline_args", None), getattr(od_config, "additional_config", None)):
+        if source and key in source:
+            return source[key]
+    return default
+
+
+def nvfp4_stream_config(od_config: OmniDiffusionConfig) -> StreamConfig | None:
+    path = pipeline_arg(od_config, "magi2_nvfp4_path")
+    if path is None:
+        options = (
+            "magi2_nvfp4_vram_gib",
+            "magi2_nvfp4_ram_gib",
+            "magi2_nvfp4_chunk_rows",
+            "magi2_nvfp4_preload",
+            "magi2_nvfp4_w4a16",
+        )
+        if any(pipeline_arg(od_config, name) is not None for name in options):
+            raise ValueError("Set magi2_nvfp4_path when configuring streamed experts")
+        return None
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("magi2_nvfp4_path must point to a prepacked directory")
+    if od_config.quantization_config is not None or getattr(od_config, "moe_backend", "auto") not in (
+        "auto",
+        "flashinfer_cutedsl",
+    ):
+        raise ValueError("Streamed MAGI-2 NVFP4 requires FlashInfer without online quantization")
+    if od_config.parallel_config.sequence_parallel_size != 1 or getattr(od_config, "num_gpus", 1) != 1:
+        raise ValueError("Streamed MAGI-2 NVFP4 requires a single GPU")
+    validate_flashinfer_moe(od_config, "nvfp4", streamed=True)
+    from .layers.cuda.nvfp4_stream import StreamConfig
+
+    return StreamConfig(
+        root=Path(path).expanduser().resolve(),
+        vram_gib=pipeline_arg(od_config, "magi2_nvfp4_vram_gib", 0),
+        ram_gib=pipeline_arg(od_config, "magi2_nvfp4_ram_gib", 0),
+        chunk_rows=pipeline_arg(od_config, "magi2_nvfp4_chunk_rows", 8192),
+        preload=pipeline_arg(od_config, "magi2_nvfp4_preload", False),
+        w4a16=pipeline_arg(od_config, "magi2_nvfp4_w4a16", False),
+    )
 
 
 def _flashinfer_quantization(config: object | None) -> str | None:
@@ -215,12 +259,14 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
         )
 
 
-def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf16") -> None:
+def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf16", *, streamed: bool = False) -> None:
     from .layers.cuda.flashinfer_moe import require_flashinfer
 
     parallel = od_config.parallel_config
     if not current_omni_platform.is_cuda() or not od_config.enforce_eager:
         raise ValueError("FlashInfer MAGI-2 requires CUDA with enforce_eager")
+    if streamed and parallel.ulysses_degree != 1:
+        raise ValueError("Streamed MAGI-2 NVFP4 requires Ulysses 1")
     if (
         parallel.ulysses_degree not in (1, 2, 4, 8)
         or parallel.sequence_parallel_size != parallel.ulysses_degree
@@ -355,6 +401,7 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
     from .modeling import Magi2Transformer
 
     parallel = od_config.parallel_config
+    stream = nvfp4_stream_config(od_config)
     online, offline = _quantization_mode(od_config.quantization_config)
     int4_checkpoint = None
     if offline is None and current_omni_platform.is_musa() and getattr(od_config, "model", None):
@@ -363,7 +410,9 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
         int4_checkpoint = Magi2Int4Checkpoint.from_directory(Path(od_config.model).expanduser() / "base")
         if int4_checkpoint is not None:
             online, offline = None, "int4"
-    if offline is None and flashinfer_precision(od_config) is not None:
+    if stream is not None:
+        config = replace(config, moe=replace(config.moe, stream_nvfp4=True))
+    elif offline is None and flashinfer_precision(od_config) is not None:
         config = replace(config, moe=replace(config.moe, stage_experts_on_cpu=True))
     elif online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu():
         config = replace(config, moe=replace(config.moe, npu_precision_mode=online))
@@ -392,6 +441,16 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
     with torch.device("cpu") if getattr(parallel, "use_hsdp", False) else nullcontext():
         model = Magi2Transformer(config, parallel_config=parallel)
     model.int4_checkpoint = int4_checkpoint
+    if stream is not None:
+        from .layers.cuda.nvfp4_stream import NVFP4Stream
+
+        device = torch.device(current_omni_platform.device_type, torch.accelerator.current_device_index())
+        model.nvfp4_stream = NVFP4Stream(stream, config.moe.layers, device)
+        finalize(model, model.nvfp4_stream.close)
+        for index, layer in enumerate(config.moe.layers):
+            bank = model.block.layers[layer].mlp.moe_mlp
+            bank.stream_layer = index
+            bank.nvfp4_stream = model.nvfp4_stream
     if getattr(od_config, "lora_application", "runtime") == "merged":
         from .lora import enable_merged_projections
 
