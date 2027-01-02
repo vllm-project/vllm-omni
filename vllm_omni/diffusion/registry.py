@@ -14,6 +14,10 @@ from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig, uses_diffusers_adapter, uses_rank_local_dp_concurrency
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl import DistributedAutoencoderKL_base
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+    DistributedAutoencoderKLWan,
+    wan_vae_crop_halo,
+)
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import DistributedVaeMixin
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelConfig, get_sp_plan_from_model
 from vllm_omni.diffusion.forward_context import get_forward_context
@@ -707,6 +711,16 @@ def initialize_model(
                 "Qwen multi-rank spatial VAE decode requires every rank to process the same request. "
                 "With rank-local DP concurrency, shards would come from different requests."
             )
+        if (
+            vae_pp_size > 1
+            and vae_mode in ("tile", "crop")
+            and isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan)
+            and uses_rank_local_dp_concurrency(od_config)
+        ):
+            raise ValueError(
+                f"Wan multi-rank {vae_mode} VAE decode requires every rank to process the same request. "
+                "With rank-local DP concurrency, tiles or crops would come from different requests."
+            )
         if vae_mode == "batch" and not isinstance(getattr(model, "vae", None), DistributedAutoencoderKL_base):
             raise ValueError(
                 "VAE batch parallel decode requires DistributedAutoencoderKL or DistributedAutoencoderKLFlux2"
@@ -720,10 +734,17 @@ def initialize_model(
                 od_config.model_class_name,
             )
         # Only tile mode distributes the tiled path's tiles; spatial_shard_* decodes the full frame.
-        if vae_pp_size > 1 and is_distributed_vae and vae_mode == "tile" and not od_config.vae_use_tiling:
+        if vae_mode == "crop" and vae_pp_size > 1 and is_distributed_vae:
+            if not isinstance(model.vae, DistributedAutoencoderKLWan):
+                raise ValueError(f"vae_parallel_mode='crop' supports Wan VAEs only, got {type(model.vae).__name__}")
+            if model.vae.config.patch_size is not None:
+                raise ValueError("vae_parallel_mode='crop' does not support patchified Wan VAEs (patch_size is set)")
+            wan_vae_crop_halo()
+        if vae_pp_size > 1 and is_distributed_vae and vae_mode in ("tile", "crop") and not od_config.vae_use_tiling:
             logger.info(
-                "vae_patch_parallel_size=%d in tile mode requires vae_use_tiling; automatically enabling it.",
+                "vae_patch_parallel_size=%d in %s mode requires vae_use_tiling; automatically enabling it.",
                 vae_pp_size,
+                vae_mode,
             )
             od_config.vae_use_tiling = True
 
@@ -733,10 +754,23 @@ def initialize_model(
         if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
             model.vae.use_tiling = od_config.vae_use_tiling
 
-        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
-
-        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
-            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+        vae = getattr(model, "vae", None)
+        # Default off for configs that predate the field (e.g. lightweight test doubles).
+        tile_per_rank = bool(getattr(od_config, "vae_tile_per_rank", False))
+        if isinstance(vae, DistributedAutoencoderKLWan):
+            vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+            vae.vae_tile_per_rank = tile_per_rank
+        if tile_per_rank and not (
+            isinstance(vae, DistributedAutoencoderKLWan)
+            and vae.config.patch_size is None
+            and vae_mode == "tile"
+            and vae_pp_size > 1
+        ):
+            logger.warning(
+                "vae_tile_per_rank applies only to unpatchified Wan VAEs with vae_parallel_mode='tile' and "
+                "vae_patch_parallel_size > 1; ignoring it for %s.",
+                od_config.model_class_name,
+            )
 
         if is_distributed_vae:
             model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
