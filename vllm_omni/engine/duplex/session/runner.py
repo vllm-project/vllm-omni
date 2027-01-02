@@ -24,7 +24,7 @@ import asyncio
 import sys
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import ExitStack
 from copy import deepcopy
@@ -139,6 +139,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
 from vllm_omni.engine.duplex.session.memory_runtime import SessionMemoryRuntime
 from vllm_omni.engine.duplex.session.model_channel import ModelChannel
+from vllm_omni.engine.duplex.session.perf_ledger import StageStepTrace
 from vllm_omni.engine.duplex.session.tool_calls import (
     LoopTimerScheduler,
     ToolCallAbandonment,
@@ -407,6 +408,9 @@ class DuplexSessionRunner:
             self.model,
             wait_for_append_tail=self._wait_for_append_tail,
         )
+        self.dropped_stage_steps = 0
+        self.on_stage_step: Callable[[StageStepTrace], None] | None = None
+        self._stage_step_records: Counter[int] = Counter()
         self._resident_stage0_segments = 0
         self._resident_tts_drained_at_turn: int | None = 0
         clocked = input_clocked(session.config.extra_body)
@@ -470,14 +474,33 @@ class DuplexSessionRunner:
             self._admitted_acks.append(clock.admit_input(command.wire_type))
         self._mailbox.put_nowait(command)
 
-    def on_stage_work(self, rows: Sequence[tuple[int, int, int, int, int]]) -> None:
+    def on_stage_work(self, rows: Sequence[tuple[int, int, int, int, int]], *, token_ids: Sequence[int] = ()) -> None:
         """Record ``(stage_id, epoch, seq, start_ns, duration_ns)`` step spans (orchestrator loop).
 
         Spans arrive with the raw stage output, not with a session output: a step
         whose output never reaches the session still did work for its chunk.
+        ``token_ids`` are the tokens of that raw output.
         """
         if self.session.perf is not None:
             self.session.perf.record_stage_work(rows)
+        if rows and self.on_stage_step is not None:
+            stage_id = rows[-1][0]
+            record_seq = self._stage_step_records[stage_id]
+            self._stage_step_records[stage_id] += 1
+            try:
+                self.on_stage_step(
+                    StageStepTrace(
+                        session_id=self.session.session_id,
+                        stage_id=stage_id,
+                        record_seq=record_seq,
+                        token_ids=tuple(token_ids),
+                        spans=tuple(row[1:] for row in rows),
+                    )
+                )
+            except Exception:
+                if self.dropped_stage_steps == 0:
+                    logger.exception("Duplex session %s stage step observer failed", self.session.session_id)
+                self.dropped_stage_steps += 1
 
     def input_refused(self, command: DuplexCommand, code: str) -> None:
         """The manager refused ``command`` at admission and answered it with error ``code``.
