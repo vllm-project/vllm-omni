@@ -11,7 +11,7 @@
 - Vendor: MiniMax
 - Model: [`MiniMaxAI/MiniMax-H3-Image`](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image)
   (ModelScope mirror: [`MiniMax/MiniMax-H3-Image`](https://modelscope.cn/models/MiniMax/MiniMax-H3-Image))
-- Task: text-to-image (`t2i`) and reference-image editing (`edit`, 1–9 references)
+- Task: text-to-image (`t2i`) and reference-image editing (`edit`, 1–16 references)
 - Mode: online serving through the OpenAI-compatible Images API
 - Hardware:
     - Atlas 800T A3 — 128 GB HBM per card (2 × 64 GB dies), 752 TFLOPS FP16 per card (2 × 376)
@@ -35,7 +35,7 @@ its 8-NPU command is 8 dies (4 cards). Atlas 800I A2 and Atlas 350 provide
 | Task | Endpoint | Inputs | Output |
 | --- | --- | --- | --- |
 | `t2i` | `POST /v1/images/generations` (JSON) | prompt | one image |
-| `edit` | `POST /v1/images/edits` (multipart) | prompt and 1–9 reference images, one `image` part each | one image |
+| `edit` | `POST /v1/images/edits` (multipart) | prompt and 1–16 reference images, one `image` part each | one image |
 
 A request with reference images is an edit; there is no task flag.
 
@@ -45,7 +45,7 @@ A request with reference images is an edit; there is no task flag.
 | --- | --- | --- | --- |
 | `prompt` | string | Yes | Detailed English description of the whole image; truncated to 4096 tokens |
 | `size` | string | Yes | `WIDTHxHEIGHT`; both sides must be multiples of 32. The returned image has exactly this size |
-| `image` | file | Edit only | Reference image, one `image` part per file, 1–9 files. Upload order defines `Picture 1`, `Picture 2`, ... |
+| `image` | file | Edit only | Reference image, one `image` part per file, 1–16 files. Upload order defines `Picture 1`, `Picture 2`, ... |
 | `seed` | integer | Recommended | Sampling seed |
 | `generator_device` | string | Recommended | `cpu` makes the initial noise the same on every machine |
 | `response_format` | string | Recommended | `b64_json`; the image is returned in `data[0].b64_json` |
@@ -56,7 +56,9 @@ A request with reference images is an edit; there is no task flag.
 | `negative_prompt` | string | Not supported | Rejected |
 
 References are presented to the text encoder as `Picture 1`, `Picture 2`, …
-in upload order, so prompts can name them.
+in upload order, so prompts can name them. The API accepts up to 16 ordered
+reference images. The Atlas 800T A3 measurements in this recipe cover one and
+four references; counts above four have not been benchmarked on Ascend here.
 
 ### Input and output sizes
 
@@ -351,7 +353,7 @@ curl -fsS http://127.0.0.1:18089/v1/images/edits \
 ```
 
 `prompt=<file` reads the prompt from a file with the shell's redirect syntax.
-Repeat `-F image=@...` for up to nine references, in the order the prompt
+Repeat `-F image=@...` for up to sixteen references, in the order the prompt
 names them.
 
 ## Verification
