@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import gc
+import glob
 import hashlib
 import json
 import math
@@ -145,6 +146,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .adaln_curve import curve_runtime_key
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -263,6 +265,7 @@ from .regenerate import (
     resolve_regenerate_adapter,
 )
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch, X0Pin
+from .single_file import base_source
 from .startup_lora import MiniMaxH3StartupLoRA, load_startup_peft_adapter
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
@@ -357,13 +360,20 @@ def _resolve_minimax_h3_model_root(
     partition: str,
     *,
     load_text_encoder: bool,
+    load_transformer: bool = True,
 ) -> Path:
     path = Path(model)
     if path.is_dir():
         if path.name in {"FL2VA", "Ref2VA"}:
             return path.parent
         return path
-    if is_minimax_h3_modular(model, revision):
+    if not load_transformer:
+        components = ["video_vae", "audio_vae"]
+        if load_text_encoder:
+            components += ["text_encoder", "tokenizer", "processor"]
+        allow_patterns = [f"{'Ref2VA' if partition == 'ref2va' else 'FL2VA'}/model_index.json"]
+        allow_patterns += [f"FL2VA/{component}/**" for component in components]
+    elif is_minimax_h3_modular(model, revision):
         from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
 
         component = minimax_h3_transformer_subfolder(model=model, revision=revision)
@@ -1713,12 +1723,29 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS.remove("encode_prompt")
         if not self.load_vae_encoder:
             self._PROFILER_TARGETS.remove("_encode_local_media")
-        modular = is_minimax_h3_modular(str(od_config.model), od_config.revision)
+        is_single_file = od_config.is_single_file
+        modular = not is_single_file and is_minimax_h3_modular(od_config.model, od_config.revision)
         self.partition = _minimax_h3_partition_for_task(
             od_config.task_type,
             str(od_config.model),
         )
         control_path = od_config.controlnet_model_path
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
+        if is_single_file:
+            incompatible = {
+                "the combined partition (pass --task-type t2va, fl2va or ref2va)": self.partition == "combined",
+                "--controlnet-model-path": control_path,
+                "--lora-path": od_config.lora_path,
+                "transformer_checkpoint": additional_config.get("transformer_checkpoint"),
+                "minimax_h3_file_backed_offload": file_backed,
+                "DiT quantization": requested_quant_config,
+                "offline_quantization": self._offline_checkpoints,
+            }
+            if rejected := [option for option, value in incompatible.items() if value]:
+                raise ValueError(f"a single-file MiniMax-H3 checkpoint does not support {', '.join(rejected)}")
+            component_model, component_revision = base_source(od_config.custom_pipeline_args)
+        else:
+            component_model, component_revision = od_config.model, od_config.revision
         if file_backed and (
             modular
             or self.partition != "fl2va"
@@ -1757,10 +1784,11 @@ class MiniMaxH3Pipeline(
         self._native_lora_specs: dict[int, NativeDistilledLoRASpec] = {}
         self._lora_manager_ref = None
         model_root = _resolve_minimax_h3_model_root(
-            str(od_config.model),
-            od_config.revision,
+            component_model,
+            component_revision,
             self.partition,
             load_text_encoder=self.load_text_encoder,
+            load_transformer=not is_single_file,
         )
         if modular:
             model_path = model_root
@@ -1798,6 +1826,8 @@ class MiniMaxH3Pipeline(
         expected_partition = "ref2va" if self.partition == "ref2va" else "fl2va"
         if partition != expected_partition:
             raise ValueError(f"invalid MiniMax-H3 {expected_partition} partition at {model_path}")
+        if is_single_file:
+            model_path = vae_model_path = model_root / "FL2VA"
 
         from .qat import (
             h3_quantization_lora_error,
@@ -1843,7 +1873,7 @@ class MiniMaxH3Pipeline(
         # uniform schedule derived from num_inference_steps does not match what
         # such a checkpoint was trained on. Each partition carries its own
         # contract, so a distilled FL2VA must not drag Ref2VA onto its schedule.
-        self._base_schedule_by_partition = {expected_partition: _read_base_schedule(release)}
+        self._base_schedule_by_partition = {} if is_single_file else {expected_partition: _read_base_schedule(release)}
         if ref2va_model_path is not None:
             self._base_schedule_by_partition["ref2va"] = _read_base_schedule(ref2va_release)
         self._pika_spec = self._resolve_startup_pika(od_config, modular=modular, model_root=model_root)
@@ -1855,18 +1885,20 @@ class MiniMaxH3Pipeline(
             else model_path
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
-        transformer_path = (
-            self._transformer_checkpoint.path
-            if self._transformer_checkpoint is not None
-            else model_path / transformer_component
-        )
+        if is_single_file:
+            dit_source, dit_subfolder = Path(od_config.model).parent, None
+        elif self._transformer_checkpoint is not None:
+            dit_source, dit_subfolder = self._transformer_checkpoint.path, None
+        else:
+            dit_source, dit_subfolder = model_path, transformer_component
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(transformer_path if self._transformer_checkpoint is not None else model_path),
-                subfolder=None if self._transformer_checkpoint is not None else transformer_component,
-                revision=None if self._transformer_checkpoint is not None else od_config.revision,
+                model_or_path=str(dit_source),
+                subfolder=dit_subfolder,
+                revision=None if dit_subfolder is None else od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
+                allow_patterns_overrides=[glob.escape(Path(od_config.model).name)] if is_single_file else None,
             )
         ]
         if control_path:
@@ -1892,13 +1924,12 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
         quantization_disabled = (
             isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
         transformer_quant_config = resolve_h3_transformer_quant_config(
             requested_quant_config,
-            read_transformer_quant_metadata(transformer_path),
+            None if is_single_file else read_transformer_quant_metadata(dit_source / (dit_subfolder or "")),
             diffusers_weights=modular,
             runtime_lora=bool(od_config.lora_path),
             require_dense=bool(control_path),
@@ -1953,7 +1984,7 @@ class MiniMaxH3Pipeline(
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
         packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
-        if offline_transformer is None and packed_dit.is_file():
+        if not is_single_file and offline_transformer is None and packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
             from .checkpoint_quantization import FastH3NVFP4Config
@@ -2070,6 +2101,7 @@ class MiniMaxH3Pipeline(
             eligible=transformer_quant_config is None
             and offline_transformer is None
             and not modular
+            and not is_single_file
             and self._vdn is None
             and self._regenerate is None,
         )
@@ -2238,6 +2270,8 @@ class MiniMaxH3Pipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
+
+    _remap_ckpt_key = staticmethod(curve_runtime_key)
 
     @staticmethod
     def _file_backed_offload_selection(
