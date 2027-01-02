@@ -191,6 +191,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             self._ar_diffusion_noisy_kv_capability = None
             self._ar_diffusion_kv_cache_spec = None
             self.kv_cache = None
+            self.diffusion_kv_backend.block_cache.clear()
             self.noisy_kv_cache = None
             self._session_capacity = 0
             self._active_stepwise_request_id = None
@@ -377,6 +378,7 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             model_owned_state_bytes_per_session=spec.model_owned_state_bytes_per_session,
             segmented=spec.segmented,
             agree_staging_allocation=self._agree_segmented_allocation,
+            block_cache=self.diffusion_kv_backend.block_cache,
             device=self.device,
         )
         self._session_capacity = self.kv_cache.session_capacity

@@ -1,24 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CUDA-only regression test for the AR-Diffusion paged KV write op.
-
-Split out of ``test_kv_cache.py``: that module is swept into CI's
-``core_model and cpu`` job via a module-level ``pytest.mark.cpu``, and
-``hardware_test(..., num_cards=1)`` adds no ``skipif`` guard for a missing
-GPU, so this test was being collected (and would fail to import a CUDA
-device) on CPU-only runners. Keeping it in its own, non-``cpu`` module means
-it is only ever collected by a job that explicitly selects ``cuda`` for this
-path -- none does yet, so for now this is intentionally not wired into any
-CI job.
-"""
+"""GPU regressions for Inductor pool writes and CUDA graph replay in AR diffusion."""
 
 import pytest
 import torch
 
+from tests.diffusion.ar_diffusion.test_kv_cache import _pool_sized_allocations
+from tests.diffusion.ar_diffusion.test_paged_attention import (
+    BLOCK,
+    HEAD_DIM,
+    N_HEADS,
+    POS,
+    _require_gpu_flash_attn,
+    make_state,
+)
 from tests.helpers.mark import hardware_test
-from vllm_omni.experimental.ar_diffusion.kv_cache import allocate_kv_pool_with_views
-
-BLOCK = 16
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockCache
+from vllm_omni.experimental.ar_diffusion.kv_cache import allocate_kv_pool_with_views, paged_write_attn
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -48,8 +48,6 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
     Note the pools passed here are the flat views, since that is what the op
     takes -- it indexes them by slot and unflattens internally.
     """
-    import re
-
     from torch._inductor import config as inductor_config
     from torch._inductor.utils import run_and_get_code
 
@@ -158,15 +156,7 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
             _, codes = run_and_get_code(
                 torch.compile(_Holder(key_flat, value_flat), backend="inductor", fullgraph=True), *args
             )
-        sizes = []
-        for shape in re.findall(r"empty_strided_cuda\(\(([\d, ]*?)\)", "\n".join(codes)):
-            dims = [int(part) for part in shape.replace(" ", "").strip(",").split(",") if part]
-            numel = 1
-            for dim_size in dims:
-                numel *= dim_size
-            if dims and numel >= pool_numel:
-                sizes.append(numel)
-        return sizes
+        return _pool_sized_allocations("\n".join(codes), pool_numel)
 
     # Positive control: one allocation, K and V as its two halves. This must
     # produce an allocation of exactly `clone_numel` -- that is the clone
@@ -187,8 +177,72 @@ def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
         dtype=torch.bfloat16,
         device=device,
     )
+    blocks = DiffusionKVBlockCache()
+    blocks.initialize(DiffusionKVBlockLayout(2, num_blocks, BLOCK, heads, dim), torch.bfloat16, device)
     separate = compiled_pool_allocations(k_pools[0], v_pools[0])
+    separate += compiled_pool_allocations(blocks.key_slots[1], blocks.value_slots[1])
     assert clone_numel not in separate, (
         f"the compiled graph allocates a {clone_numel}-element buffer, so the pool is being cloned "
         f"rather than written in place: {separate} (control saw {control})"
     )
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.inference_mode()
+def test_shared_layer_writes_replay_without_pool_clones():
+    """Capture two real paged writes together and check both layers after replay."""
+    from torch._inductor import config as inductor_config
+    from torch._inductor.utils import run_and_get_code
+
+    _require_gpu_flash_attn()
+    device = torch.device("cuda")
+    cache, state = make_state(num_layers=2, device=device, dtype=torch.bfloat16)
+    ctx = state.get_kv_caches(POS, seq_len=BLOCK, commit_current=False)[0].forward_ctx
+    ctx.prepare(device, action_len=0, query_len=BLOCK)
+    layers = tuple(ctx.layer_inputs(i) for i in range(2))
+    for first, second in ((layers[0].key_pool, layers[1].key_pool), (layers[0].value_pool, layers[1].value_pool)):
+        assert first.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
+        assert second.storage_offset() == first.storage_offset() + first.numel()
+    query = torch.zeros(BLOCK, N_HEADS, HEAD_DIM, device=device, dtype=cache.dtype)
+    keys = torch.randn(2, *query.shape, device=device, dtype=cache.dtype)
+    values = torch.zeros_like(keys)
+
+    def write_both(layers, query, keys, values):
+        return tuple(
+            paged_write_attn(layer, query, keys[i], values[i], None, None, HEAD_DIM**-0.5)
+            for i, layer in enumerate(layers)
+        )
+
+    try:
+        with inductor_config.patch(force_disable_caches=True):
+            compiled = torch.compile(write_both, mode="reduce-overhead", fullgraph=True)
+            _, codes = run_and_get_code(compiled, layers, query, keys, values)
+            code = "\n".join(codes)
+            assert code.count("torch.ops.vllm_omni.ar_diffusion_paged_write_attn.default(") == 2
+            allocations = _pool_sized_allocations(code, layers[0].key_pool.numel())
+            assert not allocations, f"Inductor allocated pool-sized buffers (elements): {allocations}"
+            for _ in range(3):
+                torch.compiler.cudagraph_mark_step_begin()
+                compiled(layers, query, keys, values)
+            for step in (1, 2):
+                keys.normal_()
+                values[0].fill_(step)
+                values[1].fill_(-step)
+                torch.compiler.cudagraph_mark_step_begin()
+                with torch.profiler.profile(
+                    activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+                ) as prof:
+                    outputs = compiled(layers, query, keys, values)
+                    current_omni_platform.synchronize()
+                assert any("cudaGraphLaunch" in event.key for event in prof.key_averages()), (
+                    "Inductor skipped CUDA graph replay for shared KV storage"
+                )
+                for i, layer in enumerate(layers):
+                    torch.testing.assert_close(outputs[i], values[i], rtol=0, atol=0)
+                    for pages, expected in ((cache.key_cache(i), keys[i]), (cache.value_cache(i), values[i])):
+                        torch.testing.assert_close(pages.flatten(0, 1)[layer.video_slots], expected, rtol=0, atol=0)
+                del outputs
+    finally:
+        torch._dynamo.reset()
+        state.close()

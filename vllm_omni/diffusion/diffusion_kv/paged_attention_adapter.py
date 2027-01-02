@@ -18,6 +18,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.attention.selector import get_attn_backend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheLayerConfig
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 
@@ -25,6 +26,8 @@ from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import (
     PagedPiecewisePlan,
     build_paged_piecewise_plan,
 )
+from vllm_omni.diffusion.diffusion_kv.layout import DEFAULT_DIFFUSION_KV_CACHE_LAYOUT
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockStorage
 from vllm_omni.diffusion.forward_context import override_paged_kv_adapter
 from vllm_omni.platforms import current_omni_platform
 
@@ -133,7 +136,8 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
             )
         self.softmax_scale = float(layer.softmax_scale)
         self.attn_backend = attn_backend
-        self.kv_cache: torch.Tensor | None = None
+        self._cache_config = vllm_config.cache_config
+        self.kv_storage: DiffusionKVBlockStorage | None = None
         # Native attention backends consume either device tensors or host
         # scalar copies of these scales. The paged diffusion path is currently
         # unquantized, so initialize both contracts to identity.
@@ -148,6 +152,24 @@ class DiffusionPagedAttentionLayerAdapter(AttentionLayerBase):
 
     def get_attn_backend(self):
         return self.attn_backend
+
+    @property
+    def kv_cache(self) -> torch.Tensor | None:
+        return self.kv_storage.native_cache if self.kv_storage is not None else None
+
+    @kv_cache.setter
+    def kv_cache(self, cache: torch.Tensor | None) -> None:
+        if cache is None or cache.numel() == 0:
+            self.kv_storage = None
+            return
+        layout = getattr(self._cache_config, "kv_cache_layout", None)
+        self.kv_storage = DiffusionKVBlockStorage.from_native_cache(
+            cache,
+            block_size=self.spec.block_size,
+            num_heads=self.num_kv_heads,
+            head_size=self.head_size,
+            layout=KVCacheLayout[layout] if layout else DEFAULT_DIFFUSION_KV_CACHE_LAYOUT,
+        )
 
     def _create_native_impl(self, vllm_config: VllmConfig):
         impl_cls = self.attn_backend.get_impl_cls()

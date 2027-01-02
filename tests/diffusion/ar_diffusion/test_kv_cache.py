@@ -11,6 +11,8 @@ import pytest
 import torch
 from vllm.v1.request import RequestStatus
 
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockCache
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache import (
     ARDiffusionKVCache,
@@ -241,7 +243,8 @@ def _generated_code_for_pools(key_cache, value_cache):
     return "\n".join(codes)
 
 
-def test_compiled_paged_write_does_not_clone_the_pool():
+@pytest.mark.parametrize("shared_worker_storage", [False, True])
+def test_compiled_paged_write_does_not_clone_the_pool(shared_worker_storage):
     """The compiled graph must write the pools in place, not through a clone.
 
     ``test_key_and_value_caches_do_not_share_storage`` pins the mechanism this
@@ -293,17 +296,21 @@ def test_compiled_paged_write_does_not_clone_the_pool():
         "longer tell the two layouts apart -- inductor's codegen or the detector changed"
     )
 
-    # The allocator under test.
-    kv_pools, _, _ = allocate_kv_pool_with_views(
-        num_blocks=num_blocks,
-        block_size=BLOCK,
-        num_layers=1,
-        num_kv_heads=heads,
-        head_dim=dim,
-        dtype=torch.float32,
-        device=torch.device("cpu"),
-    )
-    key_cache, value_cache = kv_pools[0]
+    if shared_worker_storage:
+        blocks = DiffusionKVBlockCache()
+        blocks.initialize(DiffusionKVBlockLayout(2, num_blocks, BLOCK, heads, dim), torch.float32, torch.device("cpu"))
+        key_cache, value_cache = blocks.layers[1].keys, blocks.layers[1].values
+    else:
+        kv_pools, _, _ = allocate_kv_pool_with_views(
+            num_blocks=num_blocks,
+            block_size=BLOCK,
+            num_layers=1,
+            num_kv_heads=heads,
+            head_dim=dim,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+        )
+        key_cache, value_cache = kv_pools[0]
     separate_allocations = _pool_sized_allocations(_generated_code_for_pools(key_cache, value_cache), pool_numel)
     assert not separate_allocations, (
         "the compiled graph allocates a pool-sized buffer, so the pool is being cloned "

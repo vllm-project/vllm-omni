@@ -15,7 +15,7 @@ from __future__ import annotations
 import inspect
 import os
 from collections.abc import Callable, Collection, Iterable, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
@@ -26,7 +26,8 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 from vllm.v1.request import RequestStatus
 
-from vllm_omni.diffusion.diffusion_kv.layout import build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.layout import DiffusionKVBlockLayout, build_kv_cache_tensor
+from vllm_omni.diffusion.diffusion_kv.storage import DiffusionKVBlockCache
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec, ARDiffusionSegmentedKVSpec
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import (
     KV_GATHER_ENV,
@@ -37,7 +38,6 @@ from vllm_omni.experimental.ar_diffusion.kv_cache.lifecycle import KVCacheLifecy
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
     ChunkWindowManager,
     ChunkWindowSpec,
-    allocate_kv_pool_with_views,
     chunk_slot_mapping,
     pool_write_chunk,
     resident_block_ids,
@@ -247,7 +247,7 @@ class HistoryStagingState:
 
 
 class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
-    """Own the paged KV pool and KV-branch-local storage for one model.
+    """Manage block IDs and branch-local state over worker-owned KV pages.
 
     Build once per loaded model (dimensions known); then per request:
     ``begin_request`` → per chunk (``allocate_chunk`` → ``chunk_write_slots`` →
@@ -277,6 +277,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         segmented: ARDiffusionSegmentedKVSpec | None = None,
         agree_staging_allocation: Callable[[bool], bool] | None = None,
         visibility_block_size: int | None = None,
+        block_cache: DiffusionKVBlockCache | None = None,
     ) -> None:
         if not config.enable:
             raise ValueError("ARDiffusionKVCache built with a disabled ARDiffusionKVConfig")
@@ -567,51 +568,49 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         )
         self.null_block_id = self.manager.block_pool.null_block.block_id
 
-        # Allocate the per-layer paged K/V pools on the given device.
-        # Per layer, ``[k_cache, v_cache]`` -- separate allocations; see
-        # allocate_kv_pool_with_views for why they are not one tensor.
-        self._kv_pools: list[list[torch.Tensor]] = []
-        self._k_pools: list[torch.Tensor] = []
-        self._v_pools: list[torch.Tensor] = []
+        self.blocks = block_cache if block_cache is not None else DiffusionKVBlockCache()
+        self._k_pools = self.blocks.key_slots
+        self._v_pools = self.blocks.value_slots
         # reuse_history_staging: one contiguous (K, V) pair per layer, sized to the padded visible window this
         # cache admits and budgeted above, owned here next to the pools it stages from. Allocated outside any
         # capture and marked static, so compiled regions treat it as a stable input rather than a new tensor.
         self.history_staging: list[tuple[torch.Tensor, torch.Tensor]] = []
         self.history_staging_state = HistoryStagingState()
         self.segmented_staging: list[SegmentedStaging] = []
-        error: Exception | None = None
-        try:
-            self._allocate_storage()
-        except Exception as exc:
-            if segmented is None:
-                raise
-            error = exc
-        if segmented is not None and not self.agree_segmented_allocation(error is None):
-            self._kv_pools.clear()
-            self._k_pools.clear()
-            self._v_pools.clear()
-            self.segmented_staging.clear()
-            raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
+        if self.blocks.layers:
+            raise RuntimeError("AR-Diffusion KV blocks are already initialized")
+        with ExitStack() as rollback:
+            rollback.callback(self.blocks.clear)
+            rollback.callback(self.segmented_staging.clear)
+            error: Exception | None = None
+            try:
+                self._allocate_storage()
+            except Exception as exc:
+                if segmented is None:
+                    raise
+                error = exc
+            if segmented is not None and not self.agree_segmented_allocation(error is None):
+                raise RuntimeError("AR-Diffusion segmented KV pool allocation failed on a worker") from error
+            rollback.pop_all()
 
     def _allocate_storage(self) -> None:
         if not self._allocate_tensors:
             return
-        self._kv_pools, self._k_pools, self._v_pools = allocate_kv_pool_with_views(
-            self.num_blocks_total,
-            self.block_size,
-            self.num_layers,
-            self.num_kv_heads,
-            self.head_size,
-            self.dtype,
-            self.device,
+        layout = DiffusionKVBlockLayout(
+            num_layers=self.num_layers,
+            num_blocks=self.num_blocks_total,
+            tokens_per_block=self.block_size,
+            num_heads=self.num_kv_heads,
+            head_dim=self.head_size,
         )
+        self.blocks.initialize(layout, self.dtype, self.device)
         if self.history_staging_tokens and self.segmented_spec is None:
             self.history_staging = self._allocate_staging_layers(self.history_staging_tokens)
         if self.segmented_spec is not None:
-            self.segmented_staging = [
+            self.segmented_staging.extend(
                 self._allocate_segmented_staging(self.segmented_spec.initial_staging_tokens)
                 for _ in range(self.num_local_kv_branches)
-            ]
+            )
 
     def _allocate_segmented_staging(self, tokens: int) -> SegmentedStaging:
         return SegmentedStaging(self._allocate_staging_layers(tokens), tokens)
@@ -977,10 +976,10 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         return list(range(base, base + count))
 
     def key_cache(self, layer_idx: int) -> torch.Tensor:
-        return self._kv_pools[layer_idx][0]
+        return self.blocks.layers[layer_idx].keys
 
     def value_cache(self, layer_idx: int) -> torch.Tensor:
-        return self._kv_pools[layer_idx][1]
+        return self.blocks.layers[layer_idx].values
 
     def window_block_ids(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
         """Resident (non-null) managed blocks visible to paged attention."""
