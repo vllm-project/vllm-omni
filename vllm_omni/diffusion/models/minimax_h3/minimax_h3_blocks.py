@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 import torch.nn as nn
+from torch.nn.modules import module as module_hooks
 from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -734,6 +735,10 @@ class MiniMaxH3MLP(nn.Module):
             not isinstance(fc1, BaseLayerWithLoRA)
             and type(getattr(fc1, "quant_method", None)) is UnquantizedLinearMethod
             and fc1.bias is None
+            and not fc1._forward_hooks
+            and not fc1._forward_pre_hooks
+            and not module_hooks._global_forward_hooks
+            and not module_hooks._global_forward_pre_hooks
             and fc1_swiglu_supported(x, fc1.weight)
         )
 
@@ -768,7 +773,12 @@ class MiniMaxH3AdalnProj(nn.Module):
         self._online_checkpoint = adaln_cache is not None and adaln_cache.online_checkpoint
         self._weight_stager: PinnedModuleStager | None = None
         self._host_signature: tuple[Any, ...] | None = None
-        if (self._offload_weights or self._online_checkpoint) and quant_config is not None:
+        linear_quant_config = quant_config
+        if linear_quant_config is not None:
+            quantizes_prefix = getattr(linear_quant_config, "quantizes_prefix", None)
+            if callable(quantizes_prefix) and not quantizes_prefix(f"{prefix}.linear"):
+                linear_quant_config = None
+        if (self._offload_weights or self._online_checkpoint) and linear_quant_config is not None:
             raise ValueError("MiniMax H3 AdaLN offload/online precomputation requires unquantized BF16 weights")
         self._cache_name = prefix + ".linear"
         self.expand_ratio = expand_ratio
@@ -787,7 +797,7 @@ class MiniMaxH3AdalnProj(nn.Module):
                     bias=True,
                     gather_output=True,
                     params_dtype=_BF16_DTYPE,
-                    quant_config=quant_config,
+                    quant_config=linear_quant_config,
                     prefix=f"{prefix}.linear",
                 )
 
