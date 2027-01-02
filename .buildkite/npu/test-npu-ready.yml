@@ -290,8 +290,17 @@ steps:
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+          MINICPMO_5_5_NPU_SPEECH_MODEL: "openbmb/MiniCPM-o-5_5"
         commands:
-          - pytest -s -v tests/e2e/online_serving/test_minicpmo_5_5_duplex.py -m 'core_model and npu and A3 and omni and cards_2' --run-level 'advanced_model'
+          - |
+            set -e
+            speech_deps=$$(mktemp -d)
+            python -m pip install --no-deps --target "$$speech_deps" 'minicpmo-utils==2.0.2'
+            rm -rf "$$speech_deps/s3tokenizer"
+            patch --batch --forward -p1 -d "$$speech_deps" < recipes/OpenBMB/patches/minicpmo-utils-2.0.2-stepaudio2-npu.patch
+            export PYTHONPATH="$$speech_deps:$${PYTHONPATH:-}"
+            python -c 'from stepaudio2 import Token2wav'
+            pytest -s -v tests/e2e/online_serving/test_minicpmo_5_5_duplex.py -m 'core_model and npu and A3 and omni and cards_2' --run-level advanced_model
 
       - label: "Omni · Qwen3-Omni Test"
         cancel_on_build_failing: true

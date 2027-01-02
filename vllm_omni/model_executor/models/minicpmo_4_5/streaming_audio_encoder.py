@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Batched streaming Whisper encoder and CUDA graphs for MiniCPM-o duplex sessions."""
+"""Batched streaming Whisper encoder and device graphs for MiniCPM-o duplex sessions."""
 
 from __future__ import annotations
 
@@ -12,16 +12,13 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 import torch
 from torch import nn
 from transformers.cache_utils import DynamicCache, DynamicLayer, EncoderDecoderCache
 
 from vllm_omni.platforms.interface import pause_gc_during_capture
-
-if TYPE_CHECKING:
-    from torch.cuda import CUDAGraph
 
 #: Growth step of a session buffer, in encoder positions (a 1 s unit is 50):
 #: at most five reallocations per 1500-position cycle, ~12 MiB average slack.
@@ -446,8 +443,16 @@ class _Group:
     past: int
 
 
+class _ReplayGraph(Protocol):
+    def replay(self) -> None: ...
+
+
+class NPUAudioGraphCaptureError(RuntimeError):
+    """An in-capture NPU failure requires restarting the worker."""
+
+
 class StreamingAudioGraphEncoder:
-    """Pre-captured CUDA graphs of the streaming encoder's steady unit shape."""
+    """Pre-captured device graphs of the streaming encoder's steady unit shape."""
 
     def __init__(
         self,
@@ -464,8 +469,8 @@ class StreamingAudioGraphEncoder:
         isolated_pool: bool = False,
     ) -> None:
         weight, config = encoder.conv1.weight, encoder.config
-        if weight.device.type != "cuda":
-            raise ValueError("StreamingAudioGraphEncoder requires a CUDA encoder")
+        if weight.device.type not in ("cuda", "npu"):
+            raise ValueError("StreamingAudioGraphEncoder requires a CUDA or NPU encoder")
         self.encoder, self.projection, self.pooler = encoder, projection, pooler
         self.device, self.dtype = weight.device, weight.dtype
         self.isolated_pool = isolated_pool
@@ -492,7 +497,7 @@ class StreamingAudioGraphEncoder:
             raise ValueError("StreamingAudioGraphEncoder needs at least one batch size and one cache bucket")
         self.max_batch, self.max_cache_bucket = max(self.batch_sizes), max(self.cache_buckets)
         # (batch, cache length) -> (graph, pooled output); every graph reads prefix views of one storage.
-        self._graphs: dict[tuple[int, int], tuple[CUDAGraph, torch.Tensor]] = {}
+        self._graphs: dict[tuple[int, int], tuple[_ReplayGraph, torch.Tensor]] = {}
 
     def _views(self, batch: int, cache_len: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         total = cache_len + self.unit_length
@@ -504,7 +509,8 @@ class StreamingAudioGraphEncoder:
         )
 
     def capture(self) -> None:
-        if torch.cuda.is_current_stream_capturing():
+        device_api = torch.get_device_module(self.device)
+        if device_api.is_current_stream_capturing():
             raise RuntimeError("cannot capture the streaming audio encoder graph mid-capture")
         from vllm.platforms import current_platform
 
@@ -517,18 +523,25 @@ class StreamingAudioGraphEncoder:
         self._positions = torch.arange(self.max_positions, device=self.device)
         # Overlapping Whisper and SigLIP replays must not alias graph intermediates.
         pool = None if self.isolated_pool else current_platform.get_global_graph_pool()
-        current_stream = torch.cuda.current_stream(self.device)
+        current_stream = device_api.current_stream(self.device)
         for key in itertools.product(self.batch_sizes, self.cache_buckets):
             views = self._views(*key)
-            warmup_stream = torch.cuda.Stream(device=self.device)
+            warmup_stream = device_api.Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
-            with torch.cuda.stream(warmup_stream), torch.inference_mode():
+            with device_api.stream(warmup_stream), torch.inference_mode():
                 for _ in range(3):
                     self._forward(*views, key[1])
             current_stream.wait_stream(warmup_stream)
-            graph = torch.cuda.CUDAGraph()
-            with pause_gc_during_capture(), torch.inference_mode(), torch.cuda.graph(graph, pool=pool):
-                self._graphs[key] = (graph, self._forward(*views, key[1]))
+            graph = device_api.NPUGraph() if self.device.type == "npu" else device_api.CUDAGraph()
+            try:
+                with pause_gc_during_capture(), torch.inference_mode(), device_api.graph(graph, pool=pool):
+                    self._graphs[key] = (graph, self._forward(*views, key[1]))
+            except Exception as exc:
+                if self.device.type == "npu":
+                    raise NPUAudioGraphCaptureError(
+                        "MiniCPM-o streaming audio NPU graph capture failed. Restart the stage worker."
+                    ) from exc
+                raise
             if self.isolated_pool and pool is None:
                 pool = graph.pool()
 
@@ -608,7 +621,7 @@ class StreamingAudioGraphEncoder:
         # A graph has one set of static buffers, shared by owner- and side-stream submissions.
         stream = torch.accelerator.current_stream(self.device)
         if not self._replay_lock.acquire(blocking=False):
-            raise RuntimeError("Concurrent submissions to one streaming audio CUDA graph are unsupported")
+            raise RuntimeError("Concurrent submissions to one streaming audio graph are unsupported")
         try:
             stream.wait_event(self._replay_done)
             try:

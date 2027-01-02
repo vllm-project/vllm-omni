@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Realtime duplex speech on CUDA and Thinker-only duplex on Ascend NPU for MiniCPM-o 5.5."""
+"""MiniCPM-o 5.5 realtime duplex speech and Thinker-only tests."""
 
 import argparse
 import asyncio
+import os
+import wave
 from pathlib import Path
 
 import pytest
@@ -42,16 +44,19 @@ _NPU_THINKER_SERVER = _SERVER._replace(
     ),
 )
 
+_NPU_SPEECH_MODEL = os.environ.get("MINICPMO_5_5_NPU_SPEECH_MODEL")
+_NPU_SPEECH_SERVER = _SERVER._replace(
+    model=_NPU_SPEECH_MODEL or _SERVER.model,
+    stage_config_path=str(Path(__file__).resolve().parents[3] / "recipes/OpenBMB/MiniCPM-o-5_5-910C-duplex-graph.yaml"),
+)
 
-@pytest.mark.core_model
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
-@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
-def test_duplex_concurrent_speech_and_resume(omni_server, tmp_path: Path) -> None:
+
+def _run_concurrent_speech(omni_server, output_dir: Path) -> None:
     args = multi_session_args(
         omni_server=omni_server,
         input_wav=validated_input_wav(),
         ref_audio=None,
-        output_dir=tmp_path,
+        output_dir=output_dir,
         response_required=True,
     )
     args.session_extra_body = _SPEAK_AFTER_5S
@@ -68,6 +73,13 @@ def test_duplex_concurrent_speech_and_resume(omni_server, tmp_path: Path) -> Non
         assert session["audio_delta_count"] > 0
         assert session["done_count"] == 1
         assert session["all_audio_responses_have_transcript"]
+
+
+@pytest.mark.core_model
+@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@pytest.mark.parametrize("omni_server", [_SERVER], indirect=True)
+def test_duplex_concurrent_speech_and_resume(omni_server, tmp_path: Path) -> None:
+    _run_concurrent_speech(omni_server, tmp_path)
 
 
 @pytest.mark.advanced_model
@@ -129,3 +141,18 @@ def test_duplex_cancel_and_reply(omni_server, tools: bool) -> None:
 )
 def test_duplex_thinker_cancel_and_reply_npu(omni_server, tools: bool) -> None:
     _run_cancel_probe(omni_server, tools, modalities=("text",))
+
+
+@pytest.mark.core_model
+@pytest.mark.advanced_model
+@hardware_test(res={"npu": "A3"}, num_cards=2)
+@pytest.mark.skipif(not _NPU_SPEECH_MODEL, reason="Set MINICPMO_5_5_NPU_SPEECH_MODEL with NPU StepAudio2 installed")
+@pytest.mark.parametrize("omni_server", [_NPU_SPEECH_SERVER], indirect=True)
+def test_duplex_speech_npu(omni_server, tmp_path: Path) -> None:
+    _run_concurrent_speech(omni_server, tmp_path)
+    for index in range(2):
+        with wave.open(str(tmp_path / f"session_{index:02d}" / "joined_audio_deltas.wav"), "rb") as audio:
+            assert audio.getframerate() == 24_000
+            assert audio.getnchannels() == 1 and audio.getsampwidth() == 2
+            assert any(audio.readframes(audio.getnframes()))
+    _run_cancel_probe(omni_server, tools=False)

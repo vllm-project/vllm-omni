@@ -111,3 +111,16 @@ Other vision signatures can still occupy slots left in the cache.
 
 Disabling the NPU encoder graphs, setting their graph limit to zero, or
 enforcing eager execution bypasses this startup path.
+
+## Ascend duplex streaming audio graphs
+
+The [dual-910C MiniCPM-o 5.5 profile](../../recipes/OpenBMB/MiniCPM-o-5_5-910C.md)
+sets `duplex_audio_encoder_batching` and `duplex_audio_encoder_cuda_graph`
+in the Thinker's HF overrides. The streaming encoder captures steady audio
+units on Ascend using the configured batch and cache buckets. Other shapes
+use eager execution. The colocated duplex path keeps its native audio cache
+and encoder.
+
+An NPU failure inside capture requires restarting the stage worker. To
+restart in eager mode, set `duplex_audio_encoder_cuda_graph: false` in the
+Thinker's HF overrides.

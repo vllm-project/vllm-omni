@@ -1,0 +1,39 @@
+base_config: MiniCPM-o-5_5-910B2.yaml
+
+duplex_session:
+  max_sessions: 16
+  collect_stats: true
+
+stages:
+  - stage_id: 0
+    devices: "0,1"
+    tensor_parallel_size: 2
+    enforce_eager: false
+    max_num_seqs: 16
+    max_model_len: 16384
+    kv_cache_memory_bytes: 3758096384
+    additional_config:
+      minicpmo_duplex_split_prefill_decode: true
+      minicpmo_duplex_vision_graphs: true
+      minicpmo_duplex_prefill_graphs: true
+      minicpmo_duplex_sampling_graphs: true
+      minicpmo_duplex_max_prefill_admissions: 8
+    hf_overrides:
+      duplex_audio_encoder_batching: true
+      duplex_cache_ref_audio: true
+      duplex_audio_encoder_cuda_graph: true
+      duplex_audio_encoder_cuda_graph_batch_sizes: [1, 2, 4]
+      duplex_audio_encoder_cuda_graph_cache_buckets: [500, 1000, 1450]
+  - stage_id: 1
+    devices: "0"
+    max_num_seqs: 16
+  - stage_id: 2
+    devices: "1"
+    max_num_seqs: 16
+    additional_config:
+      code2wav_enable_npu_graph: true
+      code2wav_max_npu_graphs: 8
+      tts_flow_steps: 10
+      tts_flow_fp16: true
+      tts_hift_fp16: false
+      tts_stream_block_frames: 25
