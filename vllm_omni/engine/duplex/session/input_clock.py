@@ -253,6 +253,8 @@ class InputClockUnit:
     decision: str | None = None
     #: Why a settled unit ended (cancel / close / timeout reason), reported with the decision.
     reason: str | None = None
+    modality: str | None = None
+    request_event_id: str | None = None
     # Pipeline view, kept after the unit was settled so its late output stays its own.
     upstream_segment_finished: bool = False
     final_segment_finished: bool = False
@@ -990,9 +992,18 @@ class InputClock:
             self._units_completed += 1
             self._unit_end += head.input_us
             if self._receipts_only:
-                if head.input_us and head.decision in ("listen", "speak"):
+                if (head.input_us or head.modality == "vision") and head.decision in ("listen", "speak"):
                     audio_end_us = self.unit_end_us
-                    self._emit([InputUnitDone(audio_end_us=audio_end_us, decision=head.decision)])
+                    self._emit(
+                        [
+                            InputUnitDone(
+                                audio_end_us=audio_end_us,
+                                decision=head.decision,
+                                modality=head.modality,
+                                request_event_id=head.request_event_id,
+                            )
+                        ]
+                    )
                     if self.on_receipt_trace is not None:
                         try:
                             self.on_receipt_trace(ReceiptTrace(self._session_id, head.seq, audio_end_us))
