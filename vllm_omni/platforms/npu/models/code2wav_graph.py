@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Exact-shape Ascend graph execution for the shared codec chunk decoder."""
+"""Ascend graph execution for the shared codec chunk decoder."""
 
 from collections.abc import Iterable
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.model_executor.models.qwen3_tts.cuda_graph_decoder_wrapper import CUDAGraphDecoderWrapper
 from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
+logger = init_logger(__name__)
+
 MAX_CODE2WAV_GRAPHS = 32
+_REPLAY_COST_FRAMES = 70
 # Long non-streaming windows share the device with the Talker's KV cache.
 # Bound both startup capture and live decoding, including eager fallbacks.
 MAX_CODE2WAV_NON_STREAMING_BATCH_SIZE = 8
@@ -28,21 +32,36 @@ def plan_code2wav_graph_shapes(
     batch_sizes: Iterable[int] = (),
     max_batch_size: int = 0,
     max_graphs: int = MAX_CODE2WAV_GRAPHS,
+    padded_replay: bool = False,
 ) -> list[tuple[int, int]]:
     """Return the ``(batch, frames)`` signatures to capture before serving.
 
-    Start windows (initial chunk or ramp) are captured for one row. The
-    steady window, which a mixed streaming batch decodes at, gets every row
-    count from 1 up to the remaining budget, or the configured batch sizes.
+    Exact replay reserves single-row start windows and fills the remaining
+    budget with steady windows. Padded replay covers the same windows at
+    configured batch sizes or powers of two, prioritizing the steady window.
     """
-    shapes = [(1, int(w)) for w in dict.fromkeys(start_windows) if 0 < int(w) != steady_window]
-    rows = sorted({1, *(int(b) for b in batch_sizes if int(b) > 0)}) if batch_sizes else range(1, max_graphs + 1)
-    shapes += [(b, steady_window) for b in rows if max_batch_size <= 0 or b <= max_batch_size]
-    return shapes[: max(0, max_graphs)]
+    starts = [int(w) for w in dict.fromkeys(start_windows) if 0 < int(w) != steady_window]
+    if not padded_replay:
+        shapes = [(1, w) for w in starts]
+        sizes = sorted({1, *(int(b) for b in batch_sizes if int(b) > 0)}) if batch_sizes else range(1, max_graphs + 1)
+        shapes += [(b, steady_window) for b in sizes if max_batch_size <= 0 or b <= max_batch_size]
+        return shapes[: max(0, max_graphs)]
+
+    if max_graphs <= 0:
+        return []
+    windows = [steady_window, *starts][:max_graphs]
+    if not batch_sizes:
+        levels = min((max_batch_size or max_graphs).bit_length(), max_graphs // len(windows))
+        batch_sizes = [1 << i for i in range(1, levels)]
+    rows = sorted({b for b in batch_sizes if b > 1 and (max_batch_size <= 0 or b <= max_batch_size)})
+    shapes = [(1, w) for w in windows]
+    shapes.extend((b, steady_window) for b in rows)
+    shapes.extend((b, w) for b in rows for w in windows[1:])
+    return shapes[:max_graphs]
 
 
 class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
-    """Reuse chunk trimming; capture planned exact shapes without padding.
+    """Capture planned shapes with optional causal right padding.
 
     Outer generation execution stays eager. ``warmup`` captures every planned
     inner decoder signature before serving and then freezes the runner, so
@@ -57,17 +76,55 @@ class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
             disable_config_hint="set enforce_eager: true for the Code2Wav stage",
         )
 
+        self._targets: list[tuple[int, int]] = []
+
+    def plan_streaming_groups(self, lengths: list[int], width: int) -> list[tuple[list[int], int]]:
+        """Group rows by window length to minimize padded frames plus replay overhead."""
+        count = len(lengths)
+        direct = [(list(range(count)), width)]
+        if not self._targets or count < 2 or min(lengths) < 1 or max(lengths) != width:
+            return direct
+
+        order = sorted(range(count), key=lengths.__getitem__)
+        best = [(0, 0, 0)]
+        for end in range(1, count + 1):
+            longest = lengths[order[end - 1]]
+            choices = []
+            for rows, frames in self._targets:
+                if frames >= longest:
+                    start = max(0, end - rows)
+                    cost, calls, _ = best[start]
+                    choices.append((cost + rows * frames + _REPLAY_COST_FRAMES, calls + 1, start))
+            if not choices:
+                return direct
+            best.append(min(choices))
+
+        if best[count][1] == 1:
+            return direct
+        groups = []
+        end = count
+        while end:
+            start = best[end][2]
+            groups.append((order[start:end], lengths[order[end - 1]]))
+            end = start
+        return list(reversed(groups))
+
     def warmup(  # type: ignore[override]
         self,
         device: torch.device,
         shapes: Iterable[tuple[int, int]],
         dtype: torch.dtype = torch.long,
+        *,
+        padded_replay: bool = False,
     ) -> None:
+        shapes = list(shapes)
         with torch.inference_mode():
             for batch_size, frames in shapes:
                 codes = torch.zeros(batch_size, self.num_quantizers, frames, dtype=dtype, device=device)
                 self._decode(codes)
         self.runner.freeze()
+        if padded_replay:
+            self._targets = sorted(shapes, key=lambda pair: (pair[0] * pair[1], pair[1]))
         self._warmed_up = True
 
     def _get_padded_size(self, actual_size: int) -> int:
@@ -79,4 +136,14 @@ class NPUGraphDecoderWrapper(CUDAGraphDecoderWrapper):
     def _decode(self, codes: torch.Tensor, *, clone_graph_output: bool = True) -> torch.Tensor:
         # The shared runner always returns owned outputs, including when the
         # caller immediately slices them. Never expose replay-owned storage.
+        if self._targets and self._warmed_up:
+            batch, quantizers, length = codes.shape
+            target = next(((n, t) for n, t in self._targets if n >= batch and t >= length), None)
+            if target is not None and target != (batch, length):
+                rows, frames = target
+                padded = codes.new_zeros((rows, quantizers, frames))
+                padded[:batch, :, :length].copy_(codes)
+                output = self.runner.run("decode", (padded,), (), self._forward)[0]
+                logger.info_once("Code2Wav NPU padded replay active")
+                return self._trim_replay_output(output[:batch], length, frames)
         return self.runner.run("decode", (codes,), (), self._forward)[0]
