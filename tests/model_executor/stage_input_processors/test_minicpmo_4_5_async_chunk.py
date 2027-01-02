@@ -263,6 +263,125 @@ def test_short_final_flushes_silence_prefix_and_tail() -> None:
     assert final.meta.finished.item() is True
 
 
+def test_turn_mode_honors_codec_first_chunk_frames() -> None:
+    manager = _manager()
+    manager.connector.config["extra"]["codec_first_chunk_frames"] = 16
+    request = _request("turn-first-chunk")
+
+    assert tts2code2wav_async_chunk(manager, _delta(*range(15)), request, False) is None
+    first = tts2code2wav_async_chunk(manager, _delta(15), request, False)
+    assert first is not None
+    assert _codes(first) == [4218, 4218, 4218, *range(16)]
+    assert first.meta.chunk_seq == 0
+    assert first.meta.code_flat_numel == 19
+
+    assert tts2code2wav_async_chunk(manager, _delta(*range(16, 40)), request, False) is None
+    second = tts2code2wav_async_chunk(manager, _delta(40), request, False)
+    assert second is not None
+    assert _codes(second) == [13, 14, 15, *range(16, 41)]
+    assert second.meta.chunk_seq == 1
+    assert second.meta.code_flat_numel == 28
+
+
+def test_turn_mode_none_codec_first_chunk_frames_falls_back_to_chunk_frames() -> None:
+    manager = _manager()
+    manager.connector.config["extra"]["codec_first_chunk_frames"] = None
+    request = _request("turn-null-first-chunk")
+
+    assert tts2code2wav_async_chunk(manager, _delta(*range(24)), request, False) is None
+    first = tts2code2wav_async_chunk(manager, _delta(24), request, False)
+    assert first is not None
+    assert _codes(first) == [4218, 4218, 4218, *range(25)]
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({"codec_chunk_frames": 25, "codec_first_chunk_frames": 13}, 13),
+        ({"codec_chunk_frames": 25, "codec_first_chunk_frames": 13, "initial_codec_chunk_frames": 16}, 16),
+        ({"codec_chunk_frames": 25, "codec_first_chunk_frames": 13, "initial_codec_chunk_frames": 0}, 0),
+        ({"codec_chunk_frames": 25, "codec_first_chunk_frames": None}, 0),
+        ({"codec_chunk_frames": 50, "codec_first_chunk_frames": 50}, 50),
+    ],
+)
+def test_code2wav_initial_chunk_precedence_and_hift_buckets(extra: dict[str, int | None], expected: int) -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import HiFTGraphWrapper
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="dummy",
+            revision=None,
+            stage_connector_config={"extra": extra},
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        additional_config={},
+    )
+    model = MiniCPMO45Code2Wav(vllm_config=vllm_config)
+    try:
+        cfg = dict(model._connector_config)
+    finally:
+        model._runtime_prompt_dir.cleanup()
+
+    assert cfg["initial_codec_chunk_frames"] == expected
+
+    fake_token2wav = SimpleNamespace(
+        hift=SimpleNamespace(
+            inference=lambda *a, **k: None,
+            _inference_pre_istft=lambda *a, **k: None,
+            _finalize_decode=lambda *a, **k: None,
+            conv_pre=SimpleNamespace(in_channels=80),
+            parameters=lambda: iter([torch.zeros(1)]),
+        ),
+        flow=SimpleNamespace(encoder=SimpleNamespace(pre_lookahead_layer=SimpleNamespace(pre_lookahead_len=3))),
+        mel_cache_len=8,
+        source_cache_len=2400,
+    )
+    mgr = HiFTGraphWrapper(fake_token2wav, cfg, capture_batch_sizes=[1])
+    assert ((26, 0) in mgr._legit_shapes) is (expected == 13)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"codec_chunk_frames": 25, "initial_codec_chunk_frames": -1},
+        {"codec_chunk_frames": 25, "codec_first_chunk_frames": -4},
+    ],
+)
+def test_code2wav_rejects_negative_initial_chunk_frames(extra: dict[str, int]) -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
+
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="dummy",
+            revision=None,
+            stage_connector_config={"extra": extra},
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        additional_config={},
+    )
+    with pytest.raises(ValueError, match="Invalid MiniCPM-o connector chunk configuration"):
+        MiniCPMO45Code2Wav(vllm_config=vllm_config)
+
+
+def test_encoder_graphs_keep_steady_and_initial_token_widths() -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    encoder = SimpleNamespace(embed=SimpleNamespace(pos_enc=SimpleNamespace(pe=torch.zeros(1))), up_layer=object())
+    backend = SimpleNamespace(
+        _chunk_encoder_graph=None,
+        _encode_chunk_eager=lambda *args, **kwargs: args,
+        _flow_supports_graphs=lambda: True,
+        _pre_lookahead_len=lambda: 3,
+        _upsample_stride=lambda: 2,
+        flow=SimpleNamespace(encoder=encoder),
+    )
+    connector = {"codec_left_context_frames": 3, "codec_chunk_frames": 25, "initial_codec_chunk_frames": 16}
+    graphs = BatchedToken2Wav._build_encoder_graphs(backend, {"enabled": True, "rows": [1]}, connector)
+    assert graphs is not None
+    assert graphs.token_widths == (19, 28)
+
+
 def test_duplex_turn_end_waits_for_terminal_codec_flush() -> None:
     manager = _manager()
     request = _request("req-duplex")
