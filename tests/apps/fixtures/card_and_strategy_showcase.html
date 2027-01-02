@@ -1,0 +1,440 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f9f1de">
+<link rel="icon" href="data:,">
+<title>Card &amp; Strategy · vLive Arcade</title>
+<style>
+  :root { color-scheme:light; --ink:#191934; --gold:#ffcf4d; --paper:#fffaf0; --mint:#66f3d4 }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0; min-height:100vh; min-height:100dvh; display:grid; place-items:center; color:var(--ink);
+    font:16px/1.2 system-ui,sans-serif; background:radial-gradient(#e1d8be 1px,transparent 1.2px) 0 0/16px 16px,#f9f1de;
+    user-select:none; -webkit-user-select:none }
+  main { width:min(688px,98vw); padding:20px 22px; border-radius:24px; border:2px solid; background:var(--paper);
+    box-shadow:0 6px var(--ink),0 16px 26px #442e1714 }
+  .console { width:100%; container-type:inline-size }
+  h1 { font-size:29px; font-weight:900; letter-spacing:-1.6px; margin:0 0 15px;
+    display:flex; gap:9px; align-items:center; white-space:nowrap }
+  h1 svg { width:44px; height:38px }
+  h1 em { font-style:normal; color:#5540bd }
+  button { font:inherit; font-weight:800; color:inherit; cursor:pointer; border:.32cqw solid; background:var(--paper);
+    border-radius:1.5cqw; touch-action:manipulation }
+  button:hover { background:#ffedbd }
+  button:active { transform:translateY(.32cqw); box-shadow:none }
+  :focus-visible { outline:.5cqw solid #ffd651; outline-offset:.4cqw }
+  nav { display:flex; gap:1.4cqw; padding:0 0 2.4cqw }
+  nav button { font-size:2.9cqw; height:6.75cqw; flex:1; box-shadow:0 .45cqw; display:flex; align-items:center;
+    justify-content:center; gap:1.25cqw }
+  nav button:focus-visible { outline-color:#e95237 }
+  nav button[aria-pressed=true] { background:var(--gold) }
+  nav svg { width:3.5cqw; height:3.5cqw }
+  .stage { position:relative; height:65.625cqw; overflow:hidden; border-radius:2.2cqw; color:white;
+    background:radial-gradient(ellipse at 48% 68%,#14765e,#075043) }
+  .stage::before { content:""; position:absolute; inset:0; opacity:.12; pointer-events:none;
+    background:repeating-linear-gradient(45deg,#082b28 0 .16cqw,transparent .16cqw .55cqw) }
+  header { position:relative; display:flex; justify-content:space-between; align-items:center; padding:0 2.8cqw;
+    height:8.2cqw; background:#0a3434e6; border-bottom:.25cqw solid #b9ffe72e }
+  #hud { color:#f4fff9; font:800 2.72cqw/1 ui-monospace,monospace; white-space:pre }
+  #hud b { color:var(--gold) }
+  #restart { background:none; color:#e4fff4; border:.26cqw solid #9edbca82; display:grid; place-items:center;
+    width:5.4cqw; height:5.4cqw; padding:.8cqw }
+  #restart:hover { background:#effff130 }
+  #felt { --w:clamp(12.2cqw,68px,15.2cqw); --h:clamp(16.25cqw,92px,20.56cqw); --base:max(23.5cqw,4.3cqw + var(--h)); position:absolute; inset:8.2cqw 0 0; touch-action:none }
+  #bank,#columns { position:absolute; display:flex; justify-content:space-between; left:4cqw; right:4cqw; top:2.15cqw }
+  #bank .pile:nth-child(2) { margin-right:5cqw }
+  #columns { left:5cqw; right:5cqw; top:var(--base); bottom:4.5cqw }
+  #columns .pile { display:grid; grid-template-columns:repeat(var(--count),1fr); align-content:start }
+  #columns .card { position:relative; grid-column:1/-1 }
+  #columns .back { margin-bottom:calc(var(--row)*var(--weight) - var(--h)) }
+  #columns .up:not(:last-child) { width:100%; height:var(--row); grid-column:auto; overflow:hidden; border-radius:.65cqw;
+    font-size:min(var(--row) * .89,3.1cqw,var(--w) / var(--count) / 1.41); letter-spacing:-.1cqw }
+  #columns .up[data-card^="10"]:not(:last-child) { font-size:min(var(--row) * .89,var(--w) / var(--count) / 2.1) }
+  #columns .up:not(:last-child) .corner:first-child { position:static; margin-top:-.2cqw }
+  #columns .up:not(:last-child) span+span { display:none }
+  #columns::before { content:""; position:absolute; left:0; right:0; top:-2.4cqw; border-top:.2cqw solid #b0ffdb40 }
+  .pile { width:var(--w); min-height:var(--h); position:relative; cursor:pointer; color:#dafff1a8 }
+  .pile::before { content:attr(data-placeholder); display:grid; place-items:center; position:absolute; top:0;
+    width:var(--w); height:var(--h); box-sizing:border-box; background:#032b3036; border:.32cqw dashed #b6fbe667;
+    border-radius:1.35cqw; font:bold 7cqw/1 system-ui,sans-serif }
+  #columns .pile::before { font-size:4cqw; color:#adf6d580 }
+  #waste-pile::before { font:800 2.1cqw/1 system-ui,sans-serif }
+  .card { position:absolute; width:var(--w); height:var(--h); border-radius:1.3cqw; top:0; left:0;
+    background:#fffdfa; color:#0f172a; border:.19cqw solid #c7d1ca; box-shadow:0 .48cqw #0328277a;
+    font:bold clamp(3.3cqw,20px,4.5cqw)/1 system-ui,sans-serif; display:grid; place-items:center; pointer-events:auto }
+  .red { color:#dc2626 }
+  .up { cursor:grab }
+  .up:hover { background:#fff7e0; border-color:#ffdf65 }
+  .corner { position:absolute; left:.82cqw; top:.6cqw; font-weight:900; letter-spacing:-.08cqw }
+  .corner:last-child { inset:auto .82cqw .6cqw auto; transform:rotate(180deg) }
+  .pip { font:bold 7.7cqw/1 serif }
+  .back { background:#4642b4; border:.4cqw solid #f3f3ff; color:#ffdd6f; overflow:hidden }
+  .back::before { content:""; position:absolute; inset:.4cqw; border-radius:.65cqw; border:.2cqw solid #aca4ff;
+    background:repeating-linear-gradient(45deg,#7262dc 0 .4cqw,transparent .4cqw 1.3cqw),
+      repeating-linear-gradient(-45deg,#8976ed 0 .35cqw,transparent .35cqw 1.3cqw) }
+  .back::after { position:relative; content:"★"; border:.3cqw solid; border-radius:50%; background:#3a3191;
+    font-size:4.2cqw; display:grid; width:6.7cqw; height:6.7cqw; place-items:center }
+  #stock-pile .back { cursor:pointer; box-shadow:0 .32cqw #5d5491,0 .63cqw #e0ddf9,0 .96cqw #0628307a }
+  #stock-pile b { position:absolute; right:-1cqw; bottom:-.7cqw; background:var(--gold); color:var(--ink);
+    border:.3cqw solid; border-radius:3cqw; font-size:2.45cqw; padding:.35cqw 1.15cqw }
+  .selected,.over::before { outline:.65cqw solid #ffe06a; outline-offset:.2cqw; box-shadow:0 0 2cqw #ffdb5080 }
+  .ghost { pointer-events:none; z-index:10; transform:rotate(4deg); box-shadow:0 1cqw 2cqw #06183499 }
+  #hint { position:absolute; bottom:.85cqw; width:100%; font-size:2.25cqw; color:#d2f3e8; font-weight:600; text-align:center }
+  #goal { position:absolute; inset:0; display:grid; place-items:center; background:#022523bf; z-index:9 }
+  #goal div { text-align:center; border-radius:2cqw; padding:4cqw; background:var(--paper); color:var(--ink) }
+  h2 { margin:0 0 2cqw; font-size:4.2cqw; letter-spacing:-.1cqw }
+  #goal button,#ttt-reset { background:var(--gold); padding:1.45cqw 2.5cqw; font-size:2.8cqw; color:var(--ink); box-shadow:0 .48cqw }
+  #goal button:hover,#ttt-reset:hover { background:#ffea98 }
+  .strategy { background:radial-gradient(ellipse at 35% 65%,#393277,#171534) }
+  .strategy header { background:#10102e }
+  #strategy { position:absolute; left:0; right:0; top:8.2cqw; bottom:0; display:flex; justify-content:center;
+    gap:8cqw; align-items:center }
+  #ttt-board { width:min(240px,53.6cqw); height:min(240px,53.6cqw); display:grid; grid-template:repeat(3,1fr)/repeat(3,1fr);
+    border-radius:1.8cqw; box-shadow:0 0 0 .6cqw #9185f2,0 1.4cqw #100c2a; overflow:hidden; background:#211f4a }
+  #ttt-board button { font:900 min(36px,8.1cqw)/1 system-ui,sans-serif; border-radius:0; padding:0; background:transparent;
+    border:.23cqw solid #978af5; color:var(--gold) }
+  #ttt-board .nought { color:var(--mint) }
+  #ttt-board .winner { background:#53419a }
+  #ttt-board button:focus-visible { outline-offset:-.6cqw }
+  #ttt-board button:hover:empty { background:#403979 }
+  .legend { width:34cqw; font-size:2.75cqw; font-weight:600 }
+  .legend p { display:flex; gap:1.8cqw; align-items:center; margin:1.7cqw 0 }
+  .legend b { font-size:3.6cqw; color:var(--gold); width:4cqw; text-align:center }
+  .legend p+p b { color:var(--mint) }
+  #ttt-reset { width:100%; margin-top:2cqw }
+  @container (max-width:568px) {
+    #bank { left:1.5cqw; right:1.5cqw; top:1.2cqw }
+    #bank .pile:nth-child(2) { margin-right:1.25cqw }
+    #columns::before { top:-1.6cqw }
+    #strategy { gap:5cqw }
+    #hint { font-size:2.62cqw }
+  }
+  @media(max-height:610px),(max-width:550px) {
+    main { padding:0; width:min(640px,100vw,133.33333dvh); border:none; border-radius:0; box-shadow:none; background:none }
+    h1 { display:none }
+    nav { padding:.6cqw .7cqw 1.2cqw }
+    nav button { height:6.4cqw; font-size:3cqw }
+    .stage { border-radius:1.15cqw }
+  }
+  @media(max-width:550px) and (min-height:555px) {
+    main { width:calc(100vw - 16px); border:2px solid; padding:14px 8px 9px; box-shadow:0 5px; border-radius:18px; background:var(--paper) }
+    h1 { display:flex; justify-content:center; font-size:24px }
+    nav { padding:0 0 12px }
+    nav button { height:40px; font-size:clamp(12px,3.5vw,16px) }
+  }
+</style>
+</head>
+<body>
+<main>
+<h1><svg viewBox="0 0 48 40" aria-hidden="true">
+  <path d="M1 12h13M0 20h15M4 28h11" stroke="#654ac8" stroke-width="3.5"/>
+  <path fill="#ffce47" stroke="#191934" stroke-width="2.6" stroke-linejoin="round" d="M27 2l6 11 13 2-9 10 1 12-11-6-12 6 2-13-9-9 13-2z"/>
+  <path d="M24 17v5m7-5v5" stroke="#191934" stroke-width="3"/>
+</svg><span>vLive <em>Arcade</em></span></h1><div class="console">
+<nav aria-label="Game mode">
+  <button id="mode-solitaire" type="button" aria-pressed="true">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 1C9 6 2 8 2 14a5 5 0 0 0 9 3l-3 6h8l-3-6a5 5 0 0 0 9-3C22 8 15 6 12 1"/></svg>Solitaire</button>
+  <button id="mode-tictactoe" type="button" aria-pressed="false">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 1v22M16 1v22M1 8h22M1 16h22" fill="none" stroke="currentColor" stroke-width="3"/></svg>Tic-Tac-Toe</button>
+</nav>
+<section class="stage" aria-label="Play area">
+  <header><div id="hud" role="status"></div>
+    <button id="restart" aria-label="Restart deal" title="Restart deal" type="button">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3v6h6M3 9a7 7 0 1 1 1 5" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linejoin="round"/></svg>
+    </button></header>
+  <div id="felt"><div id="bank">
+      <div id="stock-pile" role="button" tabindex="0" class="pile" data-placeholder="↻"></div>
+      <div id="waste-pile" role="button" tabindex="0" class="pile" data-placeholder="WASTE"></div><div id="foundation-0" class="pile" data-placeholder="♠"></div><div id="foundation-1" class="pile" data-placeholder="♥"></div><div id="foundation-2" class="pile" data-placeholder="♦"></div><div id="foundation-3" class="pile" data-placeholder="♣"></div>
+    </div>
+    <div id="columns">
+      <div id="col-0" class="pile"></div><div id="col-1" class="pile"></div><div id="col-2" class="pile"></div>
+      <div id="col-3" class="pile"></div><div id="col-4" class="pile"></div>
+    </div>
+    <div id="hint" aria-live="polite"></div>
+    <div id="goal" hidden><div><h2></h2><button id="continue" type="button">Play to 52</button>
+      <button id="deal-again" type="button">Restart</button></div></div>
+  </div><div id="strategy" hidden>
+    <div id="ttt-board" role="group" aria-label="Tic-Tac-Toe"></div>
+    <div class="legend"><h2 id="turn"></h2><p><b>X</b> You</p><p><b>O</b> Computer</p>
+      <button id="ttt-reset" type="button">New Round</button></div>
+  </div>
+</section></div></main>
+<script>
+'use strict';
+function createCardGame(deal = 1) {
+  const suits = ['♠','♥','♦','♣'], ranks = ['A','2','3','4','5','6','7','8','9','10','J','Q','K'];
+  const rank = card => ranks.indexOf(card.slice(0,-1)) + 1;
+  const red = card => '♥♦'.includes(card.at(-1));
+  const fits = (a,b) => b ? rank(a)+1 === rank(b) && red(a) !== red(b) : rank(a) === 13;
+  const colIds = [0,1,2,3,4].map(i => 'col-' + i), homeIds = suits.map((_,i) => 'foundation-' + i);
+  const lines = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+  const priority = [4,0,2,6,8,1,3,5,7];
+  let mode = 'solitaire', score, moves, goal, columns, covered, stock, waste, foundations;
+  let tttGrid, turn, result, roundsWon = 0, turns;
+  function reset() {
+    let seed = Number.isSafeInteger(deal) && deal > 0 ? deal % 2147483647 || 1 : 1;
+    score = moves = 0; goal = 20;
+    columns = [['7♦'],['Q♣','8♠'],['A♠'],['K♦','J♣','8♥'],['2♥','A♥','3♦','4♠','5♥','6♣']];
+    covered = columns.map(c => c.length-1);
+    foundations = suits.map(() => []); stock = []; waste = [];
+    const dealt = new Set(columns.flat());
+    for (const face of ranks) {
+      const cards = suits.map(s => face+s).filter(c => !dealt.has(c));
+      for (let i=cards.length-1; i>0; i--) {
+        seed = seed * 16807 % 2147483647;
+        const j = seed % (i+1);
+        [cards[i],cards[j]] = [cards[j],cards[i]];
+      }
+      stock.push(...cards);
+    }
+    stock.reverse();
+  }
+  const banked = () => foundations.reduce((sum,pile) => sum + pile.length, 0);
+  const live = () => mode === 'solitaire' && banked() < goal;
+  function draw() {
+    if (!live() || !stock.length && !waste.length) return false;
+    if (stock.length) waste.push(stock.pop());
+    else stock = waste.splice(0).reverse();
+    moves++;
+    return true;
+  }
+  function transfer(from, to, index) {
+    if (!live() || from === to) return false;
+    const i = colIds.indexOf(from), j = colIds.indexOf(to), k = homeIds.indexOf(to);
+    const pile = i < 0 ? waste : columns[i];
+    if (i < 0 && from !== 'waste-pile') return false;
+    const first = index ?? pile.length-1;
+    if (!Number.isInteger(first) || first < (i < 0 ? pile.length-1 : covered[i]) || !pile[first]) return false;
+    const card = pile[first];
+    if (j >= 0 && fits(card,columns[j].at(-1))) {
+      columns[j].push(...pile.splice(first));
+      score += 5;
+    } else if (k >= 0 && first === pile.length-1 && card.endsWith(suits[k]) && rank(card) === foundations[k].length+1) {
+      foundations[k].push(pile.pop());
+      score += 10;
+    } else return false;
+    if (i >= 0 && covered[i] && covered[i] === pile.length) { covered[i]--; score += 5; }
+    moves++;
+    return true;
+  }
+  function newRound() { tttGrid = Array(9).fill(''); result = 'Playing'; turns = 0; turn = 'X'; }
+  const win = mark => lines.find(line => line.every(i => tttGrid[i] === mark));
+  function mark(i,player) {
+    if (mode !== 'tictactoe' || result !== 'Playing' || turn !== player || !Number.isInteger(i) || tttGrid[i] !== '') return false;
+    tttGrid[i] = player;
+    if (player === 'X') turns++;
+    if (win(player)) {
+      result = player + ' wins!';
+      if (player === 'X') roundsWon++;
+    } else if (tttGrid.every(Boolean)) result = 'Draw';
+    turn = result === 'Playing' && player === 'X' ? 'O' : 'X';
+    return true;
+  }
+  function reply() {
+    if (turn !== 'O' || mode !== 'tictactoe') return false;
+    const open = priority.filter(i => !tttGrid[i]);
+    const finish = open.find(i => lines.some(line => line.includes(i) && line.every(n => n === i || tttGrid[n] === 'O')));
+    return mark(finish ?? open[0], 'O');
+  }
+  function snapshot() {
+    const cards = mode === 'solitaire';
+    const status = banked() < goal ? 'Playing' : goal === 20 ? 'Goal reached!' : 'Cleared!';
+    return { mode, score:cards ? score : roundsWon, moves:cards ? moves : turns, status:cards ? status : result,
+      stockCount:stock.length, wasteTop:waste.at(-1) ?? null, foundations:foundations.map(c => c.slice()),
+      columns:columns.map((c,i) => c.map((v,j) => j < covered[i] ? null : v)), tttGrid:tttGrid.slice() };
+  }
+  reset(); newRound();
+  return { reset, draw, transfer, newRound, play:i => mark(i,'X'), reply, snapshot, banked, suits, red,
+    switchMode(next) { if (next === 'solitaire' || next === 'tictactoe') mode = next; },
+    get turn() { return turn; }, get goal() { return goal; }, get winning() { return win('X') || win('O') || []; },
+    continueDeal() { if (banked() === 20) goal = 52; } };
+}
+</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const game = createCardGame(Number(new URLSearchParams(location.search).get('deal')));
+const felt = $('felt'), stock = $('stock-pile'), hint = $('hint');
+const names = ['Spades','Hearts','Diamonds','Clubs'];
+const ranks = { A:'Ace', J:'Jack', Q:'Queen', K:'King' };
+function label(card) {
+  const rank = card.slice(0,-1);
+  return (ranks[rank] || rank) + ' of ' + names[game.suits.indexOf(card.at(-1))];
+}
+const instructions = 'Draw from the star  ·  Click two piles or drag a card';
+let selection, drag, ghost, hover, timer, skipClick = false;
+function paintCard(pile, card, index) {
+  const node = document.createElement('div'); node.className = 'card';
+  if (!card) {
+    node.classList.add('back'); node.setAttribute('aria-hidden','true');
+  } else {
+    const suit = card.at(-1);
+    if (game.red(card)) node.classList.add('red');
+    node.setAttribute('aria-label',label(card));
+    node.dataset.card = card;
+    node.innerHTML = '<span class="corner">'+card+'</span><span class="pip">'+suit+'</span><span class="corner">'+card+'</span>';
+    if (!pile.id.startsWith('foundation-')) {
+      node.classList.add('up'); node.draggable = true;
+      if (index != null) node.dataset.index = index;
+    }
+  }
+  pile.append(node);
+}
+function paintDeal(s) {
+  $('hud').innerHTML = 'SCORE: <b>'+s.score+'</b> | MOVES: <b>'+s.moves+'</b> | FOUNDATIONS: <b>'+game.banked()+'/'+game.goal+'</b>';
+  for (const pile of felt.querySelectorAll('.pile')) pile.replaceChildren();
+  stock.setAttribute('aria-label', s.stockCount ? 'Stock pile ('+s.stockCount+' cards)' : 'Recycle waste');
+  if (s.stockCount) {
+    paintCard(stock,null);
+    stock.appendChild(document.createElement('b')).textContent = s.stockCount;
+  }
+  const waste = $('waste-pile');
+  waste.setAttribute('aria-label',s.wasteTop ? 'Waste pile, '+label(s.wasteTop) : 'Waste pile, empty');
+  if (s.wasteTop) paintCard(waste,s.wasteTop);
+  s.foundations.forEach((cards,i) => {
+    const pile = $('foundation-'+i), card = cards.at(-1);
+    pile.setAttribute('aria-label',names[i]+' foundation, '+(card ? label(card) : 'empty'));
+    if (card) paintCard(pile,card);
+  });
+  s.columns.forEach((cards,i) => {
+    const pile = $('col-'+i), last = cards.at(-1);
+    pile.dataset.placeholder = 'K';
+    pile.setAttribute('aria-label','Column '+(i+1)+', '+(last ? label(last) : 'empty'));
+    const backs = cards.filter(c => !c).length, fan = cards.length-backs-1, weight = fan > 0 ? .22 : 1;
+    pile.setAttribute('aria-description',backs+' covered. '+cards.filter(Boolean).map(label).join(', '));
+    const count = fan < 2 ? 1 : fan < 5 ? 2 : 3, rows = Math.max(1,Math.ceil(fan/count)+backs*weight);
+    pile.style.cssText = '--count:'+count+';--weight:'+weight+';--row:min(3.75cqw,(52.9cqw - var(--base) - var(--h)) / '+rows+')';
+    cards.forEach((card,index) => paintCard(pile,card,index));
+  });
+  $('goal').hidden = s.status === 'Playing';
+  $('goal').querySelector('h2').textContent = s.status;
+  $('continue').hidden = game.goal !== 20;
+  hint.textContent = instructions;
+}
+function paintRound(s) {
+  $('hud').innerHTML = 'SCORE: <b>'+s.score+'</b> | TURN: <b>'+game.turn+'</b> | STATUS: <b>'+s.status+'</b>';
+  $('turn').textContent = s.status !== 'Playing' ? s.status : game.turn === 'X' ? 'Your turn' : 'Thinking…';
+  s.tttGrid.forEach((mark,i) => {
+    const button = $('ttt-'+i);
+    button.setAttribute('aria-label','Row '+(1+Math.floor(i/3))+' Column '+(1+i%3)+': '+(mark || 'empty'));
+    button.classList.toggle('nought',mark === 'O');
+    button.classList.toggle('winner',game.winning.includes(i));
+    button.textContent = mark;
+  });
+  if (game.turn === 'O') timer = setTimeout(() => { if (game.reply()) render(); },60);
+}
+function render() {
+  clearTimeout(timer);
+  const s = game.snapshot(), cards = s.mode === 'solitaire';
+  $('mode-solitaire').setAttribute('aria-pressed',String(cards));
+  $('mode-tictactoe').setAttribute('aria-pressed',String(!cards));
+  document.querySelector('.stage').classList.toggle('strategy',!cards);
+  felt.hidden = $('restart').hidden = !cards;
+  $('strategy').hidden = cards;
+  if (cards) paintDeal(s); else paintRound(s);
+}
+function select(source) {
+  selection?.classList.remove('selected');
+  selection = source;
+  selection?.classList.add('selected');
+  hint.textContent = source ? label(source.dataset.card)+' selected  ·  Choose a destination' : instructions;
+}
+function finish(source,to) {
+  const index = source.dataset.index;
+  const moved = game.transfer(source.parentElement.id,to.id,index == null ? undefined : Number(index));
+  select(null);
+  if (moved) render(); else hint.textContent = 'Invalid move  ·  Alternate colors and descend by one, or build from an ace';
+}
+function choose(target) {
+  const pile = target.closest('.pile');
+  if (!pile) return;
+  if (pile === stock) { select(null); if (game.draw()) render(); return; }
+  if (selection && selection.parentElement !== pile) return finish(selection,pile);
+  const card = target.closest('.card') || pile.lastElementChild;
+  select(card?.classList.contains('up') && card !== selection ? card : null);
+}
+function clearDrag() {
+  hover?.classList.remove('over'); ghost?.remove();
+  ghost = hover = drag = null;
+}
+function start(e) {
+  if (e.button !== 0 || drag) return;
+  skipClick = false;
+  const card = e.target.closest('.up');
+  if (card) drag = { card, x:e.clientX, y:e.clientY };
+}
+const under = e => document.elementFromPoint(e.clientX,e.clientY)?.closest('.pile');
+function highlight(pile) {
+  hover?.classList.remove('over');
+  hover = pile;
+  hover?.classList.add('over');
+}
+function move(e) {
+  if (!drag || drag.native) return;
+  if (!ghost) {
+    if (Math.hypot(e.clientX-drag.x,e.clientY-drag.y)<5) return;
+    select(null);
+    ghost = drag.card.cloneNode(true);
+    ghost.classList.add('ghost'); ghost.draggable = false;
+    felt.append(ghost);
+  }
+  const box = felt.getBoundingClientRect();
+  ghost.style.left = (e.clientX-box.left-ghost.offsetWidth/2)+'px';
+  ghost.style.top = (e.clientY-box.top-ghost.offsetHeight/2)+'px';
+  highlight(under(e));
+}
+function end(e) {
+  if (!drag || drag.native) return;
+  const to = ghost && under(e), card = drag.card;
+  skipClick = !!ghost;
+  clearDrag();
+  if (to) finish(card,to);
+}
+for (const prefix of ['pointer','mouse']) {
+  felt.addEventListener(prefix+'down',start);
+  window.addEventListener(prefix+'move',move);
+  window.addEventListener(prefix+'up',end);
+}
+felt.onpointercancel = () => { if (!drag?.native) clearDrag(); };
+felt.ondragstart = e => {
+  const card = e.target.closest('.up');
+  if (!card) return e.preventDefault();
+  clearDrag(); select(null);
+  drag = { card, native:true };
+  if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain',card.dataset.card); }
+};
+felt.ondragover = e => { if (drag?.native) { e.preventDefault(); highlight(under(e)); } };
+felt.ondrop = e => {
+  e.preventDefault();
+  const to = e.target.closest('.pile'), card = drag?.card;
+  clearDrag();
+  if (to && card) finish(card,to);
+};
+window.addEventListener('dragend',clearDrag);
+window.addEventListener('blur',() => { clearDrag(); select(null); });
+felt.addEventListener('click',e => { if (!skipClick || !e.detail) choose(e.target); skipClick = false; });
+for (const pile of felt.querySelectorAll('.pile')) {
+  pile.tabIndex = 0; pile.setAttribute('role','button');
+  pile.onkeydown = e => {
+    if (e.key === 'Escape') select(null);
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (!e.repeat) choose(pile); }
+  };
+}
+for (const mode of ['solitaire','tictactoe']) {
+  $('mode-'+mode).onclick = () => { clearDrag(); select(null); game.switchMode(mode); render(); };
+}
+for (let i=0; i<9; i++) {
+  const cell = document.createElement('button'); cell.id = 'ttt-'+i; cell.type = 'button';
+  cell.onclick = () => { if (game.play(i)) render(); };
+  $('ttt-board').append(cell);
+}
+$('ttt-reset').onclick = () => { game.newRound(); render(); };
+$('restart').onclick = $('deal-again').onclick = () => { clearDrag(); select(null); game.reset(); render(); };
+$('continue').onclick = () => { game.continueDeal(); render(); };
+window.__vliveCardStrategyState = game.snapshot;
+render();
+</script>
+</body>
+</html>
