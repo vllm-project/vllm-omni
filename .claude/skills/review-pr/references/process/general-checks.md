@@ -23,10 +23,10 @@ and [design documents](https://docs.vllm.ai/projects/vllm-omni/en/latest/design/
 
 Apply these rules to new or materially changed production code; do not require
 unrelated cleanup from untouched files.
-Remove explanatory code comments added or rewritten by the diff. Use names,
-types, and assertions to express behavior. Preserve required license headers,
-shebangs, tool directives, and docstrings. For scored reviews, apply the
-[simplicity rule](../checks/review-score.md#hard-scoring-requirements).
+Prefer clear names, types and assertions over comments that repeat the code.
+Keep explanations of non-obvious intent, invariants and edge cases. Preserve
+license headers, shebangs, tool directives and docstrings. For scored reviews,
+apply the [simplicity rule](../checks/review-score.md#hard-scoring-requirements).
 
 1. Start each source module with a concise module docstring that defines its
    responsibility and boundaries and identifies its primary classes and key
@@ -72,8 +72,10 @@ shebangs, tool directives, and docstrings. For scored reviews, apply the
    Record compatibility, deprecation or migration behavior, and the rationale
    in the PR. Update the corresponding module and feature design documents when
    they define the changed interface or workflow, or when policy requires one.
-8. Require every bug-fix PR to add an automated regression test that reproduces
-   the defect on the frozen base and passes on the fixed head. Exercise the
+8. Require automated regression coverage for bug fixes. Accept an existing
+   test that fails on the frozen base and passes on the fixed head with
+   the same inputs and no weakened assertions. Ask for a new or extended
+   test only after naming the missing behavior and smallest assertion. Exercise the
    production path or nearest stable boundary and assert the corrected behavior,
    not only process survival. Record the exact base/head command and result, and
    place hardware- or model-specific coverage in the correct CI lane. A manual
@@ -141,6 +143,6 @@ last actually finalizes first and clears the state the proposed fix checks.
 ## Finding bar
 
 Anchor each finding to a changed `path:line`; name the trigger or call path,
-current behavior, impact, and smallest fix direction. Treat pending CI, missing
-hardware, or unsupported measurements as validation gaps unless the repository
-contract makes that evidence a merge requirement.
+current behavior, impact, and smallest fix direction. Keep required CI as a merge gate. Refresh queued jobs and check expected
+triggers before attributing a missing job to the PR. Deduct only for a
+demonstrable gap. Record reviewer-side limitations separately.

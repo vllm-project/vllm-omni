@@ -17,6 +17,11 @@ and [CI failure triage](https://docs.vllm.ai/projects/vllm-omni/en/latest/contri
 
 ## Freeze the review surface
 
+Confirm the canonical GitHub owner and name first. On a repository move,
+verify the destination has the same numeric repository ID before continuing.
+Stop remote writes if identity is uncertain. Never forward credentials to a
+redirect destination. Recheck permissions on the canonical repository.
+
 For a GitHub PR, read the base/head SHA before and after fetching metadata and
 the diff:
 
@@ -183,13 +188,29 @@ validation; do not post preliminary or incremental comments. Submit a review
 event (`APPROVE`, `COMMENT`, or `REQUEST_CHANGES`) only when the user explicitly
 chooses that event.
 
+If a transient GitHub read fails during delivery, retry the read up to twice
+with backoff. Keep the validated result and rerun the freshness checks.
+Before posting, check the PR for the same review by this identity on this
+snapshot. If a write times out or its outcome is uncertain, reconcile against
+published reviews and comments. Never blindly repeat a write. If delivery
+remains uncertain or fails, return the result locally with its delivery status.
+Do not request a fresh model review just to retry delivery.
+
 Reviewer requests and owner `@mention` comments are separate external writes;
 follow [review-requests.md](../delivery/review-requests.md) when the user asks
 for them.
 
 ## Re-review safely
 
-Freeze the new head and compare it with the previously reviewed SHA. Then:
+Honor a repeat request even when the head is unchanged. Freeze the current
+snapshot and compare code, description, discussion, artifacts and CI with
+the previous review. Reassess any changed claims or advice. When nothing
+changed, report what was rechecked and what still applies. A new SHA alone
+does not invalidate every prior test. Verify current CI and cite any reused
+results with the original revision and the reason they still apply. For
+[performance or output claims](../checks/perf-verification.md#reuse-existing-measurements-on-follow-up),
+keep unaffected results even when the user did not request a score. Do not
+ask for a new report just to match the current head. Then:
 
 1. inspect the delta and every file affected by conflict resolution or rebase;
 2. revalidate earlier findings against current lines and behavior;

@@ -1,15 +1,52 @@
 # Performance and Accuracy Verification
 
 Activate this reference when the PR adds a model or claims or intentionally
-changes latency, throughput, memory, scaling, precision, or output quality.
+changes latency, throughput, memory, scaling, precision, output quality or agreement between generated outputs.
 
 Official docs: [profiling](https://docs.vllm.ai/projects/vllm-omni/en/latest/contributing/profiling/),
 [serving benchmarks](https://docs.vllm.ai/projects/vllm-omni/en/latest/cli/bench/serve/),
 and [metrics](https://docs.vllm.ai/projects/vllm-omni/en/latest/contributing/metrics/).
 
+## Reuse existing measurements on follow-up
+
+Start with the original report and compare the measured revisions with the
+current change. A new SHA alone does not require new evidence, a replacement
+report or a benchmark rerun. Assess each claim separately.
+
+1. Trace the delta through the measured path and its dependencies. Check
+   inputs, baseline, configuration, hardware assumptions and measurement
+   method. Cite the original run and explain why the result still applies.
+2. Keep existing results when impact is immaterial. Examples include edits
+   to comments, tests outside the benchmark harness and unrelated runtime
+   branches. A setup-only change may affect startup yet leave steady-state
+   throughput intact. Recheck current CI and affected functional tests
+   separately.
+3. If impact is unclear, inspect the relevant caller or ask a focused
+   question first. Ask for a targeted rerun only when you can name the
+   changed behavior, affected metric and reason the earlier comparison no
+   longer holds. A one-line precision change can invalidate a quality claim.
+   Compare effective registrations and defaults at both revisions before
+   assuming an omitted setting changed the run. Read the measured
+   revision and current source separately. Include inherited settings,
+   registered input modes and launch overrides. Cite both revisions,
+   paths and effective values when reporting a mismatch. When the old
+   source or command is unavailable, record the comparison as unverified
+   and ask for existing configuration or logs first. Compare each YAML
+   against its own revision. A mode absent from the old registry and
+   capped at zero in the new one stays disabled in both. Applying the
+   old YAML to new code cannot establish a change to the actual run.
+   Classify records for the claimed run. A queued experiment alone adds
+   no requirement. Treat linked records you cannot open as inaccessible
+   even when there is no current-head run. For inaccessible links
+   request access to the original records.
+4. Distinguish a microbenchmark claim from a service speedup. If the
+   author disclaims the latter, extra service trials are optional and
+   carry no deduction. Still report a demonstrated regression against a
+   requirement. Name the affected metric and smallest necessary check.
+
 ## Comparable A/B contract
 
-Compare frozen base and head for an existing path. For a new model absent from
+For a new measurement, compare frozen base and head for an existing path. For a new model absent from
 base, compare head with a pinned canonical reference implementation. Use the same:
 
 - hardware, driver, software versions, model/checkpoint, and dependencies;
@@ -72,8 +109,8 @@ representative cases, and list untested combinations.
 
 Give the reviewer access to the actual artifacts through attachments or stable
 links. Open the media or response and confirm its run identity. Hashes, metric
-summaries, and screenshots can supplement the required files. A missing or
-inaccessible required artifact triggers the zero-score rule in
+summaries, and screenshots can supplement the required files. Confirm absence or run mismatch before assigning zero.
+A reviewer access failure leaves verification pending under
 [review-score.md](review-score.md#hard-scoring-requirements).
 
 ## E2e stage-attribution table
