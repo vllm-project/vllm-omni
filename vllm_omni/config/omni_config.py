@@ -22,9 +22,9 @@ from typing import Any, Literal, TypeAlias, TypedDict, cast
 import regex as re
 from pydantic import ConfigDict, Field, field_validator, model_validator
 from typing_extensions import Self
+from vllm.config import AuxOutputConfig, KernelConfig, KVTransferConfig
 from vllm.config import CacheConfig as VllmCacheConfig
 from vllm.config import CompilationConfig as VllmCompilationConfig
-from vllm.config import KernelConfig, KVTransferConfig
 from vllm.config import LoadConfig as VllmLoadConfig
 from vllm.config import LoRAConfig as VllmLoRAConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
@@ -363,6 +363,7 @@ class _StageEngineValues:
     parallel: _ParallelEngineOverrides
     lora: _LoRAEngineOverrides
     diffusion: _DiffusionEngineOverrides
+    ar_aux_output: dict[str, Any]
     compilation_config: Mapping[str, Any] | VllmCompilationConfig | None
     compilation_config_overridden: bool
     speculative_config_overridden: bool
@@ -1638,14 +1639,14 @@ _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS = (
     | {"parallel_config"}
 )
 
-# This all-stage union is used only to discover global CLI candidates. Stage
-# validation must use the execution-type-specific sets below.
-_STAGE_ENGINE_FIELDS = _LLM_STAGE_ENGINE_FIELDS | _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS
+_AR_AUX_OUTPUT_FIELDS = frozenset({"aux_output_config", "enable_return_routed_experts"})
 _STAGE_ENGINE_FIELDS_BY_EXECUTION_TYPE = {
-    StageExecutionType.LLM_AR: _LLM_STAGE_ENGINE_FIELDS,
+    StageExecutionType.LLM_AR: _LLM_STAGE_ENGINE_FIELDS | _AR_AUX_OUTPUT_FIELDS,
     StageExecutionType.LLM_GENERATION: _LLM_STAGE_ENGINE_FIELDS,
     StageExecutionType.DIFFUSION: _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS,
 }
+# The union discovers global CLI candidates. Each stage validates its own fields.
+_STAGE_ENGINE_FIELDS = frozenset().union(*_STAGE_ENGINE_FIELDS_BY_EXECUTION_TYPE.values())
 _PARALLEL_CONFIG_ENGINE_FIELDS_BY_EXECUTION_TYPE = {
     StageExecutionType.LLM_AR: _LLM_PARALLEL_CONFIG_ENGINE_FIELDS,
     StageExecutionType.LLM_GENERATION: _LLM_PARALLEL_CONFIG_ENGINE_FIELDS,
@@ -2012,6 +2013,7 @@ def _stage_engine_values(
         runtime=cast(_RuntimeEngineOverrides, _select_engine_overrides(engine, runtime_engine_fields)),
         parallel=cast(_ParallelEngineOverrides, _select_engine_overrides(engine, _PARALLEL_ENGINE_FIELDS)),
         lora=cast(_LoRAEngineOverrides, _select_engine_overrides(engine, lora_engine_fields)),
+        ar_aux_output=_select_engine_overrides(engine, _AR_AUX_OUTPUT_FIELDS),
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
         compilation_config_overridden=explicitly_configured("compilation_config"),
@@ -2195,6 +2197,17 @@ class BaseVllmOmniStageConfig:
 class VllmOmniARStageConfig(BaseVllmOmniStageConfig):
     """Structured config for autoregressive LLM stages."""
 
+    aux_output_config: AuxOutputConfig | None = None
+    enable_return_routed_experts: bool | None = None
+
+    @model_validator(mode="after")
+    def _validate_aux_output_delivery(self) -> Self:
+        if self.aux_output_config is not None and self.aux_output_config.object_key_prefix is not None:
+            raise ValueError(
+                "aux_output_config.object_key_prefix is unsupported for Omni AR stages. Use inline output."
+            )
+        return self
+
 
 @config(config=ConfigDict(arbitrary_types_allowed=True))
 class VllmOmniGenerationStageConfig(BaseVllmOmniStageConfig):
@@ -2310,7 +2323,7 @@ def _build_ar_stage_config(
     return cast(
         VllmOmniARStageConfig,
         _with_resolved_processors(
-            VllmOmniARStageConfig(**common_kwargs),
+            VllmOmniARStageConfig(**common_kwargs, **engine.ar_aux_output),
             input_proc,
             next_stage_proc,
         ),

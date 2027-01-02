@@ -1802,12 +1802,14 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
         emit_every_step: bool | None = None
+        aux_output_connector = getattr(self, "aux_output_connector", None)
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         # Plain decode rows (one sampled token, nothing but the token and the
         # step's audio to publish) take a short path below when this step
         # carries none of the features the general path handles.
         fast_decode = not (
-            failed_kv_load_req_ids
+            aux_output_connector is not None
+            or failed_kv_load_req_ids
             or spec_decode_tokens
             or getattr(self, "kv_transfer_criteria", None)
             or getattr(self, "_native_resumable", False)
@@ -2107,7 +2109,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             kv_transfer_params = None
             ec_transfer_params = None
             finish_reason = None
-            routed_experts = None
 
             # Decode the pooling output before stop handling so a decoder
             # failure finishes the request with FinishReason.ERROR (500).
@@ -2177,6 +2178,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if OmniSchedulerMixin._reject_invalid_grammar_tokens(self, request, new_token_ids):
                 stopped = True
 
+            # The worker publishes routes with a sample, including buffered
+            # prefill rows. A partial prefill may publish an Omni payload alone.
+            # Read the accepted range before stop handling can change token history.
+            routed_experts = None
+            if aux_output_connector is not None and new_token_ids and request.status != RequestStatus.FINISHED_ERROR:
+                routed_experts = aux_output_connector.take_output(
+                    request, model_runner_output.aux_output_connector_output
+                )
+
             # Finalize prefill stats BEFORE stop handling (upstream v0.28
             # order): _free_request below releases the KV blocks, after which
             # estimate_cached_tokens(request) reports 0. kv_transfer_params is
@@ -2198,11 +2208,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # finish — a bare 2150 is still a segment park for other models.
                 if _request_finishes_on_next_stop(request):
                     request.resumable = False
-                if (
-                    self.aux_output_connector is not None
-                    and (aux_output := model_runner_output.aux_output_connector_output) is not None
-                ):
-                    routed_experts = self.aux_output_connector.take_output(request, aux_output)
 
                 # Capture finish_reason BEFORE _handle_stopped_request, which may
                 # reset the status to WAITING for streaming requests that continue.
@@ -2291,6 +2296,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 and prefill_stats is None
                 and not has_logprobs
                 and kv_transfer_params is None
+                and routed_experts is None
                 and request.num_nans_in_logits == 0
                 and self._hold_payloadless_outputs
                 and request.sampling_params is not None
@@ -2301,19 +2307,21 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 # instead of sending one output per decode step.
                 self._held_token_ids.setdefault(req_id, []).extend(new_token_ids)
                 has_stage_output = False
-            if has_stage_output and emit_every_step is None and not stopped and kv_transfer_params is None:
+            # Per-step route rows and action capture must reach the output processor.
+            force_emit = (
+                stopped
+                or kv_transfer_params is not None
+                or routed_experts is not None
+                or capture_output is not None
+                or capture_expected
+                or bool(mm_output)
+                or has_logprobs
+            )
+            if has_stage_output and not force_emit and emit_every_step is None:
                 emit_every_step = _should_emit_engine_output(
                     self.vllm_config.model_config, stopped=False, has_control=False, collect_stats=self.collect_stats
                 )
-            if has_stage_output and (
-                stopped
-                or kv_transfer_params is not None
-                or emit_every_step
-                or capture_output is not None
-                or capture_expected
-                or mm_output
-                or has_logprobs
-            ):
+            if has_stage_output and (force_emit or emit_every_step):
                 OmniSchedulerMixin._append_request_output(
                     self,
                     outputs,
@@ -3014,6 +3022,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # TODO(wzliu)! for offline mode, we should not end process until all data is transferred
         """Mark a request as finished and free its resources."""
         assert request.is_finished()
+        if (aux_output_connector := getattr(self, "aux_output_connector", None)) is not None:
+            aux_output_connector.request_finished(request)
         self._record_full_payload_discard(request)
 
         terminal_rows = getattr(self, "_minicpmo45_terminal_rows", None)
