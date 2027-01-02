@@ -4,7 +4,7 @@
 import importlib
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 import torch
@@ -13,6 +13,10 @@ from torch import nn
 import vllm_omni.diffusion.attention.layer as layer_mod
 import vllm_omni.diffusion.cache.cachedit.model_specific as cd_model_specific
 from tests.diffusion.attention.test_attention_schedule_candidates import _fake_resolve, _FakeImpl, _make_config
+from tests.diffusion.cache.test_cache_backends import _TinySCMTransformer
+from tests.diffusion.cache.test_cache_dit import _cfg_parallel
+from tests.diffusion.models.wan2_2.test_wan22_i2v_pipeline import _make_i2v_pipeline
+from tests.diffusion.models.wan2_2.test_wan22_vace_pipeline import _make_vace_pipeline
 from vllm_omni.config.stage_config import DiffusionStageRole
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
@@ -21,6 +25,7 @@ from vllm_omni.diffusion.attention.schedule import (
     AttentionSigmaWindow,
     InvalidAttentionScheduleError,
 )
+from vllm_omni.diffusion.cache import cachedit
 from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import (
     AttentionConfig,
@@ -54,6 +59,18 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+_SWITCH = [(5.0, 1.0), (1.0, 5.0)]
+_MIXED = [(5.0, 0.0), (1.0, 5.0)]
+_CACHE_CASES = [
+    ("single", None, [(5, 5), (1, 1), (5, 5)]),
+    ("parallel", 1, [(5, 5), (1, 1), (1, 5)]),
+    *[(layout, None, _SWITCH) for layout in ("second_only", "dual", "fallback")],
+    ("dual", None, _SWITCH[::-1]),
+    ("mixed", None, _MIXED),
+    ("disabled", None, [(5.0, 1.0)]),
+    *[pytest.param("bf16", r, [s], id=f"wan_cache_dit_mixed_cfg_bf16-{r}-{s}") for r in (None, 0, 1) for s in _MIXED],
+]
 
 
 @pytest.fixture(autouse=True)
@@ -191,18 +208,27 @@ def _make_sampling(**overrides):
         ({}, 4.0, 4.0),
         ({"guidance_scale": 0.0}, 0.0, 0.0),
         ({"guidance_scale": 1.0}, 1.0, 1.0),
+        ({"guidance_scale": 5.0}, 5.0, 5.0),
         ({"guidance_scale": 3.0, "guidance_scale_2": 5.0}, 3.0, 5.0),
     ],
 )
+@pytest.mark.parametrize("dual", [False, True])
 def test_forward_delegates_denoising_to_diffuse(
+    monkeypatch,
+    dual: bool,
     sampling_params_kwargs: dict[str, float],
     expected_low: float,
     expected_high: float,
 ) -> None:
     pipeline = _make_pipeline()
+    pipeline.transformer_2 = _StubTransformer() if dual else None
+    events = Mock()
+    pipeline._cache_dit_refresh_for_schedule = events.refresh
+    monkeypatch.setattr(cachedit, "set_separate_cfg", events.sync)
     captured: dict[str, object] = {}
 
     def _fake_diffuse(**kwargs):
+        events.diffuse()
         captured.update(kwargs)
         return kwargs["latents"] + 1
 
@@ -223,6 +249,9 @@ def test_forward_delegates_denoising_to_diffuse(
 
     outputs = pipeline.forward(batch)
 
+    experts = [m for m in (pipeline.transformer, pipeline.transformer_2) if m is not None]
+    assert [c[0] for c in events.mock_calls] == ["refresh"] + ["sync"] * len(experts) + ["diffuse"]
+    assert events.sync.call_args_list == [call(m, False) for m in experts]
     assert len(outputs) == 1
     assert outputs[0].execution_facts == {"flow_shift": 5.0}
     assert torch.equal(outputs[0].output, torch.ones((1, 4, 1, 8, 8)))
@@ -442,6 +471,7 @@ def test_forward_emits_request_local_typed_media_after_vae_decode() -> None:
         latent_condition,
         first_frame_mask,
         generator,
+        pair_mixed_cfg=False,
     ):
         del (
             timesteps,
@@ -714,9 +744,85 @@ def test_diffuse_clears_the_scheduled_step_on_any_exit(fail, kind) -> None:
     published = [(0, pytest.approx(0.007), 3), (1, pytest.approx(0.003), 3), (2, pytest.approx(0.001), 3)]
     assert seen == (published[:2] if fail else published)
     # Sigma windows publish the scheduler noise at each step; step ranges never compute it.
-    expected_sigmas = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
+    expected_sigmas: list[float | None] = [1.0, 0.5, 0.25] if kind == "sigma" else [None] * 3
     assert sigmas_seen == expected_sigmas[: len(seen)]
     assert after == (None, None, None, None)
+
+
+def _cache_batch(t2v_steps, low, high, bf16=False, **media):
+    scales = dict(guidance_scale=low, guidance_scale_2=high if low != high else None)
+    dims = dict(height=16, width=16, num_frames=5) if t2v_steps is None else dict(num_frames=1)
+    params = OmniDiffusionSamplingParams(output_type="latent", num_inference_steps=t2v_steps or 2, **scales, **dims)
+    pos, neg = (1 / 1024, 1.0) if bf16 else (1.0, 0.0)
+    prompt = dict(prompt_embeds=torch.full((1, 2, 4), pos), negative_prompt_embeds=torch.full((1, 2, 4), neg))
+    return DiffusionRequestBatch(requests=[OmniDiffusionRequest(dict(prompt, multi_modal_data=media), params, "wan")])
+
+
+@pytest.mark.parametrize("kind", ["i2v", "i2v_single", "vace"])
+@pytest.mark.parametrize("low, high", _SWITCH)
+def test_wan_cache_dit_guidance_per_expert(kind, low, high, mocker):
+    vace = kind == "vace"
+    p = _make_vace_pipeline(dual=True) if vace else _make_i2v_pipeline(expand_timesteps=True, dual=kind == "i2v")
+    p.scheduler, p.boundary_ratio = _StubScheduler([900, 100]), 0.5
+    p._sample_solver, p._flow_shift = "unipc", 3.0 if vace else 5.0
+    p.od_config = OmniDiffusionConfig(flow_shift=p._flow_shift)
+    p._cache_dit_refresh_for_schedule = Mock()
+    sync = mocker.patch.object(cachedit, "set_separate_cfg")
+    step = mocker.patch.object(p, "scheduler_step_maybe_with_cfg", side_effect=lambda pred, t, x, cfg: x)
+    p.forward(_cache_batch(None, low, low) if vace else _cache_batch(None, low, high, image=torch.zeros(1, 3, 16, 16)))
+    experts = [(p.transformer, low), (p.transformer_2, low if vace else high)]
+    assert sync.call_args_list == [call(m, s > 1) for m, s in experts if m is not None]
+    assert [c.args[3] for c in step.call_args_list] == [low > 1, (high if kind == "i2v" else low) > 1]
+
+
+@pytest.mark.parametrize("layout, rank, scales", _CACHE_CASES)
+@torch.no_grad()
+def test_wan_cache_dit_counts_steps_per_expert(layout, rank, scales, request, mocker):
+    p = _make_pipeline()
+    bf16 = layout == "bf16"
+    p.transformer = None if layout == "second_only" else _TinySCMTransformer(torch.bfloat16 if bf16 else torch.float32)
+    p.transformer_2 = _TinySCMTransformer() if layout in ("dual", "second_only") else None
+    p.boundary_ratio = 1.0 if layout == "second_only" else 0.5
+    late = list(range(400, 0, -50))
+    schedules = {"dual": list(range(900, 500, -50)) + late, "fallback": late, "disabled": [900, 100]}
+    p.scheduler = _StubScheduler(schedules.get(layout, list(range(800, 0, -100))))
+    steps = len(p.scheduler.timesteps)
+    step = mocker.patch.object(p, "scheduler_step_maybe_with_cfg", side_effect=lambda pred, t, x, cfg: x)
+    pos, neg = (torch.full((1, 4, 1, 8, 8), value, dtype=torch.bfloat16) for value in (1 / 1024, 1.0))
+    group = Mock(world_size=2, rank_in_group=rank)
+    group.all_gather.side_effect = lambda t, separate_tensors: [t, neg] if rank == 0 else [pos if bf16 else t, t]
+    mocker.patch("vllm_omni.diffusion.distributed.parallel_state._CFG", group if rank is not None else None)
+    if layout == "disabled":
+        mocker.patch.dict("sys.modules", {"vllm_omni.diffusion.cache.cachedit": None})
+        predict = mocker.spy(p, "predict_noise")
+        p.forward(_cache_batch(steps, *scales[0]))
+        assert predict.call_count == 3
+        return
+    p.od_config.cache_backend, p.od_config.enable_cfg_batching = "cache_dit", True
+    cache = cachedit.CacheDiTBackend(dict(max_warmup_steps=1, scm_steps_mask_policy="ultra", scm_steps_policy="static"))
+    with _cfg_parallel(2 if rank is not None else None):
+        cache.enable(p)
+        request.addfinalizer(lambda: cache.disable(p))
+        for low, high in scales:
+            step.reset_mock()
+            cache.refresh(p, steps, verbose=False)
+            p.forward(_cache_batch(steps, low, high, bf16))
+            for expert, scale in [(p.transformer, high if layout == "fallback" else low), (p.transformer_2, high)]:
+                if expert is not None:
+                    expert.assert_wan_steps(rank is None and (bf16 or layout == "mixed" or scale > 1))
+                    assert rank is None or expert._context_manager._cfg_parallel_only is True
+            preds = [c.args[0] for c in step.call_args_list]
+            if bf16:
+                assert group.all_gather.call_count == (8 if rank is not None else 0)
+                for c in group.all_gather.call_args_list:
+                    assert c.kwargs["separate_tensors"] and torch.equal(c.args[0], (pos, neg)[rank])
+                for pred, scale in zip(preds, [low] * 4 + [high] * 4, strict=True):
+                    expected = neg + scale * (pos - neg) if scale > 1 else pos
+                    assert pred.dtype == torch.bfloat16 and torch.equal(pred, expected)
+            elif layout == "mixed":
+                assert [x.flatten()[0] for x in preds] == [3 + 3 * max(s, 1) for s in (low, high) for _ in range(4)]
+            elif layout == "parallel":
+                assert [x.flatten()[0] for x in preds] == [3 if max(low, high) > 1 else 6] * 8
 
 
 def test_cache_dit_expert_budgets_follow_each_request_schedule(monkeypatch) -> None:

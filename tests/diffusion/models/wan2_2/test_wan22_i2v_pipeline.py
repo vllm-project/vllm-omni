@@ -37,12 +37,13 @@ def test_i2v_pipeline_declares_text_encoder_offload_blocks() -> None:
     assert Wan22I2VPipeline._offload_plan is _WAN_TEXT_ENCODER_OFFLOAD_PLAN
 
 
-def _make_i2v_pipeline(*, expand_timesteps: bool) -> Wan22I2VPipeline:
+def _make_i2v_pipeline(*, expand_timesteps: bool, dual: bool = True) -> Wan22I2VPipeline:
     pipeline = object.__new__(Wan22I2VPipeline)
     nn.Module.__init__(pipeline)
     pipeline.device = torch.device("cpu")
     pipeline.transformer = StubTransformer(name="high", in_channels=8, out_channels=4)
-    pipeline.transformer_2 = StubTransformer(name="low", in_channels=8, out_channels=4)
+    pipeline.transformer_2 = StubTransformer(name="low", in_channels=8, out_channels=4) if dual else None
+    pipeline.has_image_encoder = False
     pipeline.vae = StubVAE(z_dim=4)
     pipeline.vae_scale_factor_temporal = 4
     pipeline.vae_scale_factor_spatial = 8

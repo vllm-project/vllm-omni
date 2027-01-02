@@ -454,7 +454,9 @@ class _TinySCMBlock(torch.nn.Module):
         super().__init__()
         self.proj = torch.nn.Linear(4, 4)
 
-    def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, encoder_hidden_states=None, **kwargs) -> torch.Tensor:
+        if encoder_hidden_states is not None:
+            return hidden_states + 1 + encoder_hidden_states.mean()
         return hidden_states + 0.01 * self.proj(hidden_states)
 
 
@@ -464,14 +466,28 @@ class _TinySCMTransformer(torch.nn.Module):
         check_forward_pattern=False,
     )
 
-    def __init__(self) -> None:
+    def __init__(self, dtype=torch.float32) -> None:
         super().__init__()
+        self.dtype = dtype
         self.blocks = torch.nn.ModuleList([_TinySCMBlock() for _ in range(3)])
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, encoder_hidden_states=None, **kwargs):
+        args = () if encoder_hidden_states is None else (encoder_hidden_states,)
         for block in self.blocks:
-            hidden_states = block(hidden_states)
+            hidden_states = block(hidden_states, *args)
+        if encoder_hidden_states is not None:
+            output = encoder_hidden_states.mean() if self.dtype == torch.bfloat16 else hidden_states
+            return (output.expand_as(hidden_states),)
         return hidden_states
+
+    def assert_wan_steps(self, paired):
+        ctx = self._context_manager.get_context(self._context_names[0])
+        cfg = ctx.cache_config
+        assert (ctx.executed_steps, ctx.transformer_executed_steps) == (8, 16 if paired else 8)
+        assert cfg.enable_separate_cfg is paired
+        assert (cfg.num_inference_steps, cfg.steps_computation_policy) == (8, "static")
+        assert ctx.cached_steps == [i for i, bit in enumerate(cfg.steps_computation_mask) if not bit] == [2, 3, 5, 6]
+        assert ctx.cfg_cached_steps == (ctx.cached_steps if paired else [])
 
 
 class _TinyDualBlockListSCMTransformer(torch.nn.Module):
@@ -649,10 +665,12 @@ class TestCacheDiTSCMRefresh:
             assert ctx.cache_config.steps_computation_mask is None
             assert ctx.cache_config.steps_computation_policy == "dynamic"
 
-    @pytest.mark.parametrize("force_refresh_step_hint", [None, 2], ids=["plain", "with_force_refresh_hint"])
+    @pytest.mark.parametrize("policy, force_refresh_step_hint", [("fast", None), ("fast", 2), ("ultra", None)])
+    @torch.no_grad()
     def test_wan22_s2v_refresh_handles_unsupported_scm_schedule_and_clears_stale_state(
         self,
         request: pytest.FixtureRequest,
+        policy: str,
         force_refresh_step_hint: int | None,
     ):
         """Wan2.2 S2V delegates refresh to the shared helper so 3-step SCM refresh never crashes."""
@@ -664,7 +682,7 @@ class TestCacheDiTSCMRefresh:
             Fn_compute_blocks=1,
             Bn_compute_blocks=0,
             max_warmup_steps=1,
-            scm_steps_mask_policy="fast",
+            scm_steps_mask_policy=policy,
             scm_steps_policy="static",
             force_refresh_step_hint=force_refresh_step_hint,
             force_refresh_step_policy="once",
@@ -672,6 +690,14 @@ class TestCacheDiTSCMRefresh:
         backend = CacheDiTBackend(config)
         backend.enable(pipeline)
         request.addfinalizer(lambda: backend.disable(pipeline))
+
+        if policy == "ultra":
+            for paired in (True, False, True):
+                backend.refresh(pipeline, num_inference_steps=8, verbose=False)
+                set_separate_cfg(transformer, paired)
+                for value in ([1.0, 0.0] if paired else [1.0]) * 8:
+                    transformer(torch.full((1, 2, 4), value))
+                transformer.assert_wan_steps(paired)
 
         backend.refresh(pipeline, num_inference_steps=8, verbose=False)
         ctx = transformer._context_manager.get_context(transformer._context_names[0])

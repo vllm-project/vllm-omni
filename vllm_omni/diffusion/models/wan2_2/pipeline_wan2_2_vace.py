@@ -38,6 +38,7 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     resolve_wan_boundary_ratio,
     resolve_wan_transformer_quant_config,
     retrieve_latents,
+    set_wan_cache_cfg,
 )
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
     get_wan22_post_process_func as get_wan22_vace_post_process_func,  # noqa: F401
@@ -728,6 +729,7 @@ class Wan22VACEPipeline(Wan22Pipeline, SupportImageInput):
             boundary_ratio = resolve_wan_boundary_ratio(self.boundary_ratio, common, warn_context="Wan2.2 VACE")
             boundary_timestep = boundary_ratio * self.scheduler.config.num_train_timesteps
         refresh_cache_for_denoise_schedule(self, timesteps, boundary_timestep)
+        set_wan_cache_cfg(self, guidance_scale > 1.0 and negative_prompt_embeds is not None)
 
         latents = self.diffuse(
             latents=latents,
