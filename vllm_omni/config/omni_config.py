@@ -1955,6 +1955,18 @@ def _stage_engine_values(
                 engine[key] = _copy_value(value)
     validate_stage_runner_overrides(topology.stage_id, engine)
     if topology.execution_type == StageExecutionType.DIFFUSION:
+        additional_config = engine.get("additional_config")
+        if additional_config is not None:
+            # Validate the merged nested diffusion contract at the shared
+            # stage boundary. Model adapters may still resolve deprecated flat
+            # keys and environment fallbacks later, but typos and malformed
+            # nested values must never be silently ignored by another model.
+            from vllm_omni.diffusion.compile import parse_diffusion_compile_config
+
+            parse_diffusion_compile_config(
+                additional_config,
+                path=f"stage {topology.stage_id}.engine_args.additional_config",
+            )
         diffusion_kwargs = extract_diffusion_stage_config_kwargs(engine, stage_id=topology.stage_id)
     else:
         diffusion_kwargs = {}
