@@ -44,6 +44,14 @@ class ExactProjectionCache:
             raise ValueError("Projection cache budget must be a nonnegative byte count")
         self.max_bytes = max_bytes
         self._entries: dict[tuple[Any, str, tuple[Any, ...]], tuple[Any, torch.Tensor, int]] = {}
+        self._step_entries: dict[
+            Any,
+            dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]],
+        ] = {}
+        self._active_step: (
+            dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]] | None
+        ) = None
+        self._active_step_world_size = 0
         self._bytes = 0
         self._input: weakref.ReferenceType[torch.Tensor] | None = None
         self._key: Any | None = None
@@ -51,9 +59,29 @@ class ExactProjectionCache:
 
     def clear(self) -> None:
         self._entries.clear()
+        self._step_entries.clear()
+        self._active_step = None
+        self._active_step_world_size = 0
         self._bytes = 0
         self._input = None
         self._key = None
+
+    @staticmethod
+    def _step_keyset_words(
+        step_key: Any,
+        step_map: dict[tuple[str, tuple[Any, ...]], tuple[weakref.ref[nn.Module], tuple[Any, ...], torch.Tensor]],
+    ) -> tuple[int, int, int, int]:
+        # Encode the step cache key and sorted (name, settings) keyset into
+        # four non-zero 30-bit words so every TP rank verifies exact keyset parity.
+        canonical_keys = [
+            [
+                name,
+                [item if isinstance(item, (bool, int, float, str, type(None))) else str(item) for item in settings],
+            ]
+            for name, settings in sorted(step_map, key=lambda item: (item[0], tuple(str(x) for x in item[1])))
+        ]
+        digest = hashlib.sha256(canonical_json([str(step_key), canonical_keys]).encode()).digest()
+        return tuple((int.from_bytes(digest[i : i + 4], "little") & 0x3FFFFFFF) or 1 for i in range(0, 16, 4))
 
     def prepare(
         self,
@@ -70,15 +98,67 @@ class ExactProjectionCache:
         device inside a step. It must change whenever ``embedding`` would.
         ``digest`` is the spelling #11790 introduced for a precomputed digest
         and stays accepted for callers that already hold one.
+
+        When tensor parallelism is enabled (``world_size > 1``), every rank
+        unconditionally participates in one step-level consensus vote so warm
+        steps with identical cached keysets can skip per-projection TP votes.
         """
         if key is None:
             key = digest
         self._input = None
         self._key = None
+        self._active_step = None
+        self._active_step_world_size = 0
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
         self._key = key if key is not None else tensor_digest(embedding)
         self._input = weakref.ref(embedding)
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        if world_size <= 1:
+            return
+        step_map = self._step_entries.get(self._key)
+        ready = bool(step_map)
+        if ready:
+            assert step_map is not None
+            try:
+                for (name, settings), (mod_ref, sig, _) in step_map.items():
+                    mod = mod_ref()
+                    cached = self._entries.get((self._key, name, settings))
+                    if (
+                        mod is None
+                        or cached is None
+                        or cached[0] != sig
+                        or self._has_forward_hooks(mod)
+                        or self._signature(mod) != sig
+                    ):
+                        ready = False
+                        break
+            except RuntimeError:
+                ready = False
+        tp_group = get_tp_group()
+        rank = getattr(tp_group, "rank_in_group", None)
+        if rank is None:
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            rank = get_tensor_model_parallel_rank()
+        vote_values = [0] * (1 + 4 * world_size)
+        if ready and step_map is not None:
+            vote_values[0] = 1
+            vote_values[1 + 4 * rank : 5 + 4 * rank] = self._step_keyset_words(self._key, step_map)
+        reduced = tp_group.all_reduce(torch.tensor(vote_values, device=embedding.device, dtype=torch.int32)).tolist()
+        ref = reduced[1:5]
+        if (
+            reduced[0] == world_size
+            and any(ref)
+            and all(reduced[1 + 4 * r : 5 + 4 * r] == ref for r in range(1, world_size))
+        ):
+            assert step_map is not None
+            # Snapshot the agreed keyset for this step; project() pops keys as
+            # they hit so repeated or unexpected keys fall back rank-consistently.
+            self._active_step = dict(step_map)
+            self._active_step_world_size = world_size
 
     @staticmethod
     def _numerical_settings(device_type: str) -> tuple[Any, ...]:
@@ -135,7 +215,19 @@ class ExactProjectionCache:
             or self._input() is not embedding
         ):
             return compute()
-        key = self._key, name, self._numerical_settings(embedding.device.type)
+        settings = self._numerical_settings(embedding.device.type)
+        key = self._key, name, settings
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        world_size = get_tensor_model_parallel_world_size()
+        active = self._active_step
+        if world_size > 1 and active is not None and self._active_step_world_size == world_size:
+            step_entry = active.pop((name, settings), None)
+            if step_entry is not None:
+                self.hits += 1
+                return step_entry[2]
+            self._active_step = None
+            self._active_step_world_size = 0
         signature: tuple[Any, ...] | None
         try:
             signature = self._signature(module)
@@ -149,15 +241,14 @@ class ExactProjectionCache:
             signature = None
         cached = self._entries.get(key)
         hit = signature is not None and cached is not None and cached[0] == signature
-        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
-
-        world_size = get_tensor_model_parallel_world_size()
         if world_size > 1:
             vote = torch.tensor([int(hit)], device=embedding.device, dtype=torch.int32)
             hit = int(get_tp_group().all_reduce(vote).item()) == world_size
         if hit:
             assert cached is not None
             self.hits += 1
+            if signature is not None:
+                self._record_step_entry(key, module, signature, cached[1])
             return cached[1]
         self.misses += 1
         value = (
@@ -165,26 +256,53 @@ class ExactProjectionCache:
         )
         if value is None:
             value = compute()
-        self._store(key, signature, value)
+        self._store(key, signature, value, module=module)
         return value
+
+    def _record_step_entry(
+        self,
+        key: tuple[Any, str, tuple[Any, ...]],
+        module: nn.Module,
+        signature: tuple[Any, ...],
+        owned_value: torch.Tensor,
+    ) -> None:
+        step_key, name, settings = key
+        step_map = self._step_entries.get(step_key)
+        if step_map is None:
+            if len(self._step_entries) >= 64:
+                return
+            step_map = {}
+            self._step_entries[step_key] = step_map
+        step_map[(name, settings)] = (weakref.ref(module), signature, owned_value)
 
     def _store(
         self,
         key: tuple[Any, str, tuple[Any, ...]],
         signature: tuple[Any, ...] | None,
         value: torch.Tensor,
+        *,
+        module: nn.Module | None = None,
     ) -> None:
         previous = self._entries.pop(key, None)
         if previous is not None:
             self._bytes -= previous[2]
+        step_key, name, settings = key
+        step_map = self._step_entries.get(step_key)
+        if step_map is not None:
+            step_map.pop((name, settings), None)
+            if not step_map:
+                self._step_entries.pop(step_key, None)
         size = value.numel() * value.element_size()
         if signature is not None and self._bytes + size <= self.max_bytes:
             # Retain a reusable subset when a long denoising schedule exceeds
             # the budget. LRU would evict every entry before the next request
             # reaches it, producing zero hits for a repeated cyclic schedule.
             # Own the cached storage even if a provider returns workspace views.
-            self._entries[key] = (signature, value.detach().clone(), size)
+            owned = value.detach().clone()
+            self._entries[key] = (signature, owned, size)
             self._bytes += size
+            if module is not None:
+                self._record_step_entry(key, module, signature, owned)
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         """Return a validated TP1 projection, or None to execute the original.
