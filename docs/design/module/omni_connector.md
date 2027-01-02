@@ -75,3 +75,47 @@ from a request disappearing from the active batch.
   continuation of the same request, not a fresh retry.
 
 Lifecycle regressions live in `tests/worker/test_full_payload_lifecycle.py`.
+
+## Opt-in RustShmConnector
+
+`RustShmConnector` is registered lazily in `OmniConnectorFactory` as an opt-in
+Linux local SHM backend (`SharedMemoryConnector` remains the default).
+
+- **Deterministic naming & topology bounds:** `resolve_connector_spec` maps
+  `sender`/`receiver` to internal `writer`/`reader` and derives `/omni_rshm_<sha256[:24]>`
+  from `(wakeup_scope, from_stage, to_stage, channel, replica_id, rank)`. Stage
+  transport supports leader rank 0 only, and KV transport requires equal TP
+  (`from_tp == to_tp`); middle stages, branched/multi-writer edges, and
+  unequal-TP KV fail closed with `ValueError`.
+- **Visibility, exclusivity, and epoch loss:** Writers create SHM strictly with
+  `O_CREAT | O_EXCL` before acquiring a live exclusive `flock` marker under a
+  `0o700` `/dev/shm` directory keyed by `wakeup_scope`. Readers publish a live
+  exclusive `flock` marker and attach lazily when starting before the writer.
+  Staged writers refuse `put()` when the peer marker is absent or dead, and
+  readers fail closed on epoch loss (requiring a fresh `wakeup_scope` on
+  restart).
+- **Structured zero-copy payloads:** Codec 4 (`_CODEC_STRUCTURED`) encodes
+  nested `OmniPayload` and structured KV dicts via a msgpack skeleton plus
+  64B-aligned raw tensor views, bypassing `OmniSerde` and
+  `KVCacheTransferData.to_bytes()`/`to_gpu_tensor()` while retaining slot pins
+  through `_ShmSliceExporter`.
+- **Opt-in L1 GPU IPC slab (`gpu_ipc=True`):** Keeps `rust-omni`/`rust-native`
+  pure-CPU by storing only bounded per-epoch CUDA IPC handles and per-slot
+  `done_mask`/poison state in SHM while `vllm_omni/platforms/cuda/ipc.py` owns
+  the writer GPU slab (`cudaMalloc` + `cudaIpcMemHandle_t`), per-slot
+  `ready_event`s, and per-reader `done_event`s. Codec 5 (`_CODEC_GPU_IPC`)
+  transfers GPU tensors via async D2D copies and stream event waits without
+  CPU staging or host sync, falls back cleanly to L2 SHM when peers are
+  CPU-only/same-PID/non-P2P or payloads exceed `gpu_slot_bytes`, and fails
+  closed when an IPC epoch is poisoned or a peer dies.
+- **Descriptor-only forwarding & abort-driven lease reclaim:** `put()` returns
+  compact descriptor metadata (`descriptor`, `pool_name`, `reader_mask`) using
+  wildcard reader `0xFFFF` for 1-to-N fan-out. `get_lease()` claims directly
+  via O(1) `claim_by_descriptor_checked(..., expected_key=...)` without falling
+  back to O(slots) key scans, failing closed on mismatched keys, stale
+  generations, or tampered pool IDs while preserving slot claims on mismatch.
+  `OrchestratorBase` lazily attaches a pure-CPU `RustLeaseTracker` when Rust
+  descriptors flow across stages, immediately cancelling pending (never
+  claimed) L2 SHM and L1 GPU IPC slots via O(1) `cancel_slot()` before awaiting
+  downstream abort RPCs, auto-cancelling late-arrival descriptors for aborted
+  requests via bounded tombstones, and cleaning up completed requests.

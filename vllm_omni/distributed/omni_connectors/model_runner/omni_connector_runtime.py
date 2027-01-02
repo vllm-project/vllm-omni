@@ -512,12 +512,23 @@ class _OmniConnectorRuntimeMixin:
 
         stage_id = int(getattr(model_config, "stage_id", extra.get("stage_id", 0)))
         role = extra.get("role")
+        local_rank = get_local_tp_rank()
+        replica_id = get_omni_replica_id()
+        if name == "RustShmConnector" and local_rank != 0:
+            resolve_connector_spec(
+                ConnectorSpec(name=name, extra=extra),
+                stage_id=stage_id,
+                role=str(role) if role is not None else None,
+                local_rank=0,
+                replica_id=replica_id,
+            )
+            return None
         spec = resolve_connector_spec(
             ConnectorSpec(name=name, extra=extra),
             stage_id=stage_id,
             role=str(role) if role is not None else None,
-            local_rank=get_local_tp_rank(),
-            replica_id=get_omni_replica_id(),
+            local_rank=local_rank,
+            replica_id=replica_id,
         )
         try:
             return OmniConnectorFactory.create_connector(spec)

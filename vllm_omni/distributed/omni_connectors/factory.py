@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
 from collections.abc import Callable
@@ -127,6 +127,17 @@ def _create_mori_transfer_engine_connector(config: dict[str, Any]) -> OmniConnec
     return MoriTransferEngineConnector(config)
 
 
+def _create_rust_shm_connector(config: dict[str, Any]) -> OmniConnectorBase:
+    try:
+        from .connectors.rust_shm_connector import RustShmConnector
+    except ImportError:
+        import sys
+
+        sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+        from omni_connectors.connectors.rust_shm_connector import RustShmConnector
+    return RustShmConnector(config)
+
+
 def _create_nixl_connector(config: dict[str, Any]) -> OmniConnectorBase:
     try:
         from .connectors.nixl_connector import NixlConnector
@@ -142,6 +153,7 @@ def _create_nixl_connector(config: dict[str, Any]) -> OmniConnectorBase:
 OmniConnectorFactory.register_connector("MooncakeStoreConnector", _create_mooncake_store_connector)
 OmniConnectorFactory.register_connector("MooncakeTransferEngineConnector", _create_mooncake_transfer_engine_connector)
 OmniConnectorFactory.register_connector("SharedMemoryConnector", _create_shm_connector)
+OmniConnectorFactory.register_connector("RustShmConnector", _create_rust_shm_connector)
 OmniConnectorFactory.register_connector("YuanrongConnector", _create_yuanrong_connector)
 OmniConnectorFactory.register_connector("YuanrongTransferEngineConnector", _create_yuanrong_transfer_engine_connector)
 OmniConnectorFactory.register_connector("MoriTransferEngineConnector", _create_mori_transfer_engine_connector)
