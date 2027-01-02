@@ -795,27 +795,28 @@ class OpenAIFullDuplexConnection:
                 id=item_id,
                 content=[{"type": "input_audio", "audio": audio}],
             )
-            try:
-                s.insert_item(item)
-            except HistoryLimitError as exc:
+            async with self._announcement_lock:
+                try:
+                    s.insert_item(item)
+                except HistoryLimitError as exc:
+                    s.input_audio_buffer.clear()
+                    await self._send_error(str(exc), "invalid_request_error", event_id=event_id)
+                    return None
                 s.input_audio_buffer.clear()
-                await self._send_error(str(exc), "invalid_request_error", event_id=event_id)
-                return None
-            s.input_audio_buffer.clear()
-            await self._flush_unannounced_conversation_items()
-            idx = self.session.find_item_index(item.id)
-            previous_item_id = self.session.items[idx - 1].id if idx else None
-            await self._send_event(
-                types.InputAudioBufferCommittedEvent(
-                    event_id=_gen_id("evt"),
-                    type="input_audio_buffer.committed",
-                    item_id=item.id,
-                    previous_item_id=previous_item_id,
+                await self._flush_unannounced_conversation_items_locked()
+                idx = self.session.find_item_index(item.id)
+                previous_item_id = self.session.items[idx - 1].id if idx else None
+                await self._send_event(
+                    types.InputAudioBufferCommittedEvent(
+                        event_id=_gen_id("evt"),
+                        type="input_audio_buffer.committed",
+                        item_id=item.id,
+                        previous_item_id=previous_item_id,
+                    )
                 )
-            )
-            # Do not echo the client's potentially large audio payload.
-            wire_item = item.model_copy(update={"content": []})
-            await self._send_conversation_item_added_and_done(wire_item, previous_item_id)
+                # Do not echo the client's potentially large audio payload.
+                wire_item = item.model_copy(update={"content": []})
+                await self._send_conversation_item_added_and_done(wire_item, previous_item_id)
             return item
         finally:
             self._reset_turn_detection()
@@ -2788,15 +2789,18 @@ class OpenAIFullDuplexConnection:
 
     async def _flush_unannounced_conversation_items(self) -> None:
         async with self._announcement_lock:
-            while self._unannounced_item_ids:
-                item_id = next(iter(self._unannounced_item_ids))
-                idx = self.session.find_item_index(item_id)
-                if idx is None:
-                    self._unannounced_item_ids.discard(item_id)
-                    continue
-                previous_item_id = self.session.items[idx - 1].id if idx > 0 else None
-                if not await self._send_unannounced_item_added(item_id, self.session.items[idx], previous_item_id):
-                    return
+            await self._flush_unannounced_conversation_items_locked()
+
+    async def _flush_unannounced_conversation_items_locked(self) -> None:
+        while self._unannounced_item_ids:
+            item_id = next(iter(self._unannounced_item_ids))
+            idx = self.session.find_item_index(item_id)
+            if idx is None:
+                self._unannounced_item_ids.discard(item_id)
+                continue
+            previous_item_id = self.session.items[idx - 1].id if idx > 0 else None
+            if not await self._send_unannounced_item_added(item_id, self.session.items[idx], previous_item_id):
+                return
 
     async def _send_conversation_item_event(self, event_type: str, item: Any, previous_item_id: str | None) -> bool:
         try:

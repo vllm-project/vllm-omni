@@ -1935,6 +1935,116 @@ async def test_failed_response_retires_announced_placeholder(monkeypatch) -> Non
     assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["failed"]
 
 
+@pytest.mark.asyncio
+async def test_failed_response_keeps_predecessor_valid_through_audio_item_announcement(monkeypatch) -> None:
+    committed_started = asyncio.Event()
+    release_committed = asyncio.Event()
+
+    class _SuspendedCommittedSocket(_FakeWebSocket):
+        async def send_text(self, message: str) -> None:
+            event = json.loads(message)
+            if event["type"] == "input_audio_buffer.committed":
+                await super().send_text(message)
+                committed_started.set()
+                await release_committed.wait()
+                return
+            await super().send_text(message)
+
+    websocket = _SuspendedCommittedSocket()
+    connection = _make_run_connection(websocket)
+    monkeypatch.setattr(connection, "_build_response_parser", _stub_parser(_StubResponseParser()))
+
+    generate_started = asyncio.Event()
+    release_generate = asyncio.Event()
+
+    async def generate(**kwargs):
+        generate_started.set()
+        await release_generate.wait()
+        raise RuntimeError("engine failed")
+        yield  # pragma: no cover
+
+    connection.engine.generate = generate
+    response = _ResolvedResponse(
+        input=[],
+        instructions=None,
+        modalities=["text"],
+        max_output_tokens="inf",
+        tools=None,
+        tool_choice="none",
+        metadata=None,
+    )
+    active = ActiveResponse(response_id="resp_test", request_id="req_test")
+    connection.session.active_response = active
+    response_task = asyncio.create_task(
+        connection._run_response(active.response_id, response, {"prompt_token_ids": [7]})
+    )
+    await asyncio.wait_for(generate_started.wait(), timeout=5.0)
+    item_id = active.item_id
+    assert item_id is not None
+
+    connection.session.input_audio_buffer.extend(b"\x00\x00")
+    commit_task = asyncio.create_task(connection._commit_audio_buffer())
+    committed_item = None
+    try:
+        await asyncio.wait_for(committed_started.wait(), timeout=5.0)
+        release_generate.set()
+        for _ in range(100):
+            if item_id not in connection.session.item_in_progress:
+                break
+            await asyncio.sleep(0)
+        else:
+            raise AssertionError("failed response did not start retiring the placeholder")
+        for _ in range(5):
+            await asyncio.sleep(0)
+        release_committed.set()
+        committed_item = await asyncio.wait_for(commit_task, timeout=5.0)
+        await asyncio.wait_for(response_task, timeout=5.0)
+    finally:
+        release_committed.set()
+        release_generate.set()
+        for task in (commit_task, response_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(commit_task, response_task, return_exceptions=True)
+
+    assert committed_item is not None
+    events = _websocket_events(websocket)
+    placed: set[str] = set()
+    for event in events:
+        if event["type"] == "conversation.item.added":
+            previous_item_id = event["previous_item_id"]
+            assert previous_item_id is None or previous_item_id in placed
+            placed.add(event["item"]["id"])
+        elif event["type"] == "conversation.item.deleted":
+            placed.discard(event["item_id"])
+
+    committed_index = next(
+        index for index, event in enumerate(events) if event["type"] == "input_audio_buffer.committed"
+    )
+    assert events[committed_index]["previous_item_id"] == item_id
+    assert events[committed_index]["item_id"] == committed_item.id
+    added_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.added" and event["item"]["id"] == committed_item.id
+    )
+    done_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.done" and event["item"]["id"] == committed_item.id
+    )
+    deleted_index = next(
+        index
+        for index, event in enumerate(events)
+        if event["type"] == "conversation.item.deleted" and event["item_id"] == item_id
+    )
+    assert committed_index < added_index < done_index < deleted_index
+    assert events[added_index]["previous_item_id"] == item_id
+    assert events[done_index]["previous_item_id"] == item_id
+    assert connection.session.find_item(item_id) is None
+    assert [event["response"]["status"] for event in events if event["type"] == "response.done"] == ["failed"]
+
+
 async def _cancel_during_suspended_announcement(
     monkeypatch,
     *,
