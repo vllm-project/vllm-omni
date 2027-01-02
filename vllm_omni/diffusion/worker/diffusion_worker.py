@@ -458,6 +458,11 @@ def _flashinfer_tune_signature(request: Any) -> str:
 
 
 def _get_mem_allocator_instance() -> Any:
+    if current_omni_platform.device_type == "npu":
+        from vllm_ascend.device_allocator.camem import CaMemAllocator
+
+        return CaMemAllocator.get_instance()
+
     from vllm.device_allocator import get_mem_allocator_instance
 
     return get_mem_allocator_instance()

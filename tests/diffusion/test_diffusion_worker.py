@@ -10,6 +10,8 @@ This module tests the DiffusionWorker implementation:
 - shutdown: Releasing collective resources before process groups
 """
 
+import sys
+import types
 from types import SimpleNamespace
 
 import pytest
@@ -58,6 +60,47 @@ def mock_gpu_worker(mocker: MockerFixture):
     worker.device = torch.device("cpu")
     worker._sleep_saved_buffers = {}
     return worker
+
+
+def test_npu_pool_uses_camem_allocator(mocker: MockerFixture, mock_gpu_worker):
+    mocker.patch(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.device_type",
+        "npu",
+    )
+    mock_gpu_worker.od_config.enable_sleep_mode = True
+    mock_gpu_worker._owns_sleep_pool = False
+    allocator = mocker.Mock()
+    allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
+    camem = types.ModuleType("vllm_ascend.device_allocator.camem")
+    setattr(camem, "CaMemAllocator", types.SimpleNamespace(get_instance=lambda: allocator))
+    mocker.patch.dict(sys.modules, {"vllm_ascend.device_allocator.camem": camem})
+
+    with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
+        pass
+
+    allocator.get_current_usage.assert_called_once_with()
+    allocator.use_memory_pool.assert_called_once_with(tag="weights")
+
+
+@pytest.mark.parametrize("device_type", ["cuda", "xpu"])
+def test_non_npu_pool_uses_generic_allocator(mocker: MockerFixture, mock_gpu_worker, device_type: str):
+    mocker.patch(
+        "vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.device_type",
+        device_type,
+    )
+    mock_gpu_worker.od_config.enable_sleep_mode = True
+    mock_gpu_worker._owns_sleep_pool = False
+    allocator = mocker.Mock()
+    allocator.get_current_usage.return_value = 0
+    allocator.use_memory_pool = mocker.MagicMock()
+    mocker.patch("vllm.device_allocator.get_mem_allocator_instance", return_value=allocator)
+
+    with mock_gpu_worker._maybe_get_memory_pool_context("weights"):
+        pass
+
+    allocator.get_current_usage.assert_called_once_with()
+    allocator.use_memory_pool.assert_called_once_with(tag="weights")
 
 
 class TestDiffusionWorkerSleep:
