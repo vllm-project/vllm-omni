@@ -202,7 +202,9 @@ branch is interchangeable. Disabling prefix caching skips cache-identity hashing
 `kv_transfer_config` raises a configuration error.
 Combining it with `enable_sleep_mode: true` is also rejected: sleep discards KV
 pages without invalidating the Scheduler's prefix-cache index. Disable either
-prefix caching or sleep mode.
+prefix caching or sleep mode. A diffusion `weight_transfer_config` is also
+rejected: a weight update does not invalidate the prefix-cache index, and the
+cache identity does not include the weights.
 
 The current scope is local DiT reuse, not AR-imported KV or missing-page-only
 cross-stage transfer. Prefix-hit accuracy has been exercised with TP4/SP1 and

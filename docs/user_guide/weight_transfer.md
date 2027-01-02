@@ -226,7 +226,7 @@ pytest tests/diffusion/lora/test_merged_lora_graph.py -m core_model
 
 - Pause generation while updating weights. Resume only after every selected stage finishes successfully.
 - Send complete weights for each updated layer, including all fused parameter shards. Untouched layers may be omitted.
-- Diffusion quantization, HSDP, inference weight offloading, and diffusion cache acceleration are not supported with this reload path yet.
+- Diffusion quantization, HSDP, inference weight offloading, diffusion cache acceleration, and diffusion KV prefix caching (`enable_prefix_caching`) are not supported with this reload path yet.
 - IPC requires same-node CUDA IPC access and a compatible trainer/receiver GPU topology. HTTP control does not remove that requirement.
 - Diffusion NCCL and sparse updates require separate validation; the Qwen-Image RL tests cover IPC.
 

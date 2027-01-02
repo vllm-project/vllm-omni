@@ -66,10 +66,11 @@ To enable another pipeline, validate these contracts before opting in:
 - Verify repeated updates, chunk boundaries, original storage/device retention,
   and untouched parameters/buffers with real model execution.
 
-Quantized pipelines, inference weight offloading, HSDP, and diffusion cache
-acceleration are currently rejected with weight transfer. Supporting those
-combinations requires additional validation and model integration. A capability
-flag alone does not establish support for every DiT model or backend.
+Quantized pipelines, inference weight offloading, HSDP, diffusion cache
+acceleration, and diffusion KV prefix caching are currently rejected with
+weight transfer. Supporting those combinations requires additional validation
+and model integration. A capability flag alone does not establish support for
+every DiT model or backend.
 
 ## Lifecycle and ownership
 
