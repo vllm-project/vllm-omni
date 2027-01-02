@@ -139,6 +139,17 @@ H.264 frames at 24 fps, or about 1.04 seconds of video.
 These runs cover short offline generation. Longer clips and real-time
 interaction require separate validation.
 
+## Avatar Mini text encoder offload
+
+On a single NPU, set `model_config["experimental_avatar_text_encoder_offload"] = True`
+to keep a pinned CPU copy of the T5Gemma encoder (about 17 GiB of host memory).
+Leave `text_encoder_device` unset or select the local NPU. Encoding still runs
+on the NPU. The pipeline releases the device weights after encoding and
+prefetches them during the final window for the next request. Allow room for
+the encoder alongside the final refiner and VAE. Weights can remain on the
+device between requests. The option defaults to false and leaves caption KV
+handling unchanged.
+
 ## Avatar Mini VAE on Ascend A2
 
 For Vidu S3 Avatar Mini, set `model_config.enable_vae_fast_path` to

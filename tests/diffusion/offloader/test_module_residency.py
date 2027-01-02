@@ -169,6 +169,31 @@ def test_module_group_preserves_parameter_and_buffer_storage_aliases(patched_run
     retention.release_if_needed.assert_called_once_with(force=False)
 
 
+def test_prefetch_waits_only_at_load_and_can_be_discarded(patched_runtime, mocker):
+    stream = _DummyStream()
+    mocker.patch.object(residency_module.current_omni_platform, "current_stream", return_value=stream)
+    wait = mocker.spy(stream, "wait_event")
+    module = nn.Linear(2, 2)
+    stager = PinnedModuleStager(module, torch.device("cpu"), pin_memory=False)
+    master = module.weight.data_ptr()
+    stager.prefetch()
+    stager.prefetch()
+    assert not stager.loaded
+    assert module.weight.data_ptr() == master
+    assert stager._ready_event.record_count == 1
+    wait.assert_not_called()
+    stager.load()
+    stager.load()
+    wait.assert_called_once_with(stager._ready_event)
+    assert stager.loaded
+    stager.offload()
+    stager.prefetch()
+    stager.offload()
+    assert not stager.loaded and not stager._device_storages
+    assert module.weight.data_ptr() == master
+    assert stager._ready_event.record_count == 2
+
+
 def test_staging_transitions_are_idempotent_and_reuse_one_event(patched_runtime, mocker):
     module = nn.Linear(2, 2)
     retention = mocker.Mock(spec=BoundedAllocatorCache)

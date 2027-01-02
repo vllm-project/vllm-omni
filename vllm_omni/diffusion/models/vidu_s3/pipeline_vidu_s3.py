@@ -78,6 +78,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
     SupportImageInput,
 )
+from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
@@ -287,6 +288,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             tensor_parallel_size=1; defaults to rank 0's device. "cpu", or a GPU
             that no rank uses, keeps it off the video GPUs. With TP every rank
             keeps its shard on its own device, so the option is rejected.
+        experimental_avatar_text_encoder_offload (bool):
+            Stage the Avatar Mini encoder from pinned CPU memory on a single
+            NPU and prefetch it during the final window (default: False).
         dac_device (str | torch.device):
             Optional explicit device for Avatar's DAC audio encoder (e.g.
             ``"cpu"``, ``"cuda:0"``, ``"npu:0"``). Defaults to ``None`` (auto:
@@ -376,6 +380,17 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             raise ValueError("text_encoder_device requires tensor_parallel_size=1")
         self.device = get_local_device()
         self.text_encoder_device = torch.device(cfg.get("text_encoder_device") or self.device)
+        self.avatar_text_encoder_offload = cfg.get("experimental_avatar_text_encoder_offload", False)
+        if not isinstance(self.avatar_text_encoder_offload, bool):
+            raise ValueError("experimental_avatar_text_encoder_offload must be a boolean")
+        if self.avatar_text_encoder_offload and (
+            variant_str != "avatar-mini"
+            or od_config.parallel_config.world_size != 1
+            or self.device.type != "npu"
+            or not same_device(self.text_encoder_device, self.device)
+        ):
+            raise ValueError("experimental_avatar_text_encoder_offload requires avatar-mini on a single local NPU")
+        self._text_encoder_stager: PinnedModuleStager | None = None
         self.revision = od_config.revision
         quant_config = od_config.quantization_config
         if isinstance(quant_config, ComponentQuantizationConfig):
@@ -643,13 +658,22 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             # T5Gemma ships an encoder/decoder pair; only the encoder sub-config
             # describes the stack we build.
             te_config = AutoConfig.from_pretrained(te_path).encoder
-            self.text_encoder = (
-                T5GemmaEncoderModelTP(te_config)
-                .to(device=self.text_encoder_device, dtype=torch.bfloat16)
-                .eval()
-                .requires_grad_(False)
-            )
+            target = torch.device("cpu") if self.avatar_text_encoder_offload else self.text_encoder_device
+            with torch.device("cpu") if self.avatar_text_encoder_offload else nullcontext():
+                self.text_encoder = (
+                    T5GemmaEncoderModelTP(te_config)
+                    .to(device=target, dtype=torch.bfloat16)
+                    .eval()
+                    .requires_grad_(False)
+                )
             load_t5gemma_weights(self.text_encoder, te_path)
+            if self.avatar_text_encoder_offload:
+                self._text_encoder_stager = PinnedModuleStager(
+                    self.text_encoder,
+                    self.device,
+                    cache_retention=BoundedAllocatorCache(self.device, max_cached_fraction=0.5),
+                )
+                self._text_encoder_stager.load()
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
@@ -949,12 +973,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
     def _encode_text(self, prompts: list[str], group) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if self.text_encoder_sharded:
             return encode_prompts(self.tokenizer, self.text_encoder, prompts)
-        return run_on_rank_zero(
-            group,
-            lambda: self.conditioning.get(
-                "text", lambda: tuple(prompts), lambda: encode_prompts(self.tokenizer, self.text_encoder, prompts)
-            ),
-        )
+
+        stager = self._text_encoder_stager
+
+        def encode() -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+            if stager is not None:
+                stager.load()
+            return encode_prompts(self.tokenizer, self.text_encoder, prompts)
+
+        try:
+            return run_on_rank_zero(group, lambda: self.conditioning.get("text", lambda: tuple(prompts), encode))
+        finally:
+            if stager is not None:
+                stager.offload()
 
     def encode_prompt(self, prompt: str, **_kwargs) -> tuple[torch.Tensor, torch.Tensor]:
         embeds, masks = self._encode_text([prompt], get_world_group())
@@ -1255,6 +1286,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 latent_start=rollout.latent_start,
                 seed=rollout.seed,
             )
+        if last and self._text_encoder_stager is not None:
+            self._text_encoder_stager.prefetch()
         frames = self.vae.decode_chunk(self.refiner.infer(request))
         if not last:
             rollout.reference = self.vae.encode(frames[:, :, -1:], image=True)
