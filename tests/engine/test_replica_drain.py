@@ -17,7 +17,7 @@ from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
 from vllm_omni.engine.messages import ReplicaDrainMessage, ReplicaDrainResultMessage, ReplicaDrainStatus
 from vllm_omni.engine.rpc_result_router import CorrelatedRpcClient
-from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.errors import OmniClientError
 from vllm_omni.experimental.ar_diffusion.tick_protocol import AR_DIFFUSION_TICK_KEY
 
@@ -79,7 +79,6 @@ def test_drain_moves_new_requests_and_keeps_assigned_ones(distributed):
     assert {_route(pool, f"new{i}") for i in range(4)} == {0}
     assert pool.preselect_replica_id("preselected") == 0
     assert _route(pool, running) == 1
-    # A CFG companion must run beside its parent, even if it arrives after the drain.
     assert _route(pool, "companion", affinity_request_id=running) == 1
 
     pool.set_replica_draining(1, False)
@@ -102,7 +101,6 @@ def test_replica_is_safe_to_remove_only_once_its_work_is_released(distributed):
     assert not _status(pool, 1).safe_to_remove
     pool.release_session("session")
     assert _status(pool, 1).safe_to_remove
-    # An idle replica that still takes new requests is not safe to remove.
     assert not _status(pool, 0).safe_to_remove
 
 
@@ -133,6 +131,10 @@ def test_multimodal_preflight_rejects_a_draining_replica():
     with pytest.raises(OmniClientError, match="is draining"):
         pool.validate_requested_replica(1)
 
+    diffusion = _pool(stage_type="diffusion")
+    diffusion.set_replica_draining(1, True)
+    diffusion.validate_requested_replica(1)
+
 
 @pytest.mark.parametrize("distributed", [False, True])
 def test_last_accepting_replica_cannot_be_drained(distributed):
@@ -144,6 +146,18 @@ def test_last_accepting_replica_cannot_be_drained(distributed):
         pool.set_replica_draining(1, True)
     assert error.value.status_code == 409
     assert not _status(pool, 1).draining
+
+
+def test_new_work_fails_at_once_when_only_draining_replicas_are_up():
+    """Waiting would block the queue that carries the undrain."""
+    pool = _pool(distributed=True)
+    pool.bind_requested_replica("running", 1)
+    pool.set_replica_draining(1, True)
+    pool._hub.replicas[0].status = ReplicaStatus.DOWN
+
+    with pytest.raises(StageUnavailableError, match="is draining"):
+        _route(pool, "new")
+    assert _route(pool, "running") == 1
 
 
 def test_a_down_peer_does_not_count_as_accepting():
@@ -172,6 +186,9 @@ def test_code2wav_placement_policies_skip_a_draining_replica():
     by_reference = _pool(stage_id=2, replicas=3, replica_routing_policy="reference")
     ref = torch.ones(4)
     previous = by_reference.select_reference_replica("first", ref)
+    while len(by_reference._used_reference_replicas) < 3:
+        by_reference.select_reference_replica("warmup", torch.rand(4))
+    assert by_reference.select_reference_replica("repeat", ref) == previous
     adaptive.set_replica_draining(0, True)
     by_reference.set_replica_draining(previous, True)
 

@@ -198,8 +198,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         await self.session_manager.shutdown()
 
     def _check_replica_drain_supported(self) -> None:
-        # Between turns a session holds its replicas through replica_placement or a
-        # Stage-0 window, which the stage pools' request and session ledgers omit.
+        """Refuse: between turns, sessions hold replicas outside the stage pools' ledgers."""
         raise OmniClientError("replica draining is not supported on duplex deployments", status_code=409)
 
     def _session_route(self, stage_id: int, req_state: OrchestratorRequestState) -> int | None:

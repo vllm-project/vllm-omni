@@ -27,10 +27,12 @@ was started with `--api-key`, send the key as usual.
     ```
 
 3. Repeat step 1 until the replica reports `"safe_to_remove": true`, then stop
-   its worker. Set your own time limit: draining never aborts a request.
+   its worker. Set your own time limit: draining never aborts a request. If
+   clients use `POST /v1/run`, see [Limits](#limits) first.
 
 To keep the replica instead, send the same body to
-`POST /v1/omni/replicas/undrain`. It takes new requests again at once.
+`POST /v1/omni/replicas/undrain`. A drain or undrain that fails with HTTP 503
+may still take effect later, so read the status before you act on it.
 
 Each route returns the replica's status:
 
@@ -47,7 +49,7 @@ Each route returns the replica's status:
 
 | Field | Meaning |
 | ----- | ------- |
-| `in_flight_requests` | Requests assigned to the replica. One counts until the whole pipeline finishes it, because a later stage may still read this replica's output. |
+| `in_flight_requests` | Requests assigned to the replica. One counts until the whole pipeline finishes it, because a later stage may still read this replica's output. A `POST /v1/run` request counts until its own call returns. |
 | `bound_sessions` | Diffusion sessions whose history is on the replica. |
 | `safe_to_remove` | The replica is draining and both counts are zero. |
 
@@ -61,7 +63,12 @@ with HTTP 409.
 
 ## Limits
 
+- `safe_to_remove` doesn't cover the time between two `POST /v1/run` calls of one
+  chain. The head keeps no record of a stage result that it has returned to the
+  caller, but the next stage may still fetch KV from the replica that produced
+  it. Let such chains finish before you stop the worker.
 - The last replica of a stage that takes new requests can't be drained (HTTP 409).
+  If that replica goes down later, new requests fail until you undrain another one.
 - A diffusion session stays bound until the replica is removed or the binding is
   evicted, even after the client closes the session. A replica that has served
   sessions may therefore never report `safe_to_remove`. If you know its sessions

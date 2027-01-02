@@ -2574,6 +2574,63 @@ async def test_draining_replica_finishes_its_request_before_it_is_safe_to_remove
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("run_call", [False, True])
+async def test_draining_replica_accepts_a_pinned_continuation_of_its_session(orchestrator_factory, run_call) -> None:
+    stage_id = int(run_call)
+    replicas = [FakeStageClient(stage_type="diffusion", final_output=True) for _ in range(2)]
+    pools = [StagePool(stage_id, replicas)]
+    if run_call:
+        pools.insert(0, StagePool(0, FakeStageClient(), output_processor=FakeOutputProcessor()))
+    fixture = orchestrator_factory([], stage_pools=pools)
+    pools[-1].bind_session_replica("held", 1)
+    pools[-1].set_replica_draining(1, True)
+    params = [_sampling_params()] * stage_id + [OmniDiffusionSamplingParams(extra_args={"session_id": "held"})]
+    prompt = {"prompt": "continue"}
+    if run_call:
+        message = NextStageInputMessage(
+            request_id="next",
+            source_stage_id=0,
+            receiver_stage_id=1,
+            requests=[prompt],
+            submit_kwargs=None,
+            stage_output=None,
+            prompt=prompt,
+            sampling_params_list=params,
+            requested_replica_id=1,
+        )
+    else:
+        message = StageSubmissionMessage(
+            type="add_request",
+            request_id="next",
+            prompt=prompt,
+            original_prompt=prompt,
+            output_prompt_text=None,
+            sampling_params_list=params,
+            final_stage_id=0,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+            requested_replica_id=1,
+        )
+
+    try:
+        fixture.request_sync_q.put_nowait(message)
+        await _wait_for(lambda: len(replicas[1].add_request_calls) == 1)
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
+async def test_drain_of_an_unknown_stage_is_not_found(orchestrator_factory) -> None:
+    fixture = orchestrator_factory([FakeStageClient(final_output=True)])
+    try:
+        fixture.request_sync_q.put_nowait(ReplicaDrainMessage(rpc_id="drain", stage_id=1, replica_id=0, draining=True))
+        assert (await _get_rpc_message(fixture)).status_code == 404
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
 async def test_multi_replica_round_robin_distribution(orchestrator_factory) -> None:
     """Two replicas at stage-0, single replica at stage-1.
 
@@ -3490,10 +3547,14 @@ async def test_handle_streaming_update_unknown_request_is_dropped() -> None:
     class RecordingPool:
         def __init__(self) -> None:
             self.calls: list[tuple[str, Any]] = []
+            self.released: list[str] = []
 
         async def submit_update(self, request_id, req_state, request, *, prompt_text=None) -> int:
             self.calls.append((request_id, prompt_text))
             return 0
+
+        def release_bindings(self, request_ids: list[str]) -> None:
+            self.released.extend(request_ids)
 
     pool = RecordingPool()
     orchestrator = object.__new__(Orchestrator)
@@ -3523,6 +3584,7 @@ async def test_handle_streaming_update_unknown_request_is_dropped() -> None:
     )
 
     assert pool.calls == []
+    assert pool.released == ["req-unknown"]
     assert add_request_calls == []
     assert "req-unknown" not in orchestrator.request_states
 

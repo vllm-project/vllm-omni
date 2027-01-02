@@ -141,7 +141,9 @@ work, and a replica that attaches to the slot starts undrained.
 A replica is safe to remove once no request or session in the pool's ledgers
 routes to it. The orchestrator releases a request's bindings in every stage at
 once, when the pipeline is done, so a sender stays busy while a later stage may
-still read its output. Duplex sessions also hold replicas in
+still read its output. A `/v1/run` request is the exception: its bindings end
+with its call, although the returned input can name the replica as a KV sender.
+Duplex sessions also hold replicas in
 `DuplexReplicaPlacement` and Stage-0 windows, so `DuplexOrchestrator` refuses
 the operation. `tests/engine/test_replica_drain.py` covers these rules. See
 [Draining a Stage Replica](../../features/replica_draining.md) for the HTTP API.

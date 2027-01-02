@@ -4874,6 +4874,7 @@ class Orchestrator(OrchestratorBase):
                 "[Orchestrator] streaming_update for unknown req=%s; dropping (request finished or aborted)",
                 request_id,
             )
+            self._release_request_bindings([request_id])
             return
 
         stage_id = req_state.entry_stage_id

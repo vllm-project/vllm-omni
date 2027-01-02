@@ -378,8 +378,6 @@ class StagePool:
         # pre-admission request as a running request whose replica disappeared.
         self._requested_replica_ids: dict[str, int] = {}
         self._unavailable_replicas: set[int] = set()
-        # Live replicas that take no new work. They stay available, so polling,
-        # aborts and the requests and sessions already routed there carry on.
         self._draining_replicas: set[int] = set()
         # Invoked whenever the replica set changes, so the event-driven loop can
         # re-bind its readers without waiting for a tick. Must be thread-safe.
@@ -617,7 +615,9 @@ class StagePool:
         In distributed mode: consults the hub for UP replicas, runs the load
         balancer, and records affinity so future picks for the same
         ``request_id`` return the same replica. Bounded wait up to
-        ``DISPATCH_WAIT_TIMEOUT_S`` when no UP replica is currently usable.
+        ``DISPATCH_WAIT_TIMEOUT_S`` when no UP replica is currently usable. Fails
+        at once when the UP replicas are all draining: this wait holds up the
+        orchestrator's request queue, and with it the undrain that would end it.
 
         In non-distributed (legacy) mode: delegates to
         :meth:`select_replica_id`.
@@ -666,6 +666,9 @@ class StagePool:
                 if session_id is not None:
                     self._bind_session(session_id, replica_id)
                 return replica_id
+
+            if self._collect_serviceable_replicas(include_draining=True):
+                raise StageUnavailableError(f"every UP replica of stage {self.stage_id} is draining")
 
             now = _time.monotonic()
             if now >= deadline:
@@ -750,7 +753,7 @@ class StagePool:
             return self._sync_session_route(request_id, replica_id)
         return replica_id
 
-    def _collect_serviceable_replicas(self) -> list[tuple[ReplicaInfo, int]]:
+    def _collect_serviceable_replicas(self, *, include_draining: bool = False) -> list[tuple[ReplicaInfo, int]]:
         """Return ``(ReplicaInfo, replica_id)`` for UP, attached replicas that take new work."""
         if self._hub is None:
             return []
@@ -762,7 +765,9 @@ class StagePool:
             replica_id = self._addr_to_replica_id.get(rep.input_addr)
             if replica_id is None:
                 continue  # Hub knows about it but head-side client not attached yet.
-            if self.clients[replica_id] is None or replica_id in self._draining_replicas:
+            if self.clients[replica_id] is None:
+                continue
+            if replica_id in self._draining_replicas and not include_draining:
                 continue
             out.append((rep, replica_id))
         return out
@@ -865,13 +870,13 @@ class StagePool:
         Admission must validate again because membership can change after this
         method returns. This helper exists for frontend multimodal preprocessing,
         where rejecting an already-invalid route before processing avoids
-        populating sender-cache entries that no replica will consume. The
+        populating sender-cache entries that no replica will consume. Diffusion
+        stages have no such cache, so admission alone checks them for draining,
+        where the session that the request continues is known. The
         frontend intentionally calls it only for prompts with multimodal data;
         text-only explicit routes remain validated solely at admission.
         """
         self._validate_requested_replica(replica_id)
-        # Diffusion stages have no sender cache to protect, and only admission
-        # knows whether the request continues a session held by this replica.
         if self.stage_type != "diffusion":
             self._reject_new_work_if_draining(replica_id)
 
@@ -1076,8 +1081,6 @@ class StagePool:
     def available_replica_ids(self) -> list[int]:
         return [replica_id for replica_id in range(self.num_replicas) if self.is_replica_available(replica_id)]
 
-    # ---- Draining ----
-
     def _accepting_replica_ids(self) -> list[int]:
         """Replicas that new work may be assigned to."""
         if self.is_distributed:
@@ -1090,7 +1093,6 @@ class StagePool:
         try:
             session_id = session_id_of(params)
         except ValueError:
-            # Malformed session fields cannot name a session held here.
             return False
         return session_id is not None and self._session_bindings.get(session_id) == replica_id
 
@@ -1130,10 +1132,9 @@ class StagePool:
         """Report the work still routed to each attached replica.
 
         A request counts until the whole pipeline is done with it, because a
-        later stage may still read what this replica produced.
+        later stage may still read what this replica produced. The ledgers are
+        copied because stage-0 preprocessing binds from the caller's thread.
         """
-        # Stage-0 preprocessing binds requests from the caller's thread: copy
-        # each ledger before walking it.
         routes = {
             **self._requested_replica_ids.copy(),
             **{req: self._addr_to_replica_id.get(addr) for req, addr in self._affinity.copy().items()},
@@ -1372,7 +1373,6 @@ class StagePool:
                 chosen = parent
 
         if chosen is None:
-            # Only live, available replicas that are not draining take new work.
             live = self._accepting_replica_ids()
             if not live:
                 raise StageUnavailableError(f"stage {self.stage_id} has no live replicas")
