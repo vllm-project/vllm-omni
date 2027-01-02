@@ -56,7 +56,7 @@ def test_async_engine_consumes_disable_log_stats_before_resolution(monkeypatch: 
         "vllm_omni.engine.omni_engine_base.load_and_resolve_stage_configs",
         fake_resolve,
     )
-    engine = SimpleNamespace(_apply_strategy_lb_policy=lambda *args, **kwargs: None, _verified_snapshot=None)
+    engine = SimpleNamespace(_apply_strategy_lb_policy=lambda *args, **kwargs: None)
 
     config_path, stage_configs = AsyncOmniEngine._resolve_stage_configs(
         engine,

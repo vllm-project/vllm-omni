@@ -1734,6 +1734,17 @@ class TestDeployConfigLoading:
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [1, 6561]
         assert "codec_sampling_params" not in stages[1].yaml_engine_args
 
+    @pytest.mark.parametrize("paging", [None, False, True], ids=["bundled", "disabled", "enabled"])
+    def test_minicpmo_npu_whisper_paging(self, paging):
+        deploy = load_deploy_config(Path(get_deploy_config_path("minicpmo_4_5.yaml")))
+        if paging is not None:
+            thinker = next(s for s in deploy.platforms["npu"]["stages"] if s["stage_id"] == 0)
+            thinker["enable_whisper_paged_kv"] = paging
+        deploy = _apply_platform_overrides(deploy, platform="npu")
+        stages = merge_pipeline_deploy(resolve_pipeline_config("minicpmo_4_5"), deploy)
+        assert stages[0].yaml_engine_args["enable_whisper_paged_kv"] is (True if paging is None else paging)
+        assert all("enable_whisper_paged_kv" not in stage.yaml_engine_args for stage in stages[1:])
+
     @pytest.mark.parametrize("platform", ["cuda", "npu"])
     def test_minicpmo_talker_multi_frame_is_platform_scoped(self, platform: str):
         """Both platforms arm stage 1's K-frame decode in their own block.
@@ -1756,6 +1767,8 @@ class TestDeployConfigLoading:
         deploy_stage1 = next(stage for stage in deploy.stages if stage.stage_id == 1)
         stages = merge_pipeline_deploy(resolve_pipeline_config("minicpmo_4_5"), deploy)
 
+        if platform == "cuda":
+            assert all("enable_whisper_paged_kv" not in stage.yaml_engine_args for stage in stages)
         assert deploy_stage1.default_sampling_params["stop_token_ids"] == [1]
         assert stages[1].yaml_extras["default_sampling_params"]["stop_token_ids"] == [1, 6561]
         assert stages[0].yaml_engine_args.get("enable_prefix_caching") is not True
@@ -1807,7 +1820,7 @@ class TestDeployConfigLoading:
         assert not extra.get("code2wav_bfloat16_attention_cache", False)
         assert config.stage_by_id(2).runtime_config.num_replicas == replicas
         assert [stage.session_mode for stage in stages] == [mode] * 3
-        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [64, 64, 64]
+        assert [stage.yaml_engine_args["max_num_seqs"] for stage in stages] == [32 if mode == "turn" else 64, 64, 64]
         assert stages[2].yaml_runtime["devices"] == devices
         assert stages[0].yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
         assert stages[0].yaml_engine_args["renderer_num_workers"] == 1
@@ -1819,6 +1832,7 @@ class TestDeployConfigLoading:
             "ar_prefill_admission_max_wait_ms": 100,
         }
         if mode == "turn":
+            assert stages[0].yaml_engine_args["attention_backend"] == "FLASH_ATTN"
             assert stages[0].yaml_engine_args["kernel_config"] == {}
             assert stages[2].yaml_runtime["env"]["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] == "50"
             admission["ar_prefill_admission_high_load"] = {"min_running": 32, "min_batch": 12, "max_wait_ms": 150}
@@ -5142,15 +5156,6 @@ class TestObjectStorageConfigResolution:
 
         matching = "s3://any-bucket/my-cosyvoice3-model"
         assert StageConfigFactory.try_infer_model_type(model=matching, trust_remote_code=False) == "cosyvoice3"
-
-    def test_get_hf_config_returns_none_when_materialization_fails(self, monkeypatch):
-        class UnreachableObjectStorageModel:
-            def __init__(self, url: str):
-                raise RuntimeError(f"cannot reach {url}")
-
-        monkeypatch.setattr(config_factory_module, "ObjectStorageModel", UnreachableObjectStorageModel)
-
-        assert StageConfigFactory.get_hf_config("s3://bucket/unreachable-model", False) is None
 
 
 class TestAsyncChunkDefaults:

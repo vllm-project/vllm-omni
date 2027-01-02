@@ -7,6 +7,7 @@ owners:
   - "@alex-jw-brooks"
   - "@linyueqian"
   - "@NickCao"
+  - "@wuli666"
 document_stewards:
   - "@hsliuustc0106"
   - "@Gaohan123"
@@ -118,25 +119,18 @@ response conversion, streaming/session behavior, and engine handoff.
 
 An explicit model revision applies to startup prefetch and pipeline discovery.
 In Hugging Face offline mode, these steps use the cached snapshot for that
-revision. Online, once startup prefetch has checked a Hub repo ID and
-downloaded its snapshot, HF config discovery and stage engine args read that
-snapshot instead of asking the Hub again. The prefetch hands that snapshot to
-its own startup, so a stage only reads a snapshot checked by its own startup,
-and only while all of that snapshot's files are still on disk. The repo ID
-stays the served model name and the name used for pipeline matching. A stage
-keeps resolving the repo ID itself when it sets its own `download_dir`,
-revision or `code_revision`, a different `tokenizer_revision` without naming a
-tokenizer, or when its
-`runtime.env` sets `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`,
-`HF_ENDPOINT`, `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE` or `VLLM_USE_MODELSCOPE`
-to a different value. A named tokenizer keeps its repo ID when it is a
-different repo or has a different `tokenizer_revision`.
+revision.
 
 `AsyncOmni.generate(priority=...)` forwards the value when creating a
 stage-0 AR request, including the first ADD for streaming input and the
 terminal ADD for an empty stream. The stage's scheduling policy determines
 how that value is used; cross-stage priority propagation is outside this
 entrypoint guarantee.
+
+The Audio Generate request model rejects non-finite values in the top-level
+`audio_length`, `audio_start`, and `frame_rate` fields, including a non-finite
+end time derived from finite start and length values, before engine submission.
+Duration limits specific to a model remain the pipeline's responsibility.
 
 The serving composition removes inherited `/tokenize`, `/detokenize`, and
 optional `/tokenizer_info` routes when no tokenization handler is configured
@@ -149,6 +143,13 @@ requests return HTTP 404, and unsupported image and video generation requests
 return HTTP 503 before reaching the engine. Diffusion image models also support
 image generation through Chat Completions. Segmentation and depth routes check
 their own model capabilities.
+
+When a Chat Completions audio stage finishes without a waveform, a parsed
+tool call on the same choice can still be returned without audio. This
+applies whether the audio or text stage finishes first. A call on another
+choice cannot excuse missing audio. A non-streaming reply without a call
+still reports missing audio unless the stage explicitly skipped generation.
+Streaming can receive empty chunks before the first audio samples arrive.
 
 Image and video generation expose asynchronous jobs at `/v1/images` and `/v1/videos`. The synchronous endpoints remain `/v1/images/generations` and `/v1/videos/sync`. Both job APIs require a single API worker because `stores.JOB_STORE` and `stores.JOB_TASKS` are process-local. Each route checks the job type before accessing a record. Lists filter by type before pagination. Video continuation rejects image jobs and unfinished video jobs. With a configured latent cache directory, a persisted clip and its completion marker can supply a continuation source after a restart.
 

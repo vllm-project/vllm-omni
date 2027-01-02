@@ -111,20 +111,6 @@ def _code_grid_cache_salt(audio_codes: Any) -> str:
     return digest.hexdigest()[:32]
 
 
-def _moss_model_name(model: str) -> str:
-    """Return the name MOSS variant detection matches on.
-
-    A Hugging Face cache snapshot path maps back to its repo ID, so the cache
-    location (such as ``/local_disk0`` or ``~/.local``) cannot select a
-    variant. Any other value is returned unchanged.
-    """
-    parts = os.path.normpath(model).split(os.sep)
-    for position, part in enumerate(parts[:-2]):
-        if part.startswith("models--") and parts[position + 1] == "snapshots":
-            return part.removeprefix("models--").replace("--", "/")
-    return model
-
-
 class _MossTTSAdapterBase(ARTTSAdapter):
     # Audio codes are sampled inside the model with fixed per-variant settings
     # (temperature 0.8 realtime, 1.7 local/delay) or, for Nano, its own
@@ -286,8 +272,7 @@ class _MossTTSAdapterBase(ARTTSAdapter):
         OpenMOSS-Team/MOSS-TTSD-v1.0 vs --deploy-config moss_ttsd.yaml).
         """
         try:
-            name = _moss_model_name(self.engine_client.model_config.model or "").lower()
-            name = name.replace("-", "").replace("_", "")
+            name = (self.engine_client.model_config.model or "").lower().replace("-", "").replace("_", "")
         except Exception:
             name = ""
         if "realtime" in name:

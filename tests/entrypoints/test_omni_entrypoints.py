@@ -204,9 +204,7 @@ class FakeAsyncOmniEngine:
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, engine: FakeAsyncOmniEngine) -> None:
     monkeypatch.setattr("vllm_omni.entrypoints.omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
     monkeypatch.setattr("vllm_omni.entrypoints.async_omni.AsyncOmniEngine", lambda *args, **kwargs: engine)
-    monkeypatch.setattr(
-        "vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: (model, None)
-    )
+    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: model)
     # Don't add random UUIDs to requests calling .generate since we usually
     # just want to check for present requests anyway, and would need to just
     # strip the UUID. Explicit checks against the mapping are in tests for
@@ -319,6 +317,108 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
     assert base.prom_metrics.request_succeeded.call_args.kwargs["finished_reason"] == "stop"
     assert output is not None
     assert output.outputs == [pooling_output]
+
+
+def test_prometheus_counts_prompt_tokens_from_bypassed_entry_stage(mocker):
+    base = _make_base()
+    base.collect_stage_metrics = False
+    base._enable_ar_profiler = False
+    base.engine.get_stage_metadata.return_value = _stage_meta(
+        stage_type="llm", final_output=True, final_output_type="audio"
+    )
+    base.prom_metrics = mocker.Mock()
+    base.mod_metrics = mocker.Mock()
+    base._publish_request_gauges = mocker.Mock()
+    mocker.patch("vllm_omni.entrypoints.omni_base.observe_modality_at_finalize")
+    metrics = OrchestratorAggregator(2, False, 0.0, 1)
+    metrics.on_stage_metrics(
+        1,
+        "req-bypass",
+        StageRequestStats(
+            batch_id=1,
+            batch_size=1,
+            num_tokens_in=30,
+            num_tokens_out=16,
+            stage_gen_time_ms=20.0,
+            rx_transfer_bytes=0,
+            rx_decode_time_ms=0.0,
+            rx_in_flight_time_ms=0.0,
+            stage_stats=StageStats(),
+            stage_id=1,
+        ),
+        "audio",
+    )
+    result = SimpleNamespace(
+        request_id="req-bypass",
+        stage_id=1,
+        replica_id=0,
+        stage_submit_ts=1.0,
+        metrics=None,
+        engine_outputs=OmniRequestOutput(
+            request_id="req-bypass",
+            outputs=[],
+            finished=True,
+            final_output_type="audio",
+        ),
+    )
+
+    base._process_single_result(result, 1, metrics, {}, 0.0, 1)
+
+    base.prom_metrics.observe_tokens.assert_called_once_with(30, 16)
+
+
+@pytest.mark.parametrize("entry_stage_id", [0, 1], ids=["stage0-entry", "stage1-entry"])
+def test_prometheus_counts_entry_stage_prompt_tokens_once_across_two_stages(mocker, entry_stage_id):
+    downstream_stage_id = entry_stage_id + 1
+    base = _make_base()
+    base.collect_stage_metrics = False
+    base._enable_ar_profiler = False
+    base.engine.get_stage_metadata.return_value = _stage_meta(
+        stage_type="llm", final_output=True, final_output_type="audio"
+    )
+    base.prom_metrics = mocker.Mock()
+    base.mod_metrics = mocker.Mock()
+    base._publish_request_gauges = mocker.Mock()
+    mocker.patch("vllm_omni.entrypoints.omni_base.observe_modality_at_finalize")
+    metrics = OrchestratorAggregator(downstream_stage_id + 1, False, 0.0, downstream_stage_id)
+    for stage_id, num_tokens_in, num_tokens_out in (
+        (entry_stage_id, 30, 16),
+        (downstream_stage_id, 0, 4),
+    ):
+        metrics.on_stage_metrics(
+            stage_id,
+            "req-two-stage",
+            StageRequestStats(
+                batch_id=1,
+                batch_size=1,
+                num_tokens_in=num_tokens_in,
+                num_tokens_out=num_tokens_out,
+                stage_gen_time_ms=20.0,
+                rx_transfer_bytes=0,
+                rx_decode_time_ms=0.0,
+                rx_in_flight_time_ms=0.0,
+                stage_stats=StageStats(),
+                stage_id=stage_id,
+            ),
+            "audio",
+        )
+    result = SimpleNamespace(
+        request_id="req-two-stage",
+        stage_id=downstream_stage_id,
+        replica_id=0,
+        stage_submit_ts=1.0,
+        metrics=None,
+        engine_outputs=OmniRequestOutput(
+            request_id="req-two-stage",
+            outputs=[],
+            finished=True,
+            final_output_type="audio",
+        ),
+    )
+
+    base._process_single_result(result, downstream_stage_id, metrics, {}, 0.0, downstream_stage_id)
+
+    base.prom_metrics.observe_tokens.assert_called_once_with(30, 20)
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
@@ -1292,7 +1392,6 @@ class _FakeStagePool:
     def __init__(self, clients: list, stage_id: int = 0):
         self.clients = clients
         self.stage_id = stage_id
-        self.stage_vllm_config: Any = None
 
 
 def test_async_omni_errored_property_alive():

@@ -307,6 +307,8 @@ class _TrtDiTEstimatorAdapter(nn.Module):
 class StepAudio2Token2WavCore(nn.Module):
     """Core Token2Wav model - handles token to waveform conversion"""
 
+    _hift_file: str = "hift.pt"
+
     def __init__(
         self,
         model_path: str,
@@ -314,8 +316,10 @@ class StepAudio2Token2WavCore(nn.Module):
         device: str = "cuda",
         n_timesteps: int = DEFAULT_TOKEN2WAV_CONFIG.n_timesteps,
         drop_upstream_chunk_att_buffers: bool = False,
+        original_hift: bool = False,
     ):
         super().__init__()
+        self._hift_file = "hift_original.pt" if original_hift else "hift.pt"
         self.model_path = model_path
         # A backend that never runs ``flow.setup_cache`` / ``flow.inference_chunk``
         # (MiniCPM-o's ``BatchedToken2Wav``) can drop their 2.1 GiB of buffers.
@@ -416,7 +420,9 @@ class StepAudio2Token2WavCore(nn.Module):
 
         hift_state_dict = {
             k.replace("generator.", ""): v
-            for k, v in torch.load(f"{self.model_path}/hift.pt", map_location="cpu", weights_only=True).items()
+            for k, v in torch.load(
+                f"{self.model_path}/{self._hift_file}", map_location="cpu", weights_only=True
+            ).items()
         }
         self._hift.load_state_dict(hift_state_dict, strict=True)
         self._hift.to(self.device).eval()
@@ -1256,15 +1262,34 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         self.vllm_config = vllm_config
         self.config = vllm_config.model_config.hf_config
 
-        model_path = getattr(self.config, "token2wav_path", None)
-        model_name_or_path = vllm_config.model_config.model
-        if model_path is None:
-            # Resolve HF repo names to local cache path
-            if not os.path.isdir(model_name_or_path):
-                from vllm_omni.transformers_utils.repo_utils import hf_api
+        from vllm_omni.transformers_utils.repo_utils import hf_api
 
-                model_name_or_path = hf_api().snapshot_download(model_name_or_path)
-            model_path = f"{model_name_or_path}/token2wav"
+        model_config = vllm_config.model_config
+        model_root = model_config.model
+        model_path = getattr(self.config, "token2wav_path", None)
+        codec_repo = getattr(self.config, "token2wav_repo", None)
+        if codec_repo is not None and not os.path.isdir(model_root):
+            model_root = hf_api().snapshot_download(
+                model_root,
+                revision=getattr(model_config, "revision", None),
+                allow_patterns=[
+                    "config.json",
+                    STEP_AUDIO2_DEFAULT_PROMPT_WAV,
+                    f"assets/{STEP_AUDIO2_DEFAULT_PROMPT_WAV}",
+                ],
+            )
+        if model_path is None:
+            if codec_repo is not None:
+                codec_root = hf_api().snapshot_download(
+                    codec_repo,
+                    revision=getattr(self.config, "token2wav_revision", None),
+                    allow_patterns=["token2wav/*"],
+                )
+            else:
+                if not os.path.isdir(model_root):
+                    model_root = hf_api().snapshot_download(model_root)
+                codec_root = model_root
+            model_path = os.path.join(codec_root, "token2wav")
 
         device = "cuda"
         if hasattr(vllm_config, "device_config") and vllm_config.device_config:
@@ -1362,7 +1387,7 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
 
         # Resolve default prompt wav path from model directory.
         # Priority: env var > {model_dir}/assets/default_female.wav > bare filename (cwd)
-        self._default_prompt_wav = self._resolve_prompt_wav(model_name_or_path)
+        self._default_prompt_wav = self._resolve_prompt_wav(model_root)
 
         self.make_empty_intermediate_tensors = lambda: None
 

@@ -22,7 +22,7 @@ from vllm_omni.config.omni_config import (
     VllmOmniConfig,
     normalize_and_validate_diffusion_engine_ingress_kwargs,
 )
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
+from vllm_omni.config.pipeline_registry import DEPLOY_PIPELINE_ALIASES, OMNI_PIPELINES, resolve_pipeline_config
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     DeployConfig,
@@ -41,7 +41,6 @@ from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfi
 from vllm_omni.diffusion.io_support import get_diffusion_output_type
 from vllm_omni.diffusion.utils.hf_utils import _looks_like_dreamzero
 from vllm_omni.model_executor.models.qwen3_tts.prefill_grid import configure_talker_prefill_grid
-from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 logger = init_logger(__name__)
 
@@ -190,12 +189,7 @@ class StageConfigFactory:
     @classmethod
     @functools.cache
     def get_hf_config(
-        cls,
-        model: str,
-        trust_remote_code: bool,
-        *,
-        revision: str | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
     ) -> PretrainedConfig | None:
         """Fetch the HF config (if it exists) from the model directory.
 
@@ -203,18 +197,15 @@ class StageConfigFactory:
             model: Model name or path.
             trust_remote_code: Whether to trust remote code for HF config loading.
             revision: Model revision to use for config discovery.
-            verified_snapshot: Snapshot this startup's prefetch checked; read
-                instead of the Hub when it is ``model`` at ``revision``.
 
         Returns:
             the model's config or None.
         """
         hf_config = None
-        snapshot_path = verified_snapshot.local_path(model, revision) if verified_snapshot is not None else None
         try:
             # Upstream `get_config` requires a bool; treat an unspecified (None) flag as False.
             return get_config(
-                snapshot_path or _materialize_object_storage_configs(model),
+                _materialize_object_storage_configs(model),
                 trust_remote_code=bool(trust_remote_code),
                 revision=revision,
             )
@@ -225,12 +216,7 @@ class StageConfigFactory:
     @classmethod
     @functools.cache
     def get_top_level_hf_config(
-        cls,
-        model: str,
-        trust_remote_code: bool,
-        *,
-        revision: str | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
     ) -> PretrainedConfig | None:
         """Rebuild the checkpoint's top-level config when upstream unwrapped it.
 
@@ -242,17 +228,11 @@ class StageConfigFactory:
             The top-level config, or None when the checkpoint was not
             unwrapped or the top-level config cannot be rebuilt.
         """
-        hf_config = cls.get_hf_config(
-            model=model,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            verified_snapshot=verified_snapshot,
-        )
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
         if hf_config is None:
             return None
-        snapshot_path = verified_snapshot.local_path(model, revision) if verified_snapshot is not None else None
         try:
-            config_source = snapshot_path or _materialize_object_storage_configs(model)
+            config_source = _materialize_object_storage_configs(model)
             config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
             if not config_dict or "thinker_config" not in config_dict:
                 return None
@@ -275,7 +255,6 @@ class StageConfigFactory:
         model: str,
         trust_remote_code: bool,
         revision: str | None,
-        verified_snapshot: VerifiedSnapshot | None,
     ) -> PretrainedConfig | None:
         """Give resolver-backed registry keys the pinned top-level config.
 
@@ -284,24 +263,12 @@ class StageConfigFactory:
         """
         if hf_config is None or pipeline_key is None or not callable(OMNI_PIPELINES.get(pipeline_key)):
             return hf_config
-        top_config = cls.get_top_level_hf_config(
-            model=model,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            verified_snapshot=verified_snapshot,
-        )
+        top_config = cls.get_top_level_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
         return hf_config if top_config is None else top_config
 
     @classmethod
     @functools.cache
-    def try_infer_model_type(
-        cls,
-        model: str,
-        trust_remote_code: bool,
-        *,
-        revision: str | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
-    ) -> str | None:
+    def try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory and apply any model
         specific patches to get the correct model_type str. If we are unable
         to infer it from the model directory, we fall back to the PipelineConfig.
@@ -318,21 +285,13 @@ class StageConfigFactory:
             model=model,
             trust_remote_code=trust_remote_code,
             revision=revision,
-            verified_snapshot=verified_snapshot,
         )
         if model_type == "vla" and _looks_like_dreamzero(model, revision=revision):
             model_type = "dreamzero"
         return model_type
 
     @classmethod
-    def _try_infer_model_type(
-        cls,
-        model: str,
-        trust_remote_code: bool,
-        *,
-        revision: str | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
-    ) -> str | None:
+    def _try_infer_model_type(cls, model: str, trust_remote_code: bool, *, revision: str | None = None) -> str | None:
         """Auto-detect model_type from model directory.
 
         Args:
@@ -347,7 +306,6 @@ class StageConfigFactory:
             model=model,
             trust_remote_code=trust_remote_code,
             revision=revision,
-            verified_snapshot=verified_snapshot,
         )
         model_type = hf_config.model_type if hf_config is not None else None
         if model_type in OMNI_PIPELINES:
@@ -435,21 +393,10 @@ class StageConfigFactory:
         user_deploy_config: DeployConfig | None = None,
         *,
         revision: str | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
     ) -> PipelineConfig | None:
         """Resolve the PipelineConfig for a model path/name."""
-        model_type = cls.try_infer_model_type(
-            model=model,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            verified_snapshot=verified_snapshot,
-        )
-        hf_config = cls.get_hf_config(
-            model=model,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
-            verified_snapshot=verified_snapshot,
-        )
+        model_type = cls.try_infer_model_type(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
 
         # Resolve the deploy config & check if the user set the pipeline;
         # If the pipeline is explicitly set, it takes highest priority
@@ -462,7 +409,6 @@ class StageConfigFactory:
                 model=model,
                 trust_remote_code=trust_remote_code,
                 revision=revision,
-                verified_snapshot=verified_snapshot,
             ),
             user_deploy_config,
         )
@@ -479,7 +425,6 @@ class StageConfigFactory:
                     model=model,
                     trust_remote_code=trust_remote_code,
                     revision=revision,
-                    verified_snapshot=verified_snapshot,
                 ),
             )
             if pipeline_cfg is not None:
@@ -528,7 +473,8 @@ class StageConfigFactory:
         if deploy_config is None or deploy_config.pipeline is None:
             return None
 
-        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config)
+        key = DEPLOY_PIPELINE_ALIASES.get(deploy_config.pipeline, deploy_config.pipeline)
+        pipeline_cfg = resolve_pipeline_config(key, hf_config)
         if pipeline_cfg is None:
             raise KeyError(
                 f"Pipeline {deploy_config.pipeline!r} from deploy config is not registered "
@@ -572,7 +518,6 @@ class StageConfigFactory:
         cli_overrides: dict[str, Any],
         deploy_config_path: str | None,
         strategy_specs: Mapping[Any, Any] | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
     ) -> VllmOmniConfig | None:
         """Build the structured Omni config for a model/deploy pair."""
         implicit_deploy = deploy_config_path is None
@@ -585,7 +530,6 @@ class StageConfigFactory:
             deploy_config_path=deploy_config_path,
             user_deploy_config=user_deploy_config,
             revision=cli_overrides.get("revision"),
-            verified_snapshot=verified_snapshot,
         )
         if pipeline_cfg is None:
             return None

@@ -79,7 +79,9 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
     def _result(self, operation: str, session_id: str, **fields: Any) -> DuplexControlResultMessage:
         return DuplexControlResultMessage(control_id="c", operation=operation, session_id=session_id, ok=True, **fields)
 
-    async def open_session_async(self, session_id, session_config, *, output_buffer, timeout=None):
+    async def open_session_async(
+        self, session_id, session_config, *, output_buffer, timeout=None, wait_for_closing_slot=True
+    ):
         self.opened.append((session_id, session_config))
         if self.open_error is not None:
             raise self.open_error
@@ -145,9 +147,7 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
 def _make_omni(monkeypatch: pytest.MonkeyPatch) -> tuple[DuplexOmni, FakeDuplexEngine]:
     engine = FakeDuplexEngine()
     monkeypatch.setattr("vllm_omni.entrypoints.duplex_omni.DuplexOmniEngine", lambda *args, **kwargs: engine)
-    monkeypatch.setattr(
-        "vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: (model, None)
-    )
+    monkeypatch.setattr("vllm_omni.entrypoints.omni_base.omni_snapshot_download", lambda model, *, revision=None: model)
     return DuplexOmni("dummy-model"), engine
 
 

@@ -78,6 +78,12 @@ from vllm_omni.diffusion.models.interface import (
     SupportAudioOutput,
     SupportImageInput,
 )
+from vllm_omni.diffusion.module_residency import (
+    BoundedAllocatorCache,
+    PinnedHostAllocationError,
+    PinnedModuleStager,
+    resolve_host_pin_memory,
+)
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
 from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
@@ -120,6 +126,7 @@ from .utils import (
     is_gpu_device,
     out_of_memory,
     parse_prompt_timeline,
+    resolve_moe_backend,
     same_device,
     watermark_frames,
 )
@@ -243,7 +250,7 @@ def resolve_avatar_dac_device(
 def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
     if current_omni_platform.is_npu():
         return False
-    return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
+    return variant == "mini" and od_config.parallel_config.world_size == 1
 
 
 def get_vidu_s3_post_process_func(od_config: OmniDiffusionConfig):
@@ -323,9 +330,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         enable_vae_fast_path (bool):
             Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
             hooks when loading the video VAE codec. Defaults to True for
-            single-GPU offline Mini and False for multi-GPU Mini, Pro, and
-            realtime (stepwise) execution, keeping unvalidated multi-rank and
-            streaming paths opt-in.
+            single-GPU Mini (offline and realtime stepwise execution) and
+            False for multi-GPU Mini and Pro, keeping unvalidated multi-rank
+            paths opt-in.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -384,12 +391,19 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.backbone_quant_config = _projection_quant_config(quant_config, "transformer", self.device)
         self.refiner_quant_config = _projection_quant_config(quant_config, "refiner", self.device)
         backbone_precision = cfg.get("backbone_precision")
+        self.moe_parallel_mode = cfg.get("moe_parallel_mode", "tp")
+        if ("moe_parallel_mode" in cfg or "moe_backend" in cfg) and not variant_str.endswith("-pro"):
+            raise ValueError("Vidu S3 MoE configuration is only supported by Pro")
+        self.moe_backend = resolve_moe_backend(self.moe_parallel_mode, cfg.get("moe_backend"))
         if self.refiner_quant_config is not None and cfg.get("refiner_precision", "int8") != "int8":
             raise ValueError("Vidu S3 online MXFP8 refiner requires refiner_precision='int8'")
-        if self.backbone_quant_config is not None:
+        if self.moe_backend == "fused" or self.backbone_quant_config is not None:
             if backbone_precision not in (None, "bf16"):
-                raise ValueError("Vidu S3 online quantization requires backbone_precision='bf16'")
+                source = "FusedMoE" if self.moe_backend == "fused" else "Vidu S3 online quantization"
+                raise ValueError(f"{source} requires backbone_precision='bf16'")
             backbone_precision = "bf16"
+        if self.moe_backend == "fused":
+            current_omni_platform.validate_diffusion_moe_local_weights(activation="gelu_no_mul")
         self.model_root = resolve_model_root(str(od_config.model), self.revision, variant_str)
 
         # Cheap metadata read (no tensor load) so task/variant are available
@@ -493,6 +507,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 "Vidu S3 skips Wan VAE fast paths when model_config.enable_vae_fast_path is False; "
                 "set model_config={'enable_vae_fast_path': True} to opt in"
             )
+        pin_realtime_offload_memory = cfg.get("pin_realtime_offload_memory")
+        if pin_realtime_offload_memory is not None and type(pin_realtime_offload_memory) is not bool:
+            raise ValueError("model_config.pin_realtime_offload_memory must be a boolean")
+        self.pin_realtime_offload_memory_override: bool | None = pin_realtime_offload_memory
+        self._realtime_stagers: dict[nn.Module, PinnedModuleStager] = {}
+        self._pin_realtime_masters = resolve_host_pin_memory(
+            self.od_config,
+            override=self.pin_realtime_offload_memory_override,
+        )
         self._offloaded_stage_bytes = 0
         self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
@@ -721,6 +744,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
+                    moe_parallel_mode=self.moe_parallel_mode,
+                    moe_backend=self.moe_backend,
                 )
             if (
                 self.expert_int8_weights
@@ -779,6 +804,66 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             refiner.enable_refiner_graph()
         return refiner
 
+    def _prepare_realtime_stage(self, stage: nn.Module) -> nn.Module:
+        """Evict this stage before constructing the next one.
+
+        FP8 views and SM90 scale caches can hold device storage across a rebind.
+        """
+        if self.stage_residency != "cpu_offload":
+            return stage
+        if (
+            current_omni_platform.is_cuda()
+            and self.od_config.parallel_config.world_size == 1
+            and self.fp8_linear == "off"
+            and not self.sm90_int8_kernel
+        ):
+            pin_memory = self._pin_realtime_masters
+            cache_retention = BoundedAllocatorCache(self.device)
+            try:
+                self._realtime_stagers[stage] = PinnedModuleStager(
+                    stage,
+                    self.device,
+                    pin_memory=pin_memory,
+                    cache_retention=cache_retention,
+                    optional_pinning=pin_memory,
+                )
+            except PinnedHostAllocationError as exc:
+                logger.warning(
+                    "Vidu S3 realtime cpu_offload host pinning failed; falling back to pageable CPU masters "
+                    "(set pin_cpu_memory: false or model_config.pin_realtime_offload_memory: false to skip pinning): "
+                    "%s",
+                    exc,
+                )
+                self._pin_realtime_masters = False
+                for existing in self._realtime_stagers.values():
+                    existing.unpin_masters()
+                self._realtime_stagers[stage] = PinnedModuleStager(
+                    stage,
+                    self.device,
+                    pin_memory=False,
+                    cache_retention=cache_retention,
+                )
+        else:
+            stage.to("cpu")
+        return stage
+
+    def _activate_realtime_stage(self, active: nn.Module | None) -> None:
+        """Release the previous stage before loading its replacement, or both on close."""
+        if self.stage_residency != "cpu_offload":
+            return
+        for stage in (self.backbone, self.refiner):
+            if stage is None or stage is active:
+                continue
+            if stager := self._realtime_stagers.get(stage):
+                stager.offload()
+            else:
+                stage.to("cpu")
+        if active is not None:
+            if stager := self._realtime_stagers.get(active):
+                stager.load()
+            else:
+                active.to(self.device)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""
         self.ensure_loaded()
@@ -789,6 +874,11 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
             self._validate_cuda_graph_residency()
+            self._realtime_stagers.clear()
+            self._pin_realtime_masters = resolve_host_pin_memory(
+                self.od_config,
+                override=self.pin_realtime_offload_memory_override,
+            )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
             if self.checkpoint.backbone_precision == "w4a8" and current_omni_platform.is_cuda():
@@ -801,11 +891,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     expert_tokens=chunk_tokens,
                 )
                 logger.info("Vidu S3 tuned the Pro W4A8 tiles in %.1f s", time.perf_counter() - started)
+            self.backbone = self._prepare_realtime_stage(self.backbone)
+            self.refiner = self._prepare_realtime_stage(self.load_refiner())
             if self.stage_residency == "cpu_offload":
-                self.backbone.to("cpu")
-            self.refiner = self.load_refiner()
-            if self.stage_residency == "cpu_offload":
-                self.refiner.to("cpu")
                 self._offloaded_stage_bytes = max(
                     sum(tensor.nbytes for tensor in (*module.parameters(), *module.buffers()))
                     for module in (self.backbone, self.refiner)
@@ -891,11 +979,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.refiner.reset()
         if self.vae is not None:
             self.vae.reset_causal_state()
-        if self.stage_residency == "cpu_offload":
-            if self.backbone is not None:
-                self.backbone.to("cpu")
-            if self.refiner is not None:
-                self.refiner.to("cpu")
+        self._activate_realtime_stage(None)
 
     def reset_ar_diffusion_session(self, session_id: str) -> None:
         self.close_ar_diffusion_session(session_id)
@@ -1312,9 +1396,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if isinstance(prompt, PromptSession) and prompt.version != rollout.prompt_version:
             rollout.prompt_version = prompt.version
             live_prompt = state.prompt_embeds
-        if self.stage_residency == "cpu_offload":
-            self.refiner.to("cpu")
-            self.backbone.to(self.device)
+        self._activate_realtime_stage(self.backbone)
         rollout.pending_window = self._denoise_window(rollout, state.chunk_index, live_prompt)
         state.step_index += 1
         state.step_in_chunk += 1
@@ -1326,9 +1408,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if lr is None:
             raise RuntimeError("Vidu S3 post_decode requires a denoised window")
         rollout.pending_window = None
-        if self.stage_residency == "cpu_offload":
-            self.backbone.to("cpu")
-            self.refiner.to(self.device)
+        self._activate_realtime_stage(self.refiner)
         index = state.chunk_index
         frame_start = rollout.emitted_frames
         finished = index + 1 == state.total_chunks

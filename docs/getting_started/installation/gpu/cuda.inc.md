@@ -21,10 +21,8 @@ Two CUDA selections apply and are set separately:
   provides the 0.36.0 wheels for Linux x86_64 and aarch64. This commit has
   no `cu130` index.
 - **PyTorch wheel index** (`https://download.pytorch.org/whl/cu132`): provides
-  the PyTorch builds required by vLLM 0.36.0. The published
-  0.34.0 packages and images use `cu130`.
-
-The 0.36.0 combination has not yet been validated with vLLM-Omni.
+  the PyTorch builds (`torch==2.14.0+cu132`) required by vLLM 0.36.0. Earlier
+  0.34.0 packages used `cu130`.
 
 !!! note
     PyTorch installed via `conda` will statically link `NCCL` library, which can cause issues when vLLM tries to use `NCCL`. See <gh-issue:8420> for more details.
@@ -37,20 +35,21 @@ Therefore, it is recommended to install vLLM and vLLM-Omni with a **fresh new** 
 
 #### Installation of vLLM
 
-These pre-built wheel instructions install the published vLLM-Omni 0.34.0
-release with its matching vLLM 0.34.0 (`cu130`) runtime. No vLLM-Omni wheel is
-published for vLLM 0.36.0; to use it, build from source below.
+These pre-built wheel instructions install the published vLLM-Omni 0.36.0
+release with its matching vLLM 0.36.0 (`cu132`) runtime.
 
 vLLM-Omni is built based on vLLM. Please install it with command below.
 
 ```bash
-uv pip install vllm==0.34.0 --torch-backend=cu130
+uv pip install vllm==0.36.0 \
+  --extra-index-url https://download.pytorch.org/whl/cu132 \
+  --index-strategy unsafe-best-match
 ```
 
 #### Installation of vLLM-Omni
 
 ```bash
-uv pip install vllm-omni==0.34.0
+uv pip install vllm-omni==0.36.0
 uv pip check
 ```
 
@@ -58,10 +57,10 @@ For Gradio demos, build the Pillow 13 compatible Gradio wheel from the
 matching Omni tag, then install it together with the pinned demo extra:
 
 ```bash
-git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm-omni.git
+git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git
 cd vllm-omni
 python tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
-uv pip install 'vllm-omni[demo]==0.34.0' \
+uv pip install 'vllm-omni[demo]==0.36.0' \
   /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl
 uv pip check
 ```
@@ -206,10 +205,9 @@ Nightly CUDA images built from the latest `main` are also available:
 
 Use a commit-pinned tag when you need a reproducible nightly environment.
 
-The [v0.34.0 release](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0)
+The [v0.36.0 release](https://github.com/vllm-project/vllm-omni/releases/tag/v0.36.0)
 provides CUDA images for `linux/amd64` and `linux/arm64`. Use the versioned
 tag for a reproducible release environment rather than the rolling `latest` tag.
-It contains vLLM 0.34.0, not the vLLM 0.36.0 that this source checkout targets.
 
 Example deployment on two GPUs (adjust hardware and memory capacity for your
 model):
@@ -220,7 +218,7 @@ docker run --runtime nvidia --gpus 2 \
     --env "HF_TOKEN=$HF_TOKEN" \
     -p 8091:8091 \
     --ipc=host \
-    vllm/vllm-omni:v0.34.0 \
+    vllm/vllm-omni:v0.36.0 \
     vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 

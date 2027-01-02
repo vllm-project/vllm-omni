@@ -15,7 +15,6 @@ from vllm_omni.config.config_factory import with_trust_remote_code_override
 from vllm_omni.config.stage_config import SERVE_CLI_SCOPE_KEY
 from vllm_omni.entrypoints.stage_utils import _to_dict
 from vllm_omni.inputs.data import OmniSamplingParams
-from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 if TYPE_CHECKING:
     from vllm_omni.utils.tracking_parser import TrackingNamespace
@@ -131,7 +130,6 @@ class StageConfigInputs:
     deploy_config_path: str | None
     stage_overrides: dict[str, dict[str, Any]] | None
     strategy_config_path: str | None
-    verified_snapshot: VerifiedSnapshot | None = None
 
 
 def prepare_stage_config_inputs(
@@ -148,13 +146,12 @@ def prepare_stage_config_inputs(
     config-file extraction before calling :func:`resolve_omni_config`.
     """
     resolved_model = model
-    verified_snapshot = None
     if snapshot_model:
         # Keep model materialization at the CLI boundary for the parent-owned
         # launch path. The API worker's OmniBase has already done this work.
         from vllm_omni.entrypoints.omni_base import omni_snapshot_download
 
-        resolved_model, verified_snapshot = omni_snapshot_download(model, revision=kwargs.get("revision"))
+        resolved_model = omni_snapshot_download(model, revision=kwargs.get("revision"))
 
     resolved_kwargs = dict(kwargs)
     for legacy_arg in ("stage_configs_path", "stage_configs"):
@@ -162,6 +159,7 @@ def prepare_stage_config_inputs(
             raise ValueError(f"`{legacy_arg}` is no longer supported; use `deploy_config` instead.")
     # Frontend process count is not a stage engine override.
     resolved_kwargs.pop("api_server_count", None)
+    resolved_kwargs.pop("duplex_capacity_routing", None)
     resolved_kwargs.pop("disable_log_stats", None)
     if resolved_kwargs.get("diffusion_streaming_output") and resolved_kwargs.get("streaming_output") is None:
         resolved_kwargs["streaming_output"] = True
@@ -178,7 +176,6 @@ def prepare_stage_config_inputs(
         deploy_config_path=deploy_config_path,
         stage_overrides=stage_overrides,
         strategy_config_path=strategy_config_path,
-        verified_snapshot=verified_snapshot,
     )
 
 

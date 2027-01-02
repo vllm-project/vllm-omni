@@ -11,7 +11,6 @@ still took the ModelScope path.
 import sys
 import types
 from pathlib import Path
-from typing import Any
 
 import pytest
 from huggingface_hub import constants
@@ -43,7 +42,7 @@ def test_omni_snapshot_download_preserves_object_storage_uri(
     monkeypatch.delenv("VLLM_USE_MODELSCOPE", raising=False)
     hf_download = mocker.patch.object(omni_base, "download_weights_from_hf_specific")
 
-    assert omni_base.omni_snapshot_download(model_uri) == (model_uri, None)
+    assert omni_base.omni_snapshot_download(model_uri) == model_uri
     hf_download.assert_not_called()
 
 
@@ -60,8 +59,8 @@ def test_omni_snapshot_download_preserves_existing_local_path(
     monkeypatch.chdir(tmp_path)
     hf_download = mocker.patch.object(omni_base, "download_weights_from_hf_specific")
 
-    assert omni_base.omni_snapshot_download(str(absolute_model_path)) == (str(absolute_model_path), None)
-    assert omni_base.omni_snapshot_download(relative_model_path) == (relative_model_path, None)
+    assert omni_base.omni_snapshot_download(str(absolute_model_path)) == str(absolute_model_path)
+    assert omni_base.omni_snapshot_download(relative_model_path) == relative_model_path
     hf_download.assert_not_called()
 
 
@@ -77,7 +76,7 @@ def test_omni_snapshot_download_uses_hf_for_relative_repo_id(
     hf_file_probe = mocker.patch.object(omni_base, "file_or_path_exists", return_value=False)
     hf_download = mocker.patch.object(omni_base, "download_weights_from_hf_specific")
 
-    assert omni_base.omni_snapshot_download(model_id, revision=revision)[0] == model_id
+    assert omni_base.omni_snapshot_download(model_id, revision=revision) == model_id
     hf_file_probe.assert_called_once_with(model_id, "modular_model_index.json", revision=revision)
     hf_download.assert_called_once_with(
         model_name_or_path=model_id,
@@ -130,11 +129,7 @@ def test_parent_startup_selects_pinned_pipeline_offline(offline_pinned_snapshot)
         cli_overrides=inputs.kwargs,
         stage_overrides=inputs.stage_overrides,
         strategy_config_path=inputs.strategy_config_path,
-        verified_snapshot=inputs.verified_snapshot,
     )
-
-    assert inputs.verified_snapshot is not None
-    assert inputs.verified_snapshot.local_path(model_id, revision) == inputs.verified_snapshot.path
 
     assert resolved.pipeline_config.model_type == "qwen3_tts"
 
@@ -153,15 +148,11 @@ def download_backend(monkeypatch: pytest.MonkeyPatch):
 
     picked: list[str] = []
 
-    def modelscope_snapshot_download(model_id: str) -> str:
-        picked.append("modelscope")
-        return model_id
-
-    snapshot_module: Any = types.ModuleType("modelscope.hub.snapshot_download")
-    snapshot_module.snapshot_download = modelscope_snapshot_download
-    hub_module: Any = types.ModuleType("modelscope.hub")
+    snapshot_module = types.ModuleType("modelscope.hub.snapshot_download")
+    snapshot_module.snapshot_download = lambda model_id: picked.append("modelscope") or model_id
+    hub_module = types.ModuleType("modelscope.hub")
     hub_module.snapshot_download = snapshot_module
-    root_module: Any = types.ModuleType("modelscope")
+    root_module = types.ModuleType("modelscope")
     root_module.hub = hub_module
     for name, module in (
         ("modelscope", root_module),
@@ -170,11 +161,11 @@ def download_backend(monkeypatch: pytest.MonkeyPatch):
     ):
         monkeypatch.setitem(sys.modules, name, module)
 
-    def huggingface_download(**_kwargs: Any) -> str:
-        picked.append("huggingface")
-        return "/hf-cache/snapshot"
-
-    monkeypatch.setattr(omni_base, "download_weights_from_hf_specific", huggingface_download)
+    monkeypatch.setattr(
+        omni_base,
+        "download_weights_from_hf_specific",
+        lambda **_kwargs: picked.append("huggingface"),
+    )
     monkeypatch.setattr(
         omni_base,
         "file_or_path_exists",
@@ -210,7 +201,7 @@ def test_modelscope_download_uses_pinned_revision(monkeypatch, mocker: MockerFix
     backend = sys.modules["modelscope.hub.snapshot_download"]
     download = mocker.patch.object(backend, "snapshot_download", return_value="/local/checkpoint")
 
-    assert omni_base.omni_snapshot_download(MODEL_ID, revision="release") == ("/local/checkpoint", None)
+    assert omni_base.omni_snapshot_download(MODEL_ID, revision="release") == "/local/checkpoint"
 
     download.assert_called_once_with(MODEL_ID, revision="release")
 

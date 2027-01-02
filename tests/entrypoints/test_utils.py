@@ -370,7 +370,6 @@ class TestResolveOmniConfig:
             cli_overrides={"model_class_name": model_class_name, "trust_remote_code": False},
             deploy_config_path=deploy_config_path,
             strategy_specs=None,
-            verified_snapshot=None,
         )
         assert resolved.config_path == deploy_config_path
 
@@ -564,7 +563,6 @@ class TestResolveOmniConfig:
             cli_overrides=expected_overrides,
             deploy_config_path="deploy.yaml",
             strategy_specs=strategy_specs,
-            verified_snapshot=None,
         )
         create_legacy.assert_not_called()
         load_strategy.assert_called_once_with("strategy.yaml")

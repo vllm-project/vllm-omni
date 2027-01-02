@@ -135,6 +135,19 @@ def test_serve_parser_ulysses_a2a_backend_choices_match_config() -> None:
     assert tuple(action.choices) == ULYSSES_A2A_BACKENDS
 
 
+def test_serve_parser_accepts_mh_moe_prefetch_overlap_layers() -> None:
+    """The CLI exposes the overlap option of cross-card MoE experts and defaults to 0."""
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--mh-moe-prefetch-overlap-layers", "1"])
+    assert args.mh_moe_prefetch_overlap_layers == 1
+
+    default = parser.parse_args(["serve", "fake-model", "--omni"])
+    assert default.mh_moe_prefetch_overlap_layers == 0
+
+
 def test_watermark_config_collision_uses_omni_validation(capsys: pytest.CaptureFixture[str]) -> None:
     """Ensure an upstream watermark argument is extended without a duplicate flag."""
     parser = TrackingArgumentParser()
@@ -655,7 +668,7 @@ def test_build_multi_api_stage_runtime_matches_current_constructor(
             )
             for i in range(2)
         ]
-    mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value=("dummy-model", None))
+    mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value="dummy-model")
     mocker.patch(
         "vllm_omni.config.config_factory.with_trust_remote_code_override",
         side_effect=lambda kwargs, _trust: kwargs,
@@ -700,7 +713,7 @@ def test_build_multi_api_stage_runtime_rejects_sleep_enabled_in_stage_config(
         typed_stage = VllmOmniARStageConfig(stage_pipeline_config=StagePipelineConfig(stage_id=3, model_stage="ar"))
         typed_stage.model_config.enable_sleep_mode = True
         stage_config = typed_stage
-    mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value=("dummy-model", None))
+    mocker.patch("vllm_omni.entrypoints.omni_base.omni_snapshot_download", return_value="dummy-model")
     mocker.patch(
         "vllm_omni.config.config_factory.with_trust_remote_code_override",
         side_effect=lambda kwargs, _trust: kwargs,

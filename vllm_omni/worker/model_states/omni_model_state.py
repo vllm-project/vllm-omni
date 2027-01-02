@@ -299,6 +299,10 @@ class OmniModelState(DefaultModelState):
     def on_request_preempted(self, req_id: str, req_index: int) -> None:
         self._mtp_state.suspend_audio(req_id, req_index)
 
+    def on_request_parked(self, req_id: str, req_index: int) -> None:
+        """Suspend the runner row while the duplex session remains live."""
+        self.on_request_preempted(req_id, req_index)
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Let the model replace or wrap the MRv2 sampler (``mrv2_custom_sampler``)."""
         hook = getattr(self.model, "mrv2_custom_sampler", None)
@@ -992,6 +996,12 @@ class OmniModelState(DefaultModelState):
 
             # A model declaring fresh prefill outputs skips the per-request snapshot copies.
             self.intermediate_buffer.update(req_idx, updates, gpu_keys, owned=_is_prefill and prefill_updates_owned)
+
+        prepare_positions = getattr(self.model, "prepare_positions_mrv2", None)
+        if callable(prepare_positions):
+            prepare_positions(
+                model_inputs["positions"], model_inputs["model_intermediate_buffer"], model_inputs["seq_token_counts"]
+            )
 
         if self._has_mtp:
             settled_check = getattr(self.model, "eager_decode_settled", None)

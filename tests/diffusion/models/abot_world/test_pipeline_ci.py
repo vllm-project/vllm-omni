@@ -42,8 +42,8 @@ from vllm_omni.diffusion.models.abot_world.pipeline_abot_world import (
     _wan_decode_cache_bytes,
     get_abot_world_pre_process_func,
 )
-from vllm_omni.diffusion.models.abot_world.taew2_2 import TAEW2Decoder, TAEW2DecodeState
 from vllm_omni.diffusion.models.interface import SupportsInteractionApply
+from vllm_omni.diffusion.models.wan2_2.taew2_2 import TAEW2Decoder, TAEW2DecodeState
 from vllm_omni.diffusion.offloader import sequential_backend
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch

@@ -584,7 +584,6 @@ class TestSingleStageModeDetection:
             trust_remote_code=False,
             deploy_config_path="/fake/duplex.yaml",
             revision="pinned",
-            verified_snapshot=None,
         )
         load_deploy_config.assert_called_once_with("/fake/duplex.yaml")
         # The turn-based engine only keeps the resolved deploy profile for introspection.

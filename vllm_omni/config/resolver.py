@@ -19,7 +19,6 @@ from vllm_omni.config.weight_sharing import WeightSharingConfig
 from vllm_omni.diffusion.data import resolve_model_class_name
 from vllm_omni.diffusion.registry import DiffusionModelRegistry, resolve_native_single_file
 from vllm_omni.diffusion.utils.hf_utils import is_diffusion_model
-from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 logger = init_logger(__name__)
 
@@ -222,7 +221,6 @@ def resolve_omni_config(
     cli_overrides: Mapping[str, Any] | None,
     stage_overrides: Mapping[str, Mapping[str, Any]] | None,
     strategy_config_path: str | None,
-    verified_snapshot: VerifiedSnapshot | None = None,
 ) -> OmniConfigResolution:
     """Resolve registry/deploy inputs through the single public entrypoint."""
     raw_overrides = dict(cli_overrides or {})
@@ -248,7 +246,6 @@ def resolve_omni_config(
             cli_overrides=registry_overrides,
             deploy_config_path=deploy_config_path,
             strategy_specs=strategy_specs,
-            verified_snapshot=verified_snapshot,
         )
     if structured_config is not None:
         return _build_registered_resolution(structured_config)

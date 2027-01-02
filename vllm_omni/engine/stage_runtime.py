@@ -74,6 +74,7 @@ from vllm_omni.engine.stage_init_utils import (
     get_stage_connector_spec,
     inject_kv_stage_info,
     inject_omni_kv_connector_config,
+    is_cpu_diffusion_encode_replica,
     load_omni_transfer_config_for_model,
     parse_physical_device_ids,
     prepare_engine_environment,
@@ -84,9 +85,9 @@ from vllm_omni.engine.stage_init_utils import (
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.stage_utils import resolve_stage_physical_devices
 from vllm_omni.entrypoints.utils import inject_omni_kv_config
+from vllm_omni.metrics import OmniPrometheusMetrics
 from vllm_omni.outputs.output_metadata import FinalOutputModalityType
 from vllm_omni.platforms import current_omni_platform
-from vllm_omni.transformers_utils.repo_utils import VerifiedSnapshot
 
 logger = init_logger(__name__)
 
@@ -216,11 +217,10 @@ class StageRuntime:
         log_stats: bool = False,
         client_config: OmniClientConfig | None = None,
         watermark_config: WatermarkConfig | None = None,
-        verified_snapshot: VerifiedSnapshot | None = None,
+        prom_metrics: OmniPrometheusMetrics | None = None,
     ) -> None:
         self._stage_configs = stage_configs
         self._model = model
-        self._verified_snapshot = verified_snapshot
         self._config_path = config_path
         self._stage_init_timeout = stage_init_timeout
         # Set by shutdown()/cancel_initialization(): stop launching further replicas.
@@ -234,6 +234,7 @@ class StageRuntime:
         self._parallel_stage_init = parallel_stage_init
         self._log_stats = log_stats
         self._watermark_config = watermark_config
+        self._prom_metrics = prom_metrics
         self._num_stages = len(stage_configs)
         self._client_count = int((client_config or {}).get("client_count", 1))
         self._client_index = int((client_config or {}).get("client_index", 0))
@@ -1024,7 +1025,6 @@ class StageRuntime:
                     local_replica_count=(
                         local_replica_counts.get(stage_idx, num_replicas) if local_replica_counts is not None else None
                     ),
-                    verified_snapshot=self._verified_snapshot,
                 )
 
             for replica_id in range(num_replicas):
@@ -1340,6 +1340,8 @@ class StageRuntime:
                 # cfg — mark both exempt explicitly. Only this exemption may
                 # skip the ledger: a LOCAL replica that resolves to None below
                 # fails admission (fail-closed in check_admission).
+                return ADMISSION_EXEMPT
+            if is_cpu_diffusion_encode_replica(replica):
                 return ADMISSION_EXEMPT
             resolved = self._resolve_replica_physical_devices(replica.metadata.stage_id, replica.metadata.runtime_cfg)
             parsed = parse_physical_device_ids(resolved)
@@ -1667,6 +1669,7 @@ class StageRuntime:
                         )
                     ),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
+                    prom_metrics=self._prom_metrics,
                 )
             )
 
@@ -1702,12 +1705,12 @@ class DistStageRuntime(StageRuntime):
         tokenizer: str | None = None,
         log_stats: bool = False,
         watermark_config: WatermarkConfig | None = None,
+        prom_metrics: OmniPrometheusMetrics | None = None,
         omni_dp_size_local: int = 1,
         omni_heartbeat_timeout: float = 30.0,
         omni_lb_policy: str = "random",
         request_queue: janus.Queue[EngineQueueMessage] | None = None,
         parallel_stage_init: bool = False,
-        verified_snapshot: VerifiedSnapshot | None = None,
     ) -> None:
         super().__init__(
             stage_configs=stage_configs,
@@ -1719,7 +1722,7 @@ class DistStageRuntime(StageRuntime):
             parallel_stage_init=parallel_stage_init,
             log_stats=log_stats,
             watermark_config=watermark_config,
-            verified_snapshot=verified_snapshot,
+            prom_metrics=prom_metrics,
         )
         self._single_stage_id_filter = single_stage_id_filter
         self._omni_master_address = omni_master_address
@@ -2104,7 +2107,7 @@ def create_stage_runtime(
     log_stats: bool = False,
     client_config: OmniClientConfig | None = None,
     watermark_config: WatermarkConfig | None = None,
-    verified_snapshot: VerifiedSnapshot | None = None,
+    prom_metrics: OmniPrometheusMetrics | None = None,
 ) -> StageRuntime:
     """Factory: select StageRuntime or DistStageRuntime."""
     if single_stage_mode:
@@ -2120,6 +2123,7 @@ def create_stage_runtime(
             parallel_stage_init=parallel_stage_init,
             log_stats=log_stats,
             watermark_config=watermark_config,
+            prom_metrics=prom_metrics,
             single_stage_id_filter=single_stage_id_filter,
             omni_master_address=omni_master_address,
             omni_master_port=omni_master_port,
@@ -2127,7 +2131,6 @@ def create_stage_runtime(
             omni_heartbeat_timeout=omni_heartbeat_timeout,
             omni_lb_policy=omni_lb_policy,
             request_queue=request_queue,
-            verified_snapshot=verified_snapshot,
         )
     return StageRuntime(
         stage_configs=stage_configs,
@@ -2140,5 +2143,5 @@ def create_stage_runtime(
         log_stats=log_stats,
         client_config=client_config,
         watermark_config=watermark_config,
-        verified_snapshot=verified_snapshot,
+        prom_metrics=prom_metrics,
     )

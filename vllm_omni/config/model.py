@@ -186,6 +186,7 @@ class OmniModelConfig(ModelConfig):
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.
     active_stream_window: int = 0
     duplex_max_sessions: int = 1
+    enable_whisper_paged_kv: bool = False
     model_stage: str = "thinker"
     model_arch: str | None = None
     worker_type: str | None = None
@@ -223,6 +224,8 @@ class OmniModelConfig(ModelConfig):
     scheduling_metadata_adapter: str | None = None
     #: Dotted class path for this stage's optional scheduler window policy.
     scheduler_window_policy: str | None = None
+    supports_local_pd_rotation: bool | None = None
+    supports_parallel_graph_warmup: bool = False
 
     def compile_factors(self) -> CompileFactors:
         """Compile factors for the Omni Model config, used for the compile cache.
@@ -249,6 +252,8 @@ class OmniModelConfig(ModelConfig):
         factors = super(OmniModelConfig, hashed).compile_factors()
         # Window policies run in the scheduler and do not change the model graph.
         factors.pop("scheduler_window_policy", None)
+        factors.pop("supports_local_pd_rotation", None)
+        factors.pop("supports_parallel_graph_warmup", None)
         return factors
 
     @property

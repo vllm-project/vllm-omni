@@ -17,6 +17,7 @@ primary_code_path_owners:
       - "@Sy0307"
       - "@amy-why-3459"
       - "@linyueqian"
+      - "@wuli666"
 related_code_paths:
   - vllm_omni/transformers_utils/**
   - vllm_omni/tokenizers/**
@@ -56,7 +57,9 @@ sufficient; an override MUST document the behavioral difference.
 ## Safe-change guide
 
 Test registration, checkpoint loading, input conversion, and representative
-model execution. Test shared utilities against more than one integration.
+model execution. A text-output comprehension stage can opt into the shared
+batch audio endpoints through `supports_transcription` when it implements
+vLLM's `SupportsTranscription` interface. Test shared utilities against more than one integration.
 
 Magenta RealTime 3 is a native single-stage audio-to-audio integration. Its
 official checkpoint is a config-less Flax/Safetensors bundle; the adapter loads
