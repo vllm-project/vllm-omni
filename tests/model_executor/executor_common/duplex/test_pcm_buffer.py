@@ -137,6 +137,52 @@ def test_rolling_back_an_earlier_reservation_restores_later_ones_in_order() -> N
     assert replay is not None and _decode(replay.payload)[0] == 1.0
 
 
+def test_refused_drain_keeps_audio_from_an_earlier_append() -> None:
+    buffer = _buffer()
+    samples = np.arange(FRAME * 2 + 11)
+    buffer.prepare_append(_pcm_payload(samples), operation_id="input", chunk_period_ms=PERIOD, allow_emit=False)
+    first = buffer.prepare_backlog(operation_id="one", chunk_period_ms=PERIOD)
+    second = buffer.prepare_backlog(operation_id="two", chunk_period_ms=PERIOD)
+    assert first is not None and second is not None
+    assert first.discard_refused_input() == 0
+    assert not second.active and buffer.pending_byte_count == len(samples) * 4
+    replay = buffer.prepare_backlog(operation_id="retry", chunk_period_ms=PERIOD)
+    assert replay is not None and replay.payload is not None
+    np.testing.assert_equal(_decode(replay.payload), samples[:FRAME])
+
+
+def test_backlog_reserves_only_complete_frames_and_restores_them_in_order() -> None:
+    buffer = _buffer()
+    samples = np.arange(FRAME * 2 + 11)
+    first = buffer.prepare_append(_pcm_payload(samples), operation_id="op-1", chunk_period_ms=PERIOD, allow_emit=True)
+    assert buffer.has_ready_unit(chunk_period_ms=PERIOD)
+    with pytest.raises(ValueError, match="duplicate active operation_id"):
+        buffer.prepare_backlog(operation_id="op-1", chunk_period_ms=PERIOD)
+    with pytest.raises(ValueError, match="chunk_period_ms"):
+        buffer.prepare_backlog(operation_id="op-2", chunk_period_ms=PERIOD + 1)
+    second = buffer.prepare_backlog(operation_id="op-2", chunk_period_ms=PERIOD)
+
+    assert first is not None and first.payload is not None
+    assert second is not None and second.payload is not None
+    np.testing.assert_equal(_decode(first.payload), samples[:FRAME])
+    np.testing.assert_equal(_decode(second.payload), samples[FRAME : 2 * FRAME])
+    assert second.byte_count == FRAME * 4
+    assert not buffer.has_ready_unit(chunk_period_ms=PERIOD)
+    assert buffer.prepare_backlog(operation_id="op-3", chunk_period_ms=PERIOD) is None
+    assert buffer.pending_byte_count == 44
+
+    first.rollback()
+
+    assert not first.active and not second.active
+    assert buffer.pending_byte_count == samples.size * 4
+    for index in range(2):
+        replayed = buffer.prepare_backlog(operation_id=f"retry-{index}", chunk_period_ms=PERIOD)
+        assert replayed is not None and replayed.payload is not None
+        np.testing.assert_equal(_decode(replayed.payload), samples[index * FRAME : (index + 1) * FRAME])
+        replayed.commit()
+    assert buffer.pending_byte_count == 44
+
+
 def test_clear_drops_pending_audio_and_deactivates_reservations() -> None:
     buffer = _buffer()
     reservation = buffer.prepare_append(

@@ -192,6 +192,42 @@ async def test_frame_buffering_prefill_and_resumable_append(harness):
 
 
 @pytest.mark.asyncio
+async def test_cancel_does_not_delay_the_next_nemotron_frame(monkeypatch):
+    async with open_nemotron_harness(monkeypatch, extra_body={"silence_continuation": False}) as h:
+        await h.run(append_audio(samples=1280))
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1764, text="answer"), stage_id=2, segment_finished=False
+        )
+        accepted, resume = asyncio.Event(), asyncio.Event()
+        submit = h.runner.model.append_runtime_input
+
+        async def pause_after_submit(*args, **kwargs):
+            result = await submit(*args, **kwargs)
+            accepted.set()
+            await resume.wait()
+            return result
+
+        async def cancelled():
+            while h.session.epoch == 0:
+                await asyncio.sleep(0)
+
+        monkeypatch.setattr(h.runner.model, "append_runtime_input", pause_after_submit)
+        try:
+            h.submit(append_audio(samples=1280))
+            await asyncio.wait_for(accepted.wait(), timeout=2)
+            h.submit(append_audio(samples=1280, value=0.2))
+            h.submit(commands.CancelResponse())
+            await asyncio.wait_for(cancelled(), timeout=2)
+        finally:
+            resume.set()
+        await h.settle()
+        current = append_audio(samples=1280, value=0.7)
+        await h.run(current)
+        assert decode_pcm_f32le(submitted_payloads(h)[-1]) == current.audio
+        assert h.session.pending_input_bytes == 0
+
+
+@pytest.mark.asyncio
 async def test_nemotron_codec_drain_budget_is_larger_but_still_finishes_incomplete(monkeypatch):
     async with open_nemotron_harness(monkeypatch, extra_body={"silence_continuation": False}) as h:
         await h.run(append_audio(samples=1280))

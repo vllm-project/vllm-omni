@@ -155,8 +155,15 @@ class PcmAppendReservation(ABC):
     @abstractmethod
     def rollback(self) -> None: ...
 
+    def discard_refused_input(self) -> int:
+        """Remove the input the client must resend and return its byte charge."""
+        self.commit()
+        return self.byte_count
+
 
 class PcmAppendBuffer(ABC):
+    requeue_on_output_cancel: bool = False
+
     def joint_frame_bytes(self, frames: object) -> int:
         """Bytes retained alongside PCM that must not advance the audio clock."""
         return 0

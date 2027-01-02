@@ -31,10 +31,10 @@ step that produced it.
 | Endpoint | `ws://<host>:<port>/v1/realtime?duplex=1` (OpenAI Realtime events) |
 | Session start | `session.update` with `instructions` (the character card text) and optional `ref_audio` |
 | Voice reference | `ref_audio`: a `data:audio/...;base64,` URI (WAV, FLAC, OGG or MP3), one speaker, 3 s to 3 min of clean speech; silence is trimmed and the last 180 s are kept |
-| Audio in | `input_audio_buffer.append`, `pcm_f32le` at 24 kHz, exactly 3200 samples per append |
-| Audio out | one `response.output_audio.delta` per append: PCM16, 24 kHz, 3200 samples |
+| Audio in | `input_audio_buffer.append`, `pcm_f32le` at 24 kHz. After the initial prompt frame, the session forwards every complete 3200-sample frame in order and buffers any partial frame. |
+| Audio out | one `response.output_audio.delta` per model frame: PCM16, 24 kHz, 3200 samples |
 | Text out | `response.output_audio_transcript.delta` on frames that carry text |
-| Frame alignment | the first append starts the session (its audio is ignored; send silence) and returns model frame 0; append `k` returns model frame `k + 1` |
+| Frame alignment | the first complete input frame starts the session and returns model frame 0. Send 3200 silence samples before user audio, since the model discards that first input frame. |
 | Session options | `temperature` (default 0.7); `extra_body`: `guidance_scale` 1 to 2 (default 1.5), `top_k` (25), `top_p` (1.0), `eop_bias` (0), `speak_first` (false), `dry` (true), `seed` (random) |
 | Fixed after creation | `instructions`, `ref_audio` and the `extra_body` options |
 | Languages | English, Spanish, Portuguese, German, French, Chinese, Japanese, Russian, Korean |

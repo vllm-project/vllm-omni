@@ -61,6 +61,14 @@ class DuplexWeightSyncFence:
         with self._lock:
             self._armed += 1
 
+    def arm_if_idle(self) -> list[str]:
+        """Arm atomically or return the sessions that prevent a weight update."""
+        with self._lock:
+            if self._appended or self._inflight:
+                return sorted(self._appended | self._inflight.keys())
+            self._armed += 1
+            return []
+
     def disarm(self) -> None:
         """Release one ``arm``; call-scoped refusal ends once every armed call has released it."""
         with self._lock:
