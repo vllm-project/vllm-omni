@@ -66,7 +66,7 @@ from .config import (
     reject_removed_switches,
     resolve_vae_two_phase,
 )
-from .quantization import resolve_quant, set_qat_triton_enabled
+from .quantization import resolve_quant
 from .runtime import SparkARServingKVCache, kv_window_bytes
 from .transformer import (
     CameraCondition,
@@ -618,7 +618,6 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         self._cfg = SparkStreamerConfig.from_model_config(raw_config)
         self._single_card = configure_single_card(raw_config)
         apply_runtime_config(self._cfg)
-        set_qat_triton_enabled(self._cfg.qat_triton)
         self._kv_offload = False
         self._ar_state = None
         self.device = get_local_device()
