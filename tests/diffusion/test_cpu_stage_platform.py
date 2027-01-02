@@ -29,12 +29,48 @@ def test_cpu_platform_device_ops_are_noops():
     assert platform.is_cpu() and not platform.is_unspecified()
     device = platform.get_torch_device(3)
     assert device == torch.device("cpu")
+    assert platform.device_name == "cpu"
+    assert platform.get_device_name() == "cpu"
+    assert platform.get_current_memory_usage() == 0.0
+    assert platform.supports_torch_inductor() is False
+    assert platform.get_omni_ar_worker_cls() == "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
+    assert platform.get_omni_generation_worker_cls() == "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker"
+    assert platform.get_diffusion_attn_backend_cls(None, 64).endswith(".SDPABackend")
+    assert platform.get_diffusion_attn_backend_cls("torch_sdpa", 64).endswith(".SDPABackend")
     assert platform.dist_backend == "gloo"
     assert platform.current_device() == 0
     platform.set_device(device)
     platform.synchronize()
     platform.empty_cache()
     assert platform.record_device_event() is None
+
+
+def test_sdpa_impl_dispatches_forward_on_cpu_platform(monkeypatch):
+    from vllm_omni.diffusion.attention.backends import abstract as attn_abstract
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+
+    monkeypatch.setattr(attn_abstract, "current_omni_platform", CPUOmniPlatform())
+    impl = SDPAImpl(num_heads=2, head_size=8, softmax_scale=8**-0.5)
+    q = torch.randn(1, 4, 2, 8)
+    out = impl.forward(q, q, q)
+    assert out.shape == q.shape and out.device.type == "cpu"
+
+
+def test_ensure_vllm_cpu_platform_only_acts_when_opted_in_and_unspecified(monkeypatch):
+    import vllm.platforms as vllm_platforms
+    from vllm.platforms.cpu import CpuPlatform
+    from vllm.platforms.interface import UnspecifiedPlatform
+
+    from vllm_omni.platforms import ensure_vllm_cpu_platform
+
+    monkeypatch.delenv(OMNI_PLATFORM_ENV, raising=False)
+    monkeypatch.setattr(vllm_platforms, "_current_platform", UnspecifiedPlatform())
+    assert ensure_vllm_cpu_platform() is False
+    assert vllm_platforms._current_platform.is_unspecified()
+
+    monkeypatch.setenv(OMNI_PLATFORM_ENV, "cpu")
+    assert ensure_vllm_cpu_platform() is True
+    assert isinstance(vllm_platforms._current_platform, CpuPlatform)
 
 
 @pytest.mark.parametrize("previous", [None, "xpu"])

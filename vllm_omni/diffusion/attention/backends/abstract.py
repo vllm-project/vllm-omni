@@ -536,6 +536,8 @@ class AttentionImpl(ABC, Generic[T]):
             return self.forward_xpu(query, key, value, attn_metadata)
         elif current_omni_platform.is_musa():
             return self.forward_musa(query, key, value, attn_metadata)
+        elif current_omni_platform.is_cpu():
+            return self.forward_cpu(query, key, value, attn_metadata)
         elif current_omni_platform.is_out_of_tree():
             return self.forward_oot(query, key, value, attn_metadata)
         else:
@@ -554,6 +556,15 @@ class AttentionImpl(ABC, Generic[T]):
         raise NotImplementedError(f"{type(self).__name__} does not support paged KV attention")
 
     def forward_cuda(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: T | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+    def forward_cpu(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
