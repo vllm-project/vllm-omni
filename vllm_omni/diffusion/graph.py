@@ -199,6 +199,8 @@ def build_denoise_graph_runner(
     name: str,
     *,
     refusal: str | None = None,
+    max_entries: int = DENOISE_GRAPH_MAX_ENTRIES,
+    requested: bool | None = None,
 ) -> GraphedForward | None:
     """Return a graphed step runner if ``od_config`` opts in and nothing makes a step unsafe to replay.
 
@@ -209,7 +211,8 @@ def build_denoise_graph_runner(
     """
     from vllm_omni.diffusion.distributed.utils import get_local_device
 
-    requested = bool(od_config.diffusion_use_graph)
+    if requested is None:
+        requested = bool(od_config.diffusion_use_graph)
     # Stated either way: a silent None is indistinguishable from "engaged and did not pay".
     logger.info("%s: diffusion_use_graph=%s", name, requested)
     if not requested:
@@ -224,9 +227,9 @@ def build_denoise_graph_runner(
     graph_cls = current_omni_platform.get_graphed_forward_cls()
     release = bool(od_config.diffusion_graph_release_after_denoise)
     runner = graph_cls(
-        _StepForward(fn),
+        fn if isinstance(fn, nn.Module) else _StepForward(fn),
         device=device,
-        max_entries=DENOISE_GRAPH_MAX_ENTRIES,
+        max_entries=max_entries,
         warmup_iters=1,
         group=group,
         name=name,

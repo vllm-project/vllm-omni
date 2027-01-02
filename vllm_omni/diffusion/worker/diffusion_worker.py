@@ -1481,15 +1481,7 @@ class DiffusionWorker:
         else:
             request = req
 
-        if self.lora_manager is not None:
-            try:
-                self.lora_manager.set_request_adapters(
-                    request.sampling_params.lora_request, request.sampling_params.lora_scale
-                )
-            except Exception as exc:
-                if request.sampling_params.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+        self._set_request_lora(request.sampling_params.lora_request, request.sampling_params.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
         with ctx, self._flashinfer_autotune_context([request]):
@@ -1516,14 +1508,9 @@ class DiffusionWorker:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
-        if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
+        if scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            try:
-                self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
-            except Exception as exc:
-                if sp.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            self._set_request_lora(sp.lora_request, sp.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
@@ -1595,9 +1582,6 @@ class DiffusionWorker:
                 sampling.lora_scale,
             )
 
-        if self.lora_manager is None:
-            return
-
         lora_request: LoRARequest | list[LoRARequest] | None = None
         lora_scale: float | list[float] = 1.0
         for request_id in scheduler_output.scheduled_request_ids:
@@ -1606,6 +1590,16 @@ class DiffusionWorker:
                 lora_request, lora_scale = entry
                 break
 
+        self._set_request_lora(lora_request, lora_scale)
+
+    def _set_request_lora(
+        self, lora_request: LoRARequest | list[LoRARequest] | None, lora_scale: float | list[float]
+    ) -> None:
+        pipeline = getattr(self.model_runner, "pipeline", None)
+        if lora_request and getattr(pipeline, "supports_dynamic_lora", True) is False:
+            raise ValueError("Request-level LoRA is unsupported by this diffusion pipeline configuration.")
+        if self.lora_manager is None:
+            return
         try:
             self.lora_manager.set_request_adapters(lora_request, lora_scale)
         except Exception as exc:
