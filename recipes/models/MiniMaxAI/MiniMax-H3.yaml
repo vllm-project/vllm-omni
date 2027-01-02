@@ -39,11 +39,22 @@ model:
     docker:
       note: "The H3 images bundle CUDA/ROCm and media dependencies, but predate the merged modular MiniMax-H3 pipeline. Clone current vLLM-Omni main; Docker mounts it read-only and prepends it to PYTHONPATH."
     pip:
+      note: >-
+        NVIDIA CUDA 13.2 wheels for vLLM and vLLM-Omni. To edit Omni, skip
+        this block and use the source install in the guide below.
       command: |
-        uv venv
-        source .venv/bin/activate
-        uv pip install --torch-backend=cu130 vllm==0.33.0
-      note: "H3 also needs current vLLM-Omni main for the modular FL2VA/Ref2VA pipeline — see the extra install block below."
+        uv venv --python 3.12 --seed .venv-h3-wheel
+        source .venv-h3-wheel/bin/activate
+        uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
+          --extra-index-url https://download.pytorch.org/whl/cu132 \
+          --index-strategy unsafe-best-match
+        OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+        uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+          --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+        export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+        export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
+        uv pip check
   architecture: dense
   parameter_count: "64B"
   active_parameters: "64B"
@@ -593,17 +604,6 @@ dependencies:
   - note: "Gated checkpoint — request access on the model card, then download it locally. Serve the root directory: both DiTs remain in subdirectories while the modular service shares the encoder and VAEs."
     command: "hf download MiniMaxAI/MiniMax-H3 --local-dir /path/to/MiniMax-H3"
     install_modes: [pip, docker]
-  - note: "Ascend pip path: build vLLM v0.26.0 with the NPU target and vLLM Ascend from the matching release branch. This replaces the CUDA wheel shown in the pip tab above."
-    command: |
-      git clone --depth 1 --branch v0.26.0 https://github.com/vllm-project/vllm.git
-      cd vllm && VLLM_TARGET_DEVICE=empty pip install -e . && cd ..
-      git clone --depth 1 --branch releases/v0.26.0rc https://github.com/vllm-project/vllm-ascend.git
-      cd vllm-ascend && git submodule update --init --recursive && pip install -e . && cd ..
-    install_modes: [pip]
-    brand: Huawei
-  - note: "pip path only: install current vLLM-Omni main for the modular MiniMax-H3 pipeline."
-    command: "git clone --depth 1 https://github.com/vllm-project/vllm-omni.git /path/to/vllm-omni && cd /path/to/vllm-omni && uv pip install -e ."
-    install_modes: [pip]
   - note: "Optional FastH3 adapters: download the Dense / Data-Free baseline and the recommended VSA / Data-Free artifact under the already-mounted H3 root. FastH3 preview v1 serves T2VA only and is fused at startup."
     command: |
       hf download FastVideo/FastVideo-FastH3-4-step-Preview-v1-LoRA \
@@ -624,11 +624,6 @@ dependencies:
     install_modes: [pip]
     brand: NVIDIA
     optional: true
-  - note: "Optional pip extra for explicitly comparing FA4 on datacenter Blackwell. The generated B300/GB200 route uses the TRTLLM_ATTN default; RTX PRO 5000 and the two-GPU RTX routes use CUDNN_ATTN."
-    command: "cd /path/to/vllm-omni && uv pip install -e '.[fa4]'"
-    install_modes: [pip]
-    brand: NVIDIA
-    optional: true
   - note: "Docker path only: clone current vLLM-Omni main to the path mounted by the generated command so it overrides the older package in the image."
     command: "git clone --depth 1 https://github.com/vllm-project/vllm-omni.git /path/to/vllm-omni"
     install_modes: [docker]
@@ -645,6 +640,16 @@ variants:
     vram_minimum_gb: 202
     description: "BF16 modular service — two 66.3 GB DiTs share the 51.5 GB Qwen3-VL encoder and ~10.6 GB VAEs. Use --task-type fl2va or ref2va on memory-constrained profiles to load one DiT."
     hardware_overrides:
+      amd:
+        install:
+          pip:
+            note: >-
+              For ROCm, start in an environment with the ROCm build of vLLM
+              0.36.0. The recipe's ROCm image is also available on the Docker tab.
+            command: |
+              git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git && cd vllm-omni
+              VLLM_OMNI_TARGET_DEVICE=rocm uv pip install -e .
+              uv pip check
       dgx_spark_gb10:
         extra_args:
           - "--num-gpus"
@@ -666,6 +671,15 @@ variants:
           VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "7200"
       ascend_950pr:
         docker_image: "quay.io/ascend/vllm-omni:minimax-h3"
+        install:
+          pip:
+            note: "Run inside the matching vLLM-Ascend container (quay.io/atlas-ci/vllm-ascend:v0.36.0-a5)."
+            command: |
+              git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git && cd vllm-omni
+              VLLM_OMNI_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation \
+                --extra-index-url https://ascend.devcloud.huaweicloud.com/cann/pypi/simple
+              export VLLM_WORKER_MULTIPROC_METHOD=spawn
+              python -m pip check
         extra_args:
           - "--num-gpus"
           - "1"
@@ -894,26 +908,75 @@ guide: |
 
   ### pip
 
-  H3 support ships in vLLM-Omni rather than the `vllm` wheel, so the pip path needs a
-  current source checkout:
+  On Linux with `uv` and a CUDA 13.2 compatible driver, choose **one** of
+  the following installs. Start in a fresh shell and an empty directory.
+
+  #### CUDA wheels
+
+  The NVIDIA pip tab installs cuDNN 9.25.1 separately for correct
+  `CUDNN_ATTN` output. This keeps Torch's cuDNN 9.24 dependency intact.
+  In a new shell, reactivate the wheel environment, set
+  `OMNI_CUDNN_RUNTIME_DIR` and repeat both exports below.
 
   ```bash
-  uv venv
-  source .venv/bin/activate
-  uv pip install --torch-backend=cu130 vllm==0.33.0
-  git clone --depth 1 https://github.com/vllm-project/vllm-omni.git /path/to/vllm-omni
-  cd /path/to/vllm-omni
-  uv pip install -e .
+  uv venv --python 3.12 --seed .venv-h3-wheel
+  source .venv-h3-wheel/bin/activate
+  uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
+    --extra-index-url https://download.pytorch.org/whl/cu132 \
+    --index-strategy unsafe-best-match
+  OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+  uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+    --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+  export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+  export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
+  uv pip check
   ```
 
-  The generated datacenter Blackwell route uses the default `TRTLLM_ATTN`; RTX PRO 5000 and the two-GPU RTX profiles use `CUDNN_ATTN`. These routes need no
-  FlashAttention-4 install. Install the optional extra only when explicitly comparing FA4:
-  `uv pip install -e '.[fa4]'`.
+  #### vLLM-Omni from source on CUDA
+
+  Use this option to edit Omni. It pairs the `v0.36.0` checkout with the
+  matching vLLM wheel. Git is required.
+
+  ```bash
+  git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git && cd vllm-omni
+  uv venv --python 3.12 --seed .venv-h3-source
+  source .venv-h3-source/bin/activate
+  VLLM_OMNI_TARGET_DEVICE=cuda uv pip install -e . vllm==0.36.0 \
+    --index-strategy unsafe-first-match \
+    --extra-index-url https://wheels.vllm.ai/770a0d5eab903ce8c34f7fd24334cb190dabae94/cu132 \
+    --extra-index-url https://download.pytorch.org/whl/cu132
+  python -c 'from vllm._version import __version__, __commit_id__; print(__version__, __commit_id__)'
+
+  OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+  uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+    --require-hashes -r requirements/cudnn-runtime.txt
+  export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+  export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
+  uv pip check
+  ```
+
+  Expect vLLM `0.36.0` and commit `g770a0d5ea`. In a new shell, reactivate
+  the source environment, set `OMNI_CUDNN_RUNTIME_DIR` and repeat both exports.
+  For another Omni revision, use the **Build wheel from source** section of
+  `docs/getting_started/installation/gpu/cuda.inc.md` in that checkout.
+
+  The [source guide](https://github.com/vllm-project/vllm-omni/blob/v0.36.0/docs/getting_started/installation/gpu/cuda.inc.md)
+  reports a cuDNN test on L20X with vLLM 0.34.0 and `cu130`. That test has
+  not been repeated on 0.36.0 with `cu132`. Native H100 and full CI validation
+  remain pending. The H3 measurements below apply only to their original environments.
+
+  For ROCm or Ascend, select the matching hardware in the command builder
+  for platform-specific installation instructions.
+
+  B300 and GB200 use `TRTLLM_ATTN` by default. DGX Spark, RTX PRO 5000
+  and the two-GPU RTX profiles use `CUDNN_ATTN`. None requires FA4.
+  Skip the `[fa4]` extra with vLLM 0.36.0. It pulls in FlashAttention-4
+  4.0.0b33, which requires `apache-tvm-ffi>=0.1.12`, while vLLM pins
+  `apache-tvm-ffi==0.1.11`.
 
   ## Launch — two 24/32 GB GPUs with distributed layerwise offload
-
-  vLLM-Omni includes a low-memory TP2 path for H3. Install the current vLLM-Omni
-  source checkout as shown above.
 
   The two-GPU profile combines TP2 with distributed layerwise offload (DLO). Each rank
   keeps its rank-local TP shard in pinned host memory; `--dlo-no-use-allgather` streams
@@ -1023,8 +1086,7 @@ guide: |
   ```
 
   Omitting the attention flag is intentional: current datacenter Blackwell builds default to
-  dense BF16 `TRTLLM_ATTN`. Install `[fa4]` and add `--diffusion-attention-backend FLASH_ATTN`
-  only for an explicit FA4 comparison.
+  dense BF16 `TRTLLM_ATTN`.
 
   ### Optional lossy attention: SAGE + Skip-Softmax
 

@@ -34,11 +34,22 @@ model:
     docker:
       note: "The images bundle vLLM 0.33.0 and vLLM-Omni with MiniMax-H3-Image support (CUDA 13.0, or ROCm 10.0 for AMD)."
     pip:
+      note: >-
+        NVIDIA CUDA 13.2 wheels for vLLM and vLLM-Omni. To edit Omni, skip
+        this block and use the source install in the guide below.
       command: |
-        uv venv --python 3.12 --seed && source .venv/bin/activate
-        uv pip install vllm==0.33.0 --torch-backend=cu130
-        git clone https://github.com/vllm-project/vllm-omni.git && cd vllm-omni && uv pip install -e .
-      note: "MiniMax-H3-Image support is in vLLM-Omni source; install it on top of vLLM 0.33.0."
+        uv venv --python 3.12 --seed .venv-h3-wheel
+        source .venv-h3-wheel/bin/activate
+        uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
+          --extra-index-url https://download.pytorch.org/whl/cu132 \
+          --index-strategy unsafe-best-match
+        OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+        uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+          --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+        export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+        export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
+        uv pip check
   architecture: dense
   # 33.1B DiT + 33.4B Qwen3-VL text encoder (loaded from MiniMaxAI/MiniMax-H3) + 0.58B VAE.
   parameter_count: "67B"
@@ -98,6 +109,16 @@ variants:
     vram_minimum_gb: 153
     description: "BF16 checkpoint: 66 GB DiT, 67 GB Qwen3-VL text encoder, 2.3 GB FP32 VAE. Peak per GPU on H200: 81.3 GiB (SP 4), 52.2 GiB (TP 2 × SP 2), 36.2 GiB (TP 4), 63.3 GiB (2 GPUs, TP 2)."
     hardware_overrides:
+      amd:
+        install: &rocm_install
+          pip:
+            note: >-
+              For ROCm, start in an environment with the ROCm build of vLLM
+              0.36.0. The recipe's ROCm image is also available on the Docker tab.
+            command: |
+              git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git && cd vllm-omni
+              VLLM_OMNI_TARGET_DEVICE=rocm uv pip install -e .
+              uv pip check
       # Configuration-only: SP 4 does not fit 80 GB, so H100 shards the DiT with TP 4.
       h100:
         extra_args:
@@ -136,6 +157,8 @@ variants:
       - '{"mode":"layer","components":["dit","text_encoder"]}'
 
     hardware_overrides:
+      amd:
+        install: *rocm_install
       rtx_4090:
         extra_args:
           - "--tensor-parallel-size"
@@ -143,15 +166,7 @@ variants:
 
 compatible_strategies: []
 
-hardware_overrides:
-  mi300x:
-    install_note: "Use the vllm/vllm-omni:minimax-h3-image-rocm image; the pip command installs CUDA wheels."
-  mi325x:
-    install_note: "Use the vllm/vllm-omni:minimax-h3-image-rocm image; the pip command installs CUDA wheels."
-  mi350x:
-    install_note: "Use the vllm/vllm-omni:minimax-h3-image-rocm image; the pip command installs CUDA wheels."
-  mi355x:
-    install_note: "Use the vllm/vllm-omni:minimax-h3-image-rocm image; the pip command installs CUDA wheels."
+hardware_overrides: {}
 
 strategy_overrides: {}
 
@@ -193,6 +208,70 @@ guide: |
 
   `model_index.json` names the base repository for the text encoder; vLLM-Omni
   downloads only that folder. Plan for about 127 GB of disk.
+
+  ## Prerequisites
+
+  On Linux with `uv` and a CUDA 13.2 compatible driver, choose **one** of
+  the following installs. Start in a fresh shell and an empty directory.
+
+  ### CUDA wheels
+
+  The NVIDIA pip tab installs cuDNN 9.25.1 separately for correct
+  `CUDNN_ATTN` output. This keeps Torch's cuDNN 9.24 dependency intact.
+  In a new shell, reactivate the wheel environment, set
+  `OMNI_CUDNN_RUNTIME_DIR` and repeat both exports below.
+
+  ```bash
+  uv venv --python 3.12 --seed .venv-h3-wheel
+  source .venv-h3-wheel/bin/activate
+  uv pip install vllm==0.36.0 vllm-omni==0.36.0 \
+    --extra-index-url https://download.pytorch.org/whl/cu132 \
+    --index-strategy unsafe-best-match
+  OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+  uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+    --require-hashes -r https://raw.githubusercontent.com/vllm-project/vllm-omni/v0.36.0/requirements/cudnn-runtime.txt
+  export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+  export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
+  uv pip check
+  ```
+
+  ### vLLM-Omni from source on CUDA
+
+  Use this option to edit Omni. It pairs the `v0.36.0` checkout with the
+  matching vLLM wheel. Git is required.
+
+  ```bash
+  git clone --depth 1 --branch v0.36.0 https://github.com/vllm-project/vllm-omni.git && cd vllm-omni
+  uv venv --python 3.12 --seed .venv-h3-source
+  source .venv-h3-source/bin/activate
+  VLLM_OMNI_TARGET_DEVICE=cuda uv pip install -e . vllm==0.36.0 \
+    --index-strategy unsafe-first-match \
+    --extra-index-url https://wheels.vllm.ai/770a0d5eab903ce8c34f7fd24334cb190dabae94/cu132 \
+    --extra-index-url https://download.pytorch.org/whl/cu132
+  python -c 'from vllm._version import __version__, __commit_id__; print(__version__, __commit_id__)'
+
+  OMNI_CUDNN_RUNTIME_DIR="$VIRTUAL_ENV/omni-cudnn-runtime"
+  uv pip install --target "$OMNI_CUDNN_RUNTIME_DIR" --no-deps --only-binary=:all: \
+    --require-hashes -r requirements/cudnn-runtime.txt
+  export LD_PRELOAD="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib/libcudnn.so.9${LD_PRELOAD:+:$LD_PRELOAD}"
+  export LD_LIBRARY_PATH="$OMNI_CUDNN_RUNTIME_DIR/nvidia/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  python -c 'import torch; assert torch.backends.cudnn.version() == 92501'
+  uv pip check
+  ```
+
+  Expect vLLM `0.36.0` and commit `g770a0d5ea`. In a new shell, reactivate
+  the source environment, set `OMNI_CUDNN_RUNTIME_DIR` and repeat both exports.
+  For another Omni revision, use the **Build wheel from source** section of
+  `docs/getting_started/installation/gpu/cuda.inc.md` in that checkout.
+
+  The [source guide](https://github.com/vllm-project/vllm-omni/blob/v0.36.0/docs/getting_started/installation/gpu/cuda.inc.md)
+  reports a cuDNN test on L20X with vLLM 0.34.0 and `cu130`. That test has
+  not been repeated on 0.36.0 with `cu132`. Native H100 and full CI validation
+  remain pending. The H3 measurements below apply only to their original environments.
+
+  For ROCm, select the matching hardware in the command builder
+  for platform-specific installation instructions.
 
   ## Request contract
 
