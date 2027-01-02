@@ -184,8 +184,11 @@ This experimental path requires a BF16 checkpoint, the Ascend Laser backend
 [MindIE-SD Ulysses encoder](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1296).
 Install the [QK operators](https://gitcode.com/Ascend/MindIE-SD/merge_requests/1200) for QK INT8.
 PV INT8 also needs `laser_pv_only` for BF16 Q/K or `laser_vpack` and `laser_pv_fuse` for INT8 Q/K.
-The [integration snapshot](https://gitcode.com/dangkan/MindIE-SD/tree/1869f3e66bfc0f0ce9886c06ba70ef21ff935175)
-contains the encoder and all native operators for building the full combination.
+The [integration snapshot](https://gitcode.com/dangkan/MindIE-SD/tree/01e88b165b5addbb890a199297838542c40914cc)
+includes the native operators and accepts sequence lengths at runtime in the
+Ulysses encoder, receive layout and indexed modulation kernels. This lets
+successive requests reuse compiled kernels across lengths. A change in
+shard alignment can still require new kernels.
 Use the same settings on every worker before the model loads. Each setting accepts `0` or `1`.
 
 `ATTN_QUANT_PROJECTION` selects BF16 (0) or dynamic INT8 (1) computation for the main DiT's
