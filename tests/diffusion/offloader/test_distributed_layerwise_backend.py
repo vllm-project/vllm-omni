@@ -2115,7 +2115,7 @@ class TestMmapWeightLoading:
     def test_tiered_cache_does_not_reserve_allocated_host_slots_twice(self, tiered_dit, monkeypatch):
         pipeline, backend, weights = tiered_dit
         size = weights["transformer.blocks.0.weight"].nbytes
-        monkeypatch.setattr(block_cache, "_available_ram", Mock(side_effect=[(1 << 30) + size, 1 << 30]))
+        monkeypatch.setattr(block_cache, "_available_ram", Mock(side_effect=[(4 << 30) + size, 4 << 30]))
         monkeypatch.setattr(block_cache, "_device_headroom", lambda device, reserved: 0)
         for name in ("memory_allocated", "memory_reserved", "max_memory_allocated"):
             monkeypatch.setattr(torch.accelerator, name, lambda _: 0)

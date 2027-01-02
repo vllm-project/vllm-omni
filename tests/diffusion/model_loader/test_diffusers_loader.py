@@ -1381,6 +1381,88 @@ def test_text_encoder_allgather_rejects_unsupported_online_quantization(monkeypa
         loader.load_model(load_device="cpu")
 
 
+@pytest.mark.parametrize("plan_result", [None, "partial"])
+def test_explicit_direct_io_rejects_unplanned_selected_components(monkeypatch, plan_result):
+    config = _compact_layer_offload_config(["dit", "text_encoder"], {})
+    config.parallel_config.data_parallel_size = 1
+    config.diffusion_offload_config["checkpoint_read_backend"] = "direct_io"
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    model.text_encoder = nn.Linear(2, 2, bias=False)
+
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_a, **_kw: model)
+    monkeypatch.setattr(loader, "load_weights", lambda *_a, **_kw: pytest.fail("fallback ordinary loading"))
+    result = HostWeightPlanResult(
+        HostWeightPlan(
+            backing_kind="checkpoint_mmap",
+            bindings={"transformer.weight": TensorBinding("weight", "unused")},
+            planned_source_prefixes=frozenset({"transformer."}),
+            checkpoint_read_backend="direct_io",
+        )
+        if plan_result == "partial"
+        else None,
+        "text encoder incompatible",
+    )
+
+    def build_plan(*_a, **kwargs):
+        assert kwargs["checkpoint_read_backend"] == "direct_io"
+        return result
+
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", build_plan)
+    with pytest.raises(RuntimeError, match="requires bindings for every selected DLO component.*text_encoder"):
+        loader.load_model(load_device="cpu")
+
+
+@pytest.mark.parametrize(
+    ("initial_backend", "final_backend"),
+    [(None, "direct_io"), ("direct_io", "mmap")],
+)
+def test_checkpoint_backend_uses_post_initialization_offload_policy(monkeypatch, initial_backend, final_backend):
+    from vllm_omni.diffusion.offloader.config import resolve_offload
+
+    config = _compact_layer_offload_config(["dit"], {})
+    config.parallel_config.data_parallel_size = 1
+    if initial_backend is None:
+        config.diffusion_offload_config = None
+    else:
+        config.diffusion_offload_config["checkpoint_read_backend"] = initial_backend
+    resolve_offload(config)
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    ordinary_calls = []
+    plan_backends = []
+
+    def init_model(*_args, **_kwargs):
+        config.diffusion_offload_config = {
+            "mode": "layer",
+            "components": ["dit"],
+            "checkpoint_read_backend": final_backend,
+        }
+        config.__dict__.pop("_resolved_diffusion_offload", None)
+        return model
+
+    def build_plan(*_args, **kwargs):
+        plan_backends.append(kwargs["checkpoint_read_backend"])
+        return HostWeightPlanResult(None, "incompatible test checkpoint")
+
+    monkeypatch.setattr(loader, "_init_from_load_format", init_model)
+    monkeypatch.setattr(loader_module, "build_checkpoint_mmap_plan", build_plan)
+    monkeypatch.setattr(loader, "load_weights", lambda *_args: ordinary_calls.append("load"))
+    monkeypatch.setattr(loader, "_process_weights_after_loading", lambda *_args: ordinary_calls.append("process"))
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _model: None)
+
+    if final_backend == "direct_io":
+        with pytest.raises(RuntimeError, match="Direct checkpoint loading requires bindings"):
+            loader.load_model(load_device="cpu")
+        assert ordinary_calls == []
+    else:
+        assert loader.load_model(load_device="cpu") is model
+        assert ordinary_calls == ["load", "process"]
+    assert plan_backends == [final_backend]
+
+
 def test_dit_allgather_ignores_unsupported_quantization_on_unselected_encoder(monkeypatch):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
 

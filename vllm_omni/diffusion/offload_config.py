@@ -47,6 +47,13 @@ class OffloadMode(str, Enum):
     LAYER = "layer"
 
 
+class CheckpointReadBackend(str, Enum):
+    """File access for checkpoint-backed distributed layerwise offload."""
+
+    MMAP = "mmap"
+    DIRECT_IO = "direct_io"
+
+
 class DLOTransfer(str, Enum):
     """How one component's next block reaches the device."""
 
@@ -70,6 +77,7 @@ class ParsedDiffusionOffloadConfig:
     components: frozenset[str]
     layer_options: Mapping[str, LayerOffloadOptions]
     pin_memory: bool | None = None
+    checkpoint_read_backend: CheckpointReadBackend | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "layer_options", FrozenMapping(self.layer_options))
@@ -127,11 +135,11 @@ def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig |
         raise TypeError(f"diffusion_offload_config must be a mapping, got {type(value).__name__}")
 
     _validate_string_keys(value, "diffusion_offload_config")
-    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory"})
+    unknown = sorted(set(value) - {"mode", "components", "layer_options", "pin_memory", "checkpoint_read_backend"})
     if unknown:
         raise ValueError(
             f"Unknown diffusion_offload_config field(s): {', '.join(unknown)}; "
-            "choose from: mode, components, layer_options, pin_memory"
+            "choose from: mode, components, layer_options, pin_memory, checkpoint_read_backend"
         )
     if "mode" not in value:
         raise ValueError("diffusion_offload_config requires 'mode'")
@@ -160,6 +168,18 @@ def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig |
     if pin_memory is not None and type(pin_memory) is not bool:
         raise TypeError("diffusion_offload_config.pin_memory must be a bool")
 
+    checkpoint_read_backend = (
+        _parse_enum(value["checkpoint_read_backend"], CheckpointReadBackend, "checkpoint_read_backend")
+        if "checkpoint_read_backend" in value
+        else None
+    )
+    if checkpoint_read_backend is not None and mode is not OffloadMode.LAYER:
+        raise ValueError("checkpoint_read_backend requires mode='layer'")
+    if checkpoint_read_backend is CheckpointReadBackend.DIRECT_IO and any(
+        settings.weight_transfer is DLOTransfer.ALLGATHER for settings in layer_options.values()
+    ):
+        raise ValueError("checkpoint_read_backend='direct_io' requires rank-local weight transfers")
+
     if mode is OffloadMode.MODULE and raw_layer_options:
         raise ValueError(
             "diffusion_offload_config.layer_options requires mode='layer'; "
@@ -174,6 +194,7 @@ def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig |
         components=components,
         layer_options=layer_options,
         pin_memory=pin_memory,
+        checkpoint_read_backend=checkpoint_read_backend,
     )
 
 

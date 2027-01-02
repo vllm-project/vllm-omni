@@ -228,10 +228,11 @@ To stream Qwen on a single GPU, explicitly select both `dit` and
 existing one-shot encoder plan. The encoder reuses the mapped CPU weights
 for embeddings and other non-block modules across device transfers.
 Selecting only `dit` leaves text encoder and VAE loading unchanged.
-If only the text encoder fails mmap preflight, the loader rebuilds that
-encoder on CPU and keeps the DiT mapped. The replacement encoder reuses
-the pipeline's bounded allocator cache. The explicit H3 file-backed switch
-still requires valid bindings.
+With the default checkpoint policy, a text-encoder-only binding preflight
+failure rebuilds that encoder on CPU while keeping eligible DiT weights
+checkpoint-backed. The replacement encoder reuses the pipeline's bounded
+allocator cache. Explicit `checkpoint_read_backend` set to `direct_io`
+requires valid bindings for every selected DLO component.
 
 DLO infers the block layout on meta. On a miss it packs the runtime layout
 from checkpoint views. A RAM hit skips packing. A device hit also skips
@@ -240,7 +241,7 @@ the upload. With no cache space, the two staging slots still serve misses.
 The pipeline calls `begin_step` once per sampling step. The first step
 records the existing request peak and runs without extra device blocks.
 Subsequent steps account for the measured workspace and reusable allocator
-pages. The host budget reserves 1 GiB of headroom. Available RAM already
+pages. The host budget reserves 4 GiB of headroom. Available RAM already
 reflects the two shared pinned staging slots.
 The runner retains its request-wide high-water mark. The ring leaves the
 first block of the next pass to its first-use hook so that it observes the

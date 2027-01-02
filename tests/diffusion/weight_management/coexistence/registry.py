@@ -113,7 +113,6 @@ OFFLOADER_IMPORT_ALLOWLIST: frozenset[str] = frozenset(
         "models/magi2/pipeline_magi2.py",
         "models/minimax_h3/encoder.py",
         "models/minimax_h3/fasth3.py",
-        "models/minimax_h3/file_backed_offload.py",
         "models/minimax_h3/minimax_h3_blocks.py",
         "models/minimax_h3/minimax_h3_transformer.py",
         "models/minimax_h3/pipeline_minimax_h3.py",

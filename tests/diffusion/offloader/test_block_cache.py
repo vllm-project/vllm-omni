@@ -100,11 +100,25 @@ def test_budget_reserves_workspace_without_counting_live_kv_twice(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 7 * GiB)
     monkeypatch.setattr(block_cache, "_device_headroom", lambda device, reserved: 8 * GiB)
     cache = BlockCache([GiB] * 12, torch.device("cuda"))
-    assert cache.budget(GiB, 2 * GiB) == (3 * GiB, 5 * GiB)
+    assert cache.budget(GiB, 2 * GiB) == (0, 5 * GiB)
 
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 9 * GiB)
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 9 * GiB)
-    assert cache.budget(GiB, 2 * GiB) == (3 * GiB, 4 * GiB)
+    assert cache.budget(GiB, 2 * GiB) == (0, 4 * GiB)
+
+
+@pytest.mark.parametrize(
+    ("available", "cached_ram", "expected"),
+    [(4 * GiB - 1, 0, 0), (4 * GiB, 0, 0), (4 * GiB + 1, 0, 1), (3 * GiB, 2 * GiB, GiB), (-GiB, 6 * GiB, GiB)],
+)
+def test_budget_reserves_four_gib_of_host_headroom(monkeypatch, available, cached_ram, expected):
+    monkeypatch.setattr(block_cache, "_available_ram", lambda: available)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: GiB)
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: GiB)
+    monkeypatch.setattr(torch.accelerator, "max_memory_allocated", lambda _: GiB)
+    monkeypatch.setattr(block_cache, "_device_headroom", lambda device, reserved: 8 * GiB)
+    cache = BlockCache([GiB] * 6, torch.device("cuda"), workspace=0)
+    assert cache.budget(cached_ram, 0) == (expected, 6 * GiB)
 
 
 def test_second_pass_excludes_released_weights_from_request_peak(monkeypatch):

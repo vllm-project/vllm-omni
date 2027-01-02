@@ -21,7 +21,6 @@ def clean_prompt_cache_environment(monkeypatch):
 @pytest.mark.parametrize(
     ("setting", "value"),
     [
-        ("additional_config", {"minimax_h3_file_backed_offload": True}),
         ("diffusion_offload_config", {}),
         ("enable_cpu_offload", True),
         ("enable_submodule_offload", True),
@@ -34,8 +33,7 @@ def clean_prompt_cache_environment(monkeypatch):
     ],
 )
 def test_unified_rejects_legacy_offload_settings(setting, value):
-    field = "minimax_h3_file_backed_offload" if setting == "additional_config" else setting
-    with pytest.raises(ConfigError, match=field) as error:
+    with pytest.raises(ConfigError, match=setting) as error:
         OmniDiffusionConfig(weight_backend="unified", **{setting: value})
     assert "--weight-backend legacy" in str(error.value)
 

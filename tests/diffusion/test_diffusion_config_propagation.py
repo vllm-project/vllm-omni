@@ -46,6 +46,13 @@ def _roundtrip_diffusion_config(**kwargs) -> OmniDiffusionConfig:
     return OmniDiffusionConfig(**{name: value for name, value in diffusion_kwargs.items() if value is not None})
 
 
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("factory", [OmniDiffusionConfig, _roundtrip_diffusion_config])
+def test_removed_minimax_h3_file_backed_offload_setting_is_rejected(factory, value):
+    with pytest.raises(ValueError, match="minimax_h3_file_backed_offload.*removed.*diffusion_offload_config"):
+        factory(model="test-model", additional_config={"minimax_h3_file_backed_offload": value})
+
+
 def test_direct_config_extras_are_independent_dicts():
     first = OmniDiffusionConfig(model="test-model")
     second = OmniDiffusionConfig(model="test-model")

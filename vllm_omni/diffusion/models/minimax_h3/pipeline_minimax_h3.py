@@ -1615,14 +1615,10 @@ class MiniMaxH3Pipeline(
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
         self._encoder_weight_transfer = encoder_weight_transfer(additional_config)
-        file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
-        if not isinstance(file_backed, bool):
-            raise ValueError("minimax_h3_file_backed_offload must be a boolean")
-        self._file_backed_offload = file_backed
         self._offline_checkpoints = resolve_offline_components(additional_config.get("offline_quantization"))
         if self._offline_checkpoints:
-            if file_backed or getattr(od_config.parallel_config, "use_hsdp", False):
-                raise ValueError("offline H3 component loading does not support file-backed offload or HSDP")
+            if getattr(od_config.parallel_config, "use_hsdp", False):
+                raise ValueError("offline H3 component loading does not support HSDP")
             if (
                 getattr(od_config, "lora_path", None)
                 or getattr(od_config, "enable_lora", False)
@@ -1657,23 +1653,6 @@ class MiniMaxH3Pipeline(
             )
         self._latent_clip_cache = LatentClipCache(latent_cache_clips(additional_config), directory=latent_directory)
         self.device = get_local_device()
-        if file_backed:
-            if (
-                not current_omni_platform.is_cuda()
-                or self.device.type != "cuda"
-                or od_config.num_gpus != 1
-                or self.parallel_config.use_hsdp
-            ):
-                raise ValueError("MiniMax H3 file-backed offload requires a single CUDA GPU without HSDP")
-            if not od_config.enforce_eager or od_config.step_execution or od_config.streaming_output:
-                raise ValueError("MiniMax H3 file-backed offload requires eager, non-streaming full-request execution")
-            if (
-                resolve_offload_strategy(od_config) is not OffloadStrategy.NONE
-                or od_config.host_weight_runtime_mode != "disabled"
-                or od_config.weight_transfer_config is not None
-                or getattr(od_config, "weight_sharing", None) is not None
-            ):
-                raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
         self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
         offload = resolve_offload(od_config)
         self._encoder_weight_transfer = (
@@ -1698,12 +1677,6 @@ class MiniMaxH3Pipeline(
             raise ValueError(
                 "MiniMax H3 does not support local text encoding with external media conditioning; "
                 "set text_encoder=false or enable vae_encoder"
-            )
-        if file_backed:
-            self._adopt_file_backed_offload(
-                od_config,
-                load_transformer=od_config.model_loaded.get("transformer", True),
-                load_text_encoder=self.load_text_encoder,
             )
         self._encoder_modules = ["text_encoder"] if self.load_text_encoder else []
         self._PROFILER_TARGETS = list(type(self)._PROFILER_TARGETS)
@@ -1741,14 +1714,6 @@ class MiniMaxH3Pipeline(
             str(od_config.model),
         )
         control_path = od_config.controlnet_model_path
-        if file_backed and (
-            modular
-            or self.partition != "fl2va"
-            or od_config.quantization_config is not None
-            or od_config.lora_path
-            or control_path
-        ):
-            raise ValueError("MiniMax H3 file-backed offload requires native BF16 FL2VA without LoRA or ControlNet")
         if control_path:
             if not Path(control_path).is_file() or Path(control_path).suffix != ".safetensors":
                 raise ValueError("--controlnet-model-path must be a local original .safetensors file")
@@ -1999,8 +1964,7 @@ class MiniMaxH3Pipeline(
         if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         self._requires_checkpoint_mmap = (
-            not file_backed
-            and not force_canonical_load
+            not force_canonical_load
             and _can_init_dit_on_meta(od_config, resolved_offload)
             and type(self)._transformer_cls is None
             and not modular
@@ -2008,7 +1972,7 @@ class MiniMaxH3Pipeline(
             and transformer_quant_config is None
             and ref_quant_config is None
         )
-        stage_components = file_backed or (
+        stage_components = (
             self._requires_checkpoint_mmap
             and current_omni_platform.is_cuda()
             and self.device.type == "cuda"
@@ -2020,7 +1984,7 @@ class MiniMaxH3Pipeline(
             and not resolved_offload.uses_allgather(TEXT_ENCODER_COMPONENT)
         )
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed or self._requires_checkpoint_mmap else nullcontext():
+        with torch.device("meta") if self._requires_checkpoint_mmap else nullcontext():
             self.transformer = transformer_cls(
                 od_config,
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
@@ -2197,7 +2161,7 @@ class MiniMaxH3Pipeline(
                         revision=od_config.revision,
                         prefix="text_encoder.",
                         fall_back_to_pt=False,
-                        cpu_fallback_factory=encoder_factory if stage_components and not file_backed else None,
+                        cpu_fallback_factory=encoder_factory if stage_components else None,
                     )
                 )
         else:
@@ -2257,7 +2221,6 @@ class MiniMaxH3Pipeline(
                         path = os.path.join(vae_model_path, name)
                         _check_trust_remote_code(path, _load_component_config(path), od_config.trust_remote_code)
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
-                # The VAE methods only exist while their decoders are staged.
                 self._staged_vae_profiler_targets = [
                     name for name in self._PROFILER_TARGETS if name.startswith(("video_vae.", "audio_vae."))
                 ]
@@ -2295,89 +2258,6 @@ class MiniMaxH3Pipeline(
         )
 
     @staticmethod
-    def _file_backed_offload_selection(
-        *, load_transformer: bool = True, load_text_encoder: bool = True
-    ) -> dict[str, Any]:
-        """Minimal shared-chain selection that replaces the file-backed switch.
-
-        Rank-local transfer keeps each checkpoint-mmap source on the node, and
-        one resident DiT layer is what selects the distributed backend: without
-        it a rank-local selection degrades to plain layerwise offload and the
-        loader stops building a checkpoint-mmap plan.
-        """
-        if not load_transformer:
-            raise ValueError("MiniMax H3 file-backed offload requires the local transformer")
-        components = [DIT_COMPONENT]
-        if load_text_encoder:
-            components.append(TEXT_ENCODER_COMPONENT)
-        layer_options: dict[str, dict[str, Any]] = {DIT_COMPONENT: {"resident_layers": 1}}
-        return {"mode": "layer", "components": components, "layer_options": layer_options}
-
-    @classmethod
-    def _adopt_file_backed_offload(
-        cls,
-        od_config: Any,
-        *,
-        load_transformer: bool = True,
-        load_text_encoder: bool = True,
-    ) -> ResolvedOffload:
-        """Point the file-backed switch at the shared DLO chain."""
-        od_config.diffusion_offload_config = cls._file_backed_offload_selection(
-            load_transformer=load_transformer,
-            load_text_encoder=load_text_encoder,
-        )
-        getattr(od_config, "__dict__", {}).pop("_resolved_diffusion_offload", None)
-        resolved = resolve_offload(od_config)
-        if resolved.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
-            raise ValueError(
-                f"MiniMax H3 file-backed offload resolved to {resolved.strategy.value}; "
-                "it needs a distributed layerwise selection"
-            )
-        return resolved
-
-    def prepare_file_backed_offload(self) -> None:
-        """Claim checkpoint sources after their manifests have been validated."""
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-        from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-
-        from .dit_offload import MiniMaxH3DiTOffloader
-
-        dit_offloader: MiniMaxH3DiTOffloader | None = None
-        covered_sources: set[str] = set()
-        covered_weights: set[str] = set()
-        for source in self.weights_sources:
-            root = Path(source.model_or_path) / (source.subfolder or "")
-            if source.prefix == "transformer.":
-                component = self.transformer
-                dit_offloader = MiniMaxH3DiTOffloader(component, root, self.device)
-                entries = dit_offloader.entries
-            elif source.prefix == "text_encoder.":
-                component = self.text_encoder
-                entries = component.enable_block_offload(root).entries
-            else:
-                continue
-            names = {entry["runtime_name"] for entry in entries if not entry.get("buffer", False)}
-            for module in component.modules():
-                method = getattr(module, "quant_method", None)
-                if not isinstance(method, QuantizeMethodBase):
-                    continue
-                if type(method) is not UnquantizedLinearMethod:
-                    raise ValueError("MiniMax H3 file-backed offload requires native CUDA linear weights")
-                # On CUDA this method needs no resident weights. Use the existing
-                # completion marker so the loader never tries to move meta tensors.
-                method.process_weights_after_loading(module)
-                module._already_called_process_weights_after_loading = True
-            covered_sources.add(source.prefix)
-            covered_weights.update(source.prefix + name for name in names)
-
-        if dit_offloader is None:
-            raise ValueError("MiniMax H3 file-backed offload requires a native DiT checkpoint source")
-        dit_offloader.install_hooks()
-        self._file_backed_dit = dit_offloader
-        self._file_backed_weight_names = covered_weights
-        self.weights_sources = [source for source in self.weights_sources if source.prefix not in covered_sources]
-
-    @staticmethod
     def _media_requires_audio_encoder(media: MiniMaxH3EncoderMediaInput | None) -> bool:
         return media is not None and (
             bool(media.audios)
@@ -2388,7 +2268,7 @@ class MiniMaxH3Pipeline(
 
     @contextmanager
     def _file_backed_vaes(self, *, encode_only: bool = False, media: MiniMaxH3EncoderMediaInput | None = None):
-        """Load and release native VAEs per stage only for file-backed offload."""
+        """Load and release native VAEs per stage for checkpoint-backed DLO."""
         factories = getattr(self, "_file_backed_vae_factories", None)
         if factories is None:
             yield
@@ -2413,8 +2293,7 @@ class MiniMaxH3Pipeline(
                 if self._media_requires_audio_encoder(media):
                     self.audio_vae = audio_factory(encode_only=True, decode_only=False, pin_memory=False)
             else:
-                # DLO used to build these decoders inside the loader's dtype context.
-                with nullcontext() if self._file_backed_offload else set_default_torch_dtype(self.od_config.dtype):
+                with set_default_torch_dtype(self.od_config.dtype):
                     self.video_vae = video_factory(decode_only=True, file_backed=True, pin_memory=False)
                     self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
                 if self.enable_diffusion_pipeline_profiler:
@@ -2439,7 +2318,7 @@ class MiniMaxH3Pipeline(
                 return prefix
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
-        loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
+        loaded_with_prefix: set[str] = set()
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
         for prefix, grouped_weights in groupby(weights, key=source_prefix):
@@ -3146,14 +3025,6 @@ class MiniMaxH3Pipeline(
 
     @contextmanager
     def _resident_dit_layers_on_device(self, *, enabled: bool = True, dit_path: str | None = None):
-        offloader = getattr(self, "_file_backed_dit", None)
-        if offloader is not None and enabled:
-            try:
-                offloader.activate()
-                yield offloader
-            finally:
-                offloader.deactivate()
-            return
         controller = getattr(self, "_dlo_residency_controller", None)
         if controller is None or not enabled:
             yield
@@ -5264,10 +5135,6 @@ class MiniMaxH3Pipeline(
             num_inference_steps=num_steps,
             extra_args=extra,
         )
-        if quality_plan.cache_dit is not None and getattr(self, "_file_backed_offload", False):
-            raise OmniClientError(
-                "MiniMax H3 Cache-DiT cannot be combined with file-backed offload; use quality=lossless."
-            )
         if sampler == "heun" and quality_plan.cache_dit is not None:
             raise OmniClientError("Heun requires uncached model runs; set quality=lossless")
         attention_config = getattr(self.od_config, "diffusion_attention_config", None)

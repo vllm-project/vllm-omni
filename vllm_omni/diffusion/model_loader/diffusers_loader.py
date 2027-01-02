@@ -62,6 +62,7 @@ from vllm_omni.diffusion.offloader.component_utils import encoder_component_type
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
+    CheckpointReadBackend,
     OffloadStrategy,
     resolve_offload,
     validate_disk_backing,
@@ -900,6 +901,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         shared_group = self._get_shared_weight_group()
         if shared_group is not None:
+            resolved_offload = resolve_offload(self.od_config)
+            if (
+                resolved_offload.public is not None
+                and resolved_offload.public.checkpoint_read_backend is CheckpointReadBackend.DIRECT_IO
+            ):
+                raise ValueError("Direct checkpoint loading does not support shared-backbone loading")
             if weight_sharing_backend is None:
                 raise ValueError("shared-backbone loading requires a runner-owned weight-sharing backend")
             return self._load_model_with_shared_backbone(
@@ -909,6 +916,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         skipped_pipeline_load = False
         with set_default_torch_dtype(self.od_config.dtype):
             if self.parallel_config.use_hsdp:
+                resolve_offload(self.od_config)
                 model = self._load_model_with_hsdp(
                     target_device=device,
                     load_format=load_format,
@@ -927,6 +935,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     model = self._init_from_load_format(load_format, target_device, custom_pipeline_name, is_hsdp=False)
 
                 resolved_offload = resolve_offload(self.od_config)
+                explicit_direct_io = (
+                    resolved_offload.public is not None
+                    and resolved_offload.public.checkpoint_read_backend is CheckpointReadBackend.DIRECT_IO
+                )
                 startup_merge = getattr(self.od_config, "lora_application", "runtime") == "startup-merge"
                 distributed_offload = resolved_offload.strategy in (
                     OffloadStrategy.DISTRIBUTED_LAYER_WISE,
@@ -1071,10 +1083,37 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             online_quantization=any(self._has_online_quant(module) for _, module in dit_mmap_modules),
                             has_distilled_lora=has_distilled_lora,
                             encoder_modules=encoder_mmap_modules,
+                            checkpoint_read_backend=resolved_offload.checkpoint_read_backend.value,
                         )
                         self.host_weight_plan = plan_result.plan
 
                 host_weight_plan = self.host_weight_plan
+                if explicit_direct_io:
+                    selected_by_role = {
+                        DIT_COMPONENT: modules.dit_names,
+                        TEXT_ENCODER_COMPONENT: [
+                            name
+                            for name in modules.encoder_names
+                            if encoder_component_type(name, plan) == TEXT_ENCODER_COMPONENT
+                        ],
+                    }
+                    missing = [
+                        name
+                        for role in sorted(resolved_offload.components)
+                        for name in selected_by_role[role] or [role]
+                        if host_weight_plan is None
+                        or not any(binding.startswith(f"{name}.") for binding in host_weight_plan.bindings)
+                    ]
+                    if (
+                        missing
+                        or host_weight_plan is None
+                        or host_weight_plan.checkpoint_read_backend != CheckpointReadBackend.DIRECT_IO.value
+                    ):
+                        reason = getattr(plan_result, "fallback_reason", None) or "no compatible checkpoint plan"
+                        raise RuntimeError(
+                            f"Direct checkpoint loading requires bindings for every selected DLO component: "
+                            f"{missing}; {reason}"
+                        )
 
                 if host_weight_plan is not None:
                     stranded = _meta_components_outside_plan(
@@ -1096,9 +1135,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             f"{getattr(plan_result, 'fallback_reason', None) or 'component preflight failed'})"
                         )
                     logger.info(
-                        "DLO host-weight plan active (%s, %s): skipping ordinary materialization for %s",
+                        "DLO host-weight plan active (%s, %s, read=%s): skipping ordinary materialization for %s",
                         _host_weight_plan_transfer(dit_uses_allgather, dlo_group_size),
                         host_weight_plan.backing_kind,
+                        host_weight_plan.checkpoint_read_backend,
                         sorted(host_weight_plan.planned_source_prefixes) or "legacy DiT sources",
                     )
                     if host_weight_plan.backing_kind != "host_weight_runtime":

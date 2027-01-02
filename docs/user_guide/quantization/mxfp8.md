@@ -310,5 +310,5 @@ omni = Omni(
 - Dual-scale FP4 reconstructs with both scales (omitted `weight_dual_scale` warns and falls back to single-scale); unlike preprocessed FP8 checkpoints above, `native_mx` stages in BF16 and encodes once into MX groups of 32 at load time.
 - Offline VAEs build from original modeling code on CPU before native replacement and resident transfer/staging, require both encoder and decoder enabled, and are rejected by split `vae_decode`.
 - Validation scope on Ascend A5: E2E runs cover mixed `W4A4_MXFP4` + `W8A8_MXFP8` `transformer` and `video_vae` deliveries plus `W4A4_MXFP4` `audio_vae` deliveries; `audio_vae` `W8A8_MXFP8` and `W4A4_MXFP4_DUALSCALE` are covered by unit/kernel tests and not yet E2E validated on an A5 delivery.
-- Requires a standalone H3 partition without HSDP, HWR, file-backed offload, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
+- Requires a standalone H3 partition without HSDP, HWR, ControlNet, LoRA/fused adapters, or combined FL2VA/Ref2VA.
 - Manual A5 test: `pytest -s -v tests/platforms/npu/quant/test_h3_native_mx.py -m 'advanced_model and npu and A5' --run-level advanced_model`. Ascend A5 evidence is validated on `quay.io/ascend/vllm-omni:v0.35.0rc1-a5` (vLLM `0.35.0`, `torch_npu 2.13.0.post1`) and `quay.io/ascend/vllm-omni:v0.34.0-a5` (vLLM `0.34.0`, `torch_npu 2.10.0.post7`).

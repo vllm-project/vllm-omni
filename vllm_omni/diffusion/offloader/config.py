@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any
 
@@ -14,6 +14,7 @@ from vllm_omni.diffusion.offload_config import (
     DIT_COMPONENT,
     OFFLOAD_COMPONENTS,
     TEXT_ENCODER_COMPONENT,
+    CheckpointReadBackend,
     DLOTransfer,
     OffloadMode,
     ParsedDiffusionOffloadConfig,
@@ -54,6 +55,7 @@ class ResolvedOffload:
     transfers: Mapping[str, DLOTransfer]
     pin_memory: bool
     resident_layers: int
+    checkpoint_read_backend: CheckpointReadBackend = CheckpointReadBackend.MMAP
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "transfers", _FrozenMapping(self.transfers))
@@ -97,7 +99,7 @@ def _public_strategy(public: ParsedDiffusionOffloadConfig) -> OffloadStrategy:
     if public.mode is OffloadMode.MODULE:
         return OffloadStrategy.MODEL_LEVEL
 
-    needs_distributed_backend = any(
+    needs_distributed_backend = public.checkpoint_read_backend is not None or any(
         settings.weight_transfer is DLOTransfer.ALLGATHER or settings.resident_layers
         for settings in public.layer_options.values()
     )
@@ -193,6 +195,34 @@ def resolve_offload(config: Any) -> ResolvedOffload:
 
     parallel_config = getattr(config, "parallel_config", None)
     data_parallel_size = int(getattr(parallel_config, "data_parallel_size", 1))
+    requested_backend = public.checkpoint_read_backend if public is not None else None
+    single_gpu = getattr(config, "num_gpus", None) in (None, 1) and all(
+        getattr(parallel_config, name, 1) in (None, 1)
+        for name in (
+            "world_size",
+            "pipeline_parallel_size",
+            "data_parallel_size",
+            "tensor_parallel_size",
+            "sequence_parallel_size",
+            "cfg_parallel_size",
+            "text_encoder_tp_size",
+            "vae_patch_parallel_size",
+        )
+    )
+    direct_io_supported = (
+        resolved.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        and not resolved.any_allgather
+        and single_gpu
+        and not getattr(parallel_config, "use_hsdp", False)
+        and not host_weight_runtime_enabled(config)
+        and not getattr(config, "dlo_host_registration_limit_gib", 0)
+    )
+    if requested_backend is CheckpointReadBackend.DIRECT_IO and not direct_io_supported:
+        raise ValueError(
+            "checkpoint_read_backend='direct_io' requires single-GPU rank-local DLO without HSDP or Host Weight Runtime"
+        )
+    if direct_io_supported and requested_backend is not CheckpointReadBackend.MMAP:
+        resolved = replace(resolved, checkpoint_read_backend=CheckpointReadBackend.DIRECT_IO)
     cache_backend = getattr(config, "cache_backend", None)
     if data_parallel_size > 1 and resolved.any_allgather and cache_backend not in (None, "none"):
         raise ValueError(

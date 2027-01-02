@@ -232,8 +232,6 @@ def _load_selected_state_dict(
             raise ValueError(f"{weights_path}: no VAE weights match prefixes {prefixes!r}")
         state_dict = {name: checkpoint.get_tensor(name) for name in selected}
     if build_dtypes is not None:
-        # assign=True skips the cast performed by a normal load_state_dict copy.
-        # Round through the construction dtype before the decoder's runtime dtype.
         for name, target in model.state_dict().items():
             if name in state_dict:
                 state_dict[name] = state_dict[name].to(build_dtypes[name]).to(target.dtype)
@@ -319,7 +317,6 @@ def _load_file_backed_video_vae(
     build_dtypes = {name: tensor.dtype for name, tensor in model.state_dict().items()}
     model.eval().float()
     if not encode_only:
-        # Plan FP16 linears on meta so BF16 rounding never materializes a full FP32 decoder in RAM.
         install_h3_vae_optimizations(model.decoder, device=device)
     _load_selected_state_dict(model, weights_path, prefixes, build_dtypes=build_dtypes)
     return component_cls(model)
