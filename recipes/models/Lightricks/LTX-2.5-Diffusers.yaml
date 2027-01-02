@@ -4,7 +4,7 @@ meta:
   provider: "Lightricks"
   description: "19B diffusion transformer for joint video and synchronized audio generation, served via vLLM-Omni"
   date_added: 2026-08-11
-  date_updated: 2026-08-15
+  date_updated: 2026-12-05
   tasks:
     - omni
   related_recipes:
@@ -13,6 +13,7 @@ meta:
   hardware:
     h200: verified
     b300: verified
+    mi355x: verified
     dgx_spark_gb10: supported
     rtx_pro_5000: supported
     rtx_pro_6000: supported
@@ -107,7 +108,9 @@ variants:
 
 compatible_strategies: []
 
-hardware_overrides: {}
+hardware_overrides:
+  mi355x:
+    install_note: "Build docker/Dockerfile.rocm (Docker Engine 23.0+); the pip command installs CUDA wheels."
 
 strategy_overrides: {}
 
@@ -303,6 +306,16 @@ omni:
           -F "input_reference=@${FIRST_FRAME};type=image/png" \
           -F 'prompt=The red fox walks forward while the camera tracks alongside.' \
           -o ltx25-full-two-stage-i2v.mp4
+
+notes:
+  - title: "MI355X: 1920x1088 two-stage needs the na3d int64 fix"
+    when:
+      hardware: [mi355x]
+    body: |
+      On ROCm, the DiffVAE decode at 1920x1088x121 faults without
+      [#11731](https://github.com/vllm-project/vllm-omni/pull/11731). The
+      one-stage 960x544 tasks do not need it. Timings and validation scope are
+      in the [MI355X recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LTX/LTX-2.5-MI355X.md).
 
 dependencies:
   - note: "LTX-2.5 support is provided by current vLLM-Omni main."
