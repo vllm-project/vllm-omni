@@ -2,8 +2,30 @@
 
 ## Recommended setup
 
-Use eight GPUs of the same model on one machine. Select your GPU below
-for the launch command. The server handles one request at a time.
+Use **1, 2, 4 or 8 GPUs** of the same model on one machine. The server
+handles one request at a time.
+
+### One, two or four GPUs
+
+Use Sol-Attn 0.5.0 and a vLLM-Omni build that supports multiple pairs of
+MoE heads per FlashInfer worker. In the [interactive recipe](#open-the-interactive-recipe),
+select your GPU and **GPU count** to get the matching parallelism and
+offload settings. Keep tensor parallelism at 1.
+
+The table shows how many of the 40 layers stay on each GPU. The server
+loads the remaining layers from host memory at each denoising step.
+
+| GPU | FlashInfer experts | 1 GPU | 2 GPUs | 4 GPUs |
+| --- | --- | ---: | ---: | ---: |
+| H100 80 GB | FP8 | 0 | 3 | 8 |
+| H200 | FP8 | 4 | 10 | 24 |
+| RTX PRO 6000 | NVFP4 | 3 | 8 | 20 |
+| B200 | NVFP4 | 8 | 20 | 40 |
+| [B300](MAGI-2-B300.md#four-gpus) | NVFP4 | 16 | 40 | 40 |
+
+### Eight GPUs
+
+Select your GPU below for the eight-GPU launch command.
 
 | GPU | Expert format | Layers kept on each GPU | Peak GPU memory with Dense |
 | --- | --- | --- | ---: |
@@ -23,8 +45,8 @@ Startup can use more memory.
 
 Select `sand-ai/MAGI-2` in [vLLM Recipes](https://recipes.vllm.ai/) or
 [open the local preview](../../README.md#open-the-interactive-recipe).
-Choose your GPU under **Hardware**, select the format in the table under
-**Variant**, then choose **Text**.
+Choose **Hardware** and **GPU count**, then select the recommended
+**Variant** and choose **Text**.
 
 ## Start a server
 
@@ -41,8 +63,9 @@ is `False`, [install FlashInfer from source](https://docs.flashinfer.ai/installa
 and repeat the check.
 
 [Prepare the checkpoint](README.md#prepare-the-checkpoint) on the host.
-Reserve 955 GiB for the downloads. FlashInfer stages about 108 GiB of BF16
-experts per worker in host RAM before packing (864 GiB across eight workers).
+Reserve 955 GiB for the downloads. FlashInfer stages about 864 GiB of BF16
+experts in host RAM across the node before packing. Using fewer GPUs
+increases the amount each worker stages.
 Allow additional memory for buffers and layer offload.
 
 ### Run with Docker
@@ -66,7 +89,7 @@ using a checkout with `Magi2VideoPipeline` and the matching vLLM version.
 ### Start serving
 
 Run the command for your GPU in the [setup table](#recommended-setup).
-B300 uses native BF16. Its transformer runs eagerly
+The eight-GPU B300 configuration uses native BF16. Its transformer runs eagerly
 even if you omit the flag.
 
 ### Check the server
@@ -91,7 +114,7 @@ into a four-second video. Adding an image, a video and an audio clip as
 references brought that to **57.11 seconds**.
 
 Each pair in the table shows **Dense → Sol-Attn** in seconds.
-We tested only Dense on B300.
+The eight-GPU B300 measurements used Dense attention only.
 
 | Eight GPUs | Text (s) | First frame (s) | Mixed references (s) |
 | --- | ---: | ---: | ---: |

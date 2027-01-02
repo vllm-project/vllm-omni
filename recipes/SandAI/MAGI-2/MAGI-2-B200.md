@@ -2,6 +2,9 @@
 
 ## Start a server
 
+This example uses eight GPUs. For fewer GPUs, see the
+[one-, two- and four-GPU settings](MAGI-2-CUDA.md#one-two-or-four-gpus).
+
 Use FlashInfer BF16. All 40 layers fit on the GPUs.
 [Prepare the checkpoint](README.md#prepare-the-checkpoint) and open the
 [Docker shell](MAGI-2-CUDA.md#run-with-docker) or use a

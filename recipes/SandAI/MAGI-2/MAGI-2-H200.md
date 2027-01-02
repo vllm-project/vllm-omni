@@ -2,6 +2,9 @@
 
 ## Start a server
 
+This example uses eight GPUs. For fewer GPUs, see the
+[one-, two- and four-GPU settings](MAGI-2-CUDA.md#one-two-or-four-gpus).
+
 Use FlashInfer FP8 and keep eight layers on each GPU. The other 32
 load from host memory during generation.
 [Prepare the checkpoint](README.md#prepare-the-checkpoint) and open the
