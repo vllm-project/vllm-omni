@@ -19,6 +19,14 @@ implemented with clear Diffusers or vLLM-Omni behavior.
 
 For these features, it is recommended to use natively supported pipelines instead.
 
+### Prompt inputs
+
+Pass a text string or a dictionary with `prompt`. Image-only inputs can omit
+the text when `multi_modal_data` supplies the image. An explicit empty string
+is valid. The adapter rejects pretokenized prompts, prompt masks and prompt
+embeddings, including pooled embeddings and their masks. Empty token-ID lists
+are treated as absent and cannot serve as the only input.
+
 ## Model Support
 
 Any model loadable via `DiffusionPipeline.from_pretrained()` should run, including text-to-image, image-to-image, text-to-video, image-to-video, and text-to-audio.
