@@ -100,13 +100,24 @@ def _make_clip_generators(
     request_generators: list[torch.Generator | None],
     clip_index: int,
     device: torch.device,
+    num_outputs_per_prompt: int = 1,
 ) -> list[torch.Generator | None]:
-    return [
-        torch.Generator(device=device).manual_seed((seed if seed is not None else 0) + clip_index)
-        if seed is not None or request_generator is None
-        else request_generator
-        for seed, request_generator in zip(seeds, request_generators)
-    ]
+    """Return one generator slot per output for this clip.
+
+    Each request has one seed and num_outputs_per_prompt generator slots.
+    A seed takes precedence and starts a stream on device at seed + clip_index.
+    The request's outputs draw from that stream in order. Without a seed,
+    use the supplied generators or fall back to clip_index.
+    """
+    generators: list[torch.Generator | None] = []
+    for index, seed in enumerate(seeds):
+        start = index * num_outputs_per_prompt
+        if seed is None and request_generators[start] is not None:
+            generators.extend(request_generators[start : start + num_outputs_per_prompt])
+        else:
+            generator = torch.Generator(device=device).manual_seed((seed if seed is not None else 0) + clip_index)
+            generators.extend([generator] * num_outputs_per_prompt)
+    return generators
 
 
 def _linear_interpolation(
@@ -1258,7 +1269,7 @@ class Wan22S2VPipeline(
             generators = request_generators
         else:
             generators = [request_generators] * batch_size
-        seeds = [sampling.seed for sampling in sampling_params_list for _ in range(num_outputs_per_prompt)]
+        seeds = [sampling.seed for sampling in sampling_params_list]
         request_latents = req.collate_request_tensors("latents", None)
 
         # ---- 1. Text encoding ----
@@ -1388,7 +1399,7 @@ class Wan22S2VPipeline(
 
         try:
             for r in range(num_repeat):
-                clip_generators = _make_clip_generators(seeds, generators, r, device)
+                clip_generators = _make_clip_generators(seeds, generators, r, device, num_outputs_per_prompt)
                 # -- Noise --
                 if r == 0 and request_latents is not None:
                     latents = request_latents.to(device=device, dtype=dtype)

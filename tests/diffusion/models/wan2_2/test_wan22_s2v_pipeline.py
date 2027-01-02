@@ -731,6 +731,48 @@ def _make_s2v_preencode_batch(audio_a, audio_b, **sampling_overrides) -> Diffusi
     )
 
 
+def test_s2v_seeded_outputs_draw_distinct_noise_per_clip() -> None:
+    pipeline = _make_s2v_preencode_pipeline()
+    pipeline.encode_audio.return_value = (torch.zeros(1, 1, 2, 16), 2, 16)
+    audio = np.zeros(16000, dtype=np.float32)
+    batch = _make_s2v_preencode_batch(audio, audio)
+    for request in batch.requests:
+        request.sampling_params.latents = None
+        request.sampling_params.seed = 42
+        request.sampling_params.generator = torch.Generator().manual_seed(42)
+
+    pipeline.forward(batch)
+
+    assert pipeline.diffuse.call_count == 2
+    for clip_index, call in enumerate(pipeline.diffuse.call_args_list):
+        noise = call.kwargs["latents"]
+        generator = torch.Generator().manual_seed(42 + clip_index)
+        expected = torch.stack([torch.randn(noise[0].shape, generator=generator) for _ in range(2)])
+        assert torch.equal(noise[:2], expected)
+        assert torch.equal(noise[2:], expected)
+
+
+def test_s2v_mixed_batch_uses_each_explicit_generator_across_clips() -> None:
+    pipeline = _make_s2v_preencode_pipeline()
+    pipeline.encode_audio.return_value = (torch.zeros(1, 1, 2, 16), 2, 16)
+    audio = np.zeros(16000, dtype=np.float32)
+    batch = _make_s2v_preencode_batch(audio, audio)
+    seeded, explicit = batch.sampling_params_list
+    seeded.latents = explicit.latents = None
+    seeded.seed = 42
+    seeded.generator = torch.Generator().manual_seed(42)
+    explicit.generator = [torch.Generator().manual_seed(seed) for seed in (101, 202)]
+    references = [generator.clone_state() for generator in explicit.generator]
+
+    pipeline.forward(batch)
+
+    assert pipeline.diffuse.call_count == 2
+    for call in pipeline.diffuse.call_args_list:
+        noise = call.kwargs["latents"]
+        expected = torch.stack([torch.randn(noise[0].shape, generator=g) for g in references])
+        assert torch.equal(noise[2:], expected)
+
+
 def _decode_mp4(data: bytes):
     """Return (video frame count, first audio samples) for one encoded container."""
     import io
