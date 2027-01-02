@@ -193,6 +193,8 @@ def get_prompt_language(prompt):
 
 class LongCatImagePipeline(nn.Module, CFGParallelMixin, DiffusionPipelineProfilerMixin, SupportsComponentDiscovery):
     supports_request_batch = False
+    supports_cache_reload: ClassVar[bool] = True
+    default_num_inference_steps: ClassVar[int] = 50
 
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -504,7 +506,7 @@ class LongCatImagePipeline(nn.Module, CFGParallelMixin, DiffusionPipelineProfile
 
         height = req.sampling_params.height or self.default_sample_size * self.vae_scale_factor
         width = req.sampling_params.width or self.default_sample_size * self.vae_scale_factor
-        num_inference_steps = req.sampling_params.num_inference_steps or 50
+        num_inference_steps = req.sampling_params.num_inference_steps or self.default_num_inference_steps
         sigmas = req.sampling_params.sigmas
         generator = req.sampling_params.generator
         guidance_scale = req.sampling_params.guidance_scale
