@@ -760,6 +760,34 @@ class Magi2Attention(nn.Module):
             k = apply_rope(self.k_norm(k, ctx.sizes)[ctx.inv_perm], rope)
         return q, k, v.reshape(rows, groups, dim)[ctx.inv_perm], x
 
+    def _gate(self, x: torch.Tensor, sizes: list[int], *, overlap: bool) -> torch.Tensor:
+        gate = self.linear_g
+        if (
+            _optimized_kernels_enabled(x)
+            and type(gate) is Magi2GroupedLinear
+            and gate.tp_group.world_size == 1
+            and gate.parallel_mode == "column"
+            and gate.quant_method is None
+            and not gate.training
+            and getattr(gate, "_hook_registry", None) is None
+            and gate._compiled_call_impl is None
+            and not gate._forward_pre_hooks
+            and not gate._forward_hooks
+            and "forward" not in vars(gate)
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+        ):
+            from .layers.cuda.attention_gate import try_project_gate
+
+            result = try_project_gate(x, gate.weight, sizes, gate.num_modality)
+            if result is not None:
+                return result
+        if overlap:
+            from .layers.cuda.row_kernels import widen_rows
+
+            return gate(widen_rows(x), sizes)
+        return gate(x.float(), sizes)
+
     def _output(self, out: torch.Tensor, gate: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         """Attention output in the sequence order -> gated and projected, in the modality order."""
 
@@ -786,17 +814,15 @@ class Magi2Attention(nn.Module):
                 and torch.is_inference_mode_enabled()
                 and not current_omni_platform.is_graph_capturing()
             ):
-                from .layers.cuda.row_kernels import widen_rows
-
                 current = torch.accelerator.current_stream(device)
                 stream = _projection_stream(device)
                 stream.wait_stream(current)
                 normalized.record_stream(stream)
                 with stream:
-                    gate = self.linear_g(widen_rows(normalized), ctx.sizes)
+                    gate = self._gate(normalized, ctx.sizes, overlap=True)
                 gate.record_stream(current)
             else:
-                gate = self.linear_g(normalized.float(), ctx.sizes)
+                gate = self._gate(normalized, ctx.sizes, overlap=False)
             del normalized
             out = self.packed_attention(
                 q,
