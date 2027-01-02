@@ -135,6 +135,8 @@ elif DEFAULT_INPUT_WAIT_TIMEOUT_S == 0:
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.scheduler import Scheduler as _SchedulerMixinBase
+
+    from vllm_omni.core.sched.preemption_reserve import PreemptionReserve
 else:
     _SchedulerMixinBase = object
 
@@ -200,6 +202,7 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
     kv_holding_waiting: RequestQueue
     deferred_waiting: set[Request]
     running: list[Request]
+    _preemption_reserve: PreemptionReserve | None = None
     _pending_input_timeout_outputs: dict[str, tuple[int, OmniEngineCoreOutput]]
     _outputs_awaiting_stage_payload: dict[str, tuple[int, OmniEngineCoreOutput]]
 
@@ -864,7 +867,31 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             )
         self.finish_requests(request_ids, RequestStatus.FINISHED_ERROR)
 
+    def _can_reset_running_requests(self) -> bool:
+        """Return whether the model supports replay and every slot is preemptible.
+
+        Chunk receivers may retain a slot while waiting for input. Upstream
+        removes a request from the running list before checking its status.
+        """
+        return getattr(self.vllm_config.model_config, "supports_running_prefix_cache_reset", True) and all(
+            req.status == RequestStatus.RUNNING for req in self.running
+        )
+
     def reset_prefix_cache(self, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
+        """Decline unsafe forced resets before touching reservations, queues or the connector.
+
+        Otherwise delegate both reset flags and return the upstream result.
+        """
+        if reset_running_requests and self.running:
+            if not self._can_reset_running_requests():
+                logger.warning(
+                    "This stage cannot reset running requests; wait for "
+                    "completion or abort them before resetting the prefix cache."
+                )
+                return False
+            if self._preemption_reserve is not None:
+                self._preemption_reserve.on_reset(self.running)
+
         # Upstream uses drop_stale_output for both reset and KV-delivery
         # capacity preemption. Only the explicit reset operation may resume.
         self._resetting_prefix_cache = True

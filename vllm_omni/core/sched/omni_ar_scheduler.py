@@ -37,7 +37,7 @@ from vllm_omni.core.sched.omni_scheduler_mixin import (
 )
 from vllm_omni.core.sched.output import OmniCachedRequestData, OmniChunkCommit, OmniNewRequestData
 from vllm_omni.core.sched.pd_rotation import LocalPDRotator
-from vllm_omni.core.sched.preemption_reserve import PreemptionReserve, install_preemption_reserve
+from vllm_omni.core.sched.preemption_reserve import install_preemption_reserve
 from vllm_omni.core.sched.seeded_isolation import isolation_plan, request_is_seeded
 from vllm_omni.core.sched.streaming_session import (
     extend_streaming_session_upstream,
@@ -250,27 +250,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self.kv_cache_manager.cache_blocks(request, request.num_computed_tokens - request.num_in_flight_tokens)
         return new_token_ids, stopped
 
-    def reset_prefix_cache(self, reset_running_requests: bool = False, reset_connector: bool = False) -> bool:
-        model_config = self.vllm_config.model_config
-        if (
-            reset_running_requests
-            and self.running
-            and not getattr(model_config, "supports_running_prefix_cache_reset", True)
-        ):
-            # Reset preempts and resumes in the same step while discarding
-            # in-flight tokens. The stateful codec and queued PCM have already
-            # consumed those frames and cannot roll back to that boundary.
-            logger.warning(
-                "This stage cannot reset running requests; wait for "
-                "completion or abort them before resetting the prefix cache."
-            )
-            return False
-        if reset_running_requests and self._preemption_reserve is not None:
-            self._preemption_reserve.on_reset(self.running)
-        return super().reset_prefix_cache(reset_running_requests, reset_connector)
-
     _window_policy: SchedulerWindowPolicy | None = None
-    _preemption_reserve: PreemptionReserve | None = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
