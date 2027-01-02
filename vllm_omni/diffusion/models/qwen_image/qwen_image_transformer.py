@@ -30,6 +30,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.quantization.component_config import safe_quant_config
 
 if TYPE_CHECKING:
@@ -94,7 +95,7 @@ _FUSED_MIN_TOKENS = 2048
 
 
 def _fused_min_tokens() -> int:
-    return fused_qk_norm_rope_min_tokens(_FUSED_MIN_TOKENS)
+    return 0 if is_batch_invariant() else fused_qk_norm_rope_min_tokens(_FUSED_MIN_TOKENS)
 
 
 def _packed_qk_norm_rope_table(
@@ -121,6 +122,20 @@ def _packed_qk_norm_rope_table(
     return pack_qk_norm_rope_table(
         freqs.real, freqs.imag, batch_size, dtype=torch.float32, activation_dtype=activation_dtype
     )
+
+
+def _move_text_padding_to_front(
+    text: torch.Tensor, mask: torch.Tensor, table: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Move each row's padding before its prompt, so that prompt and image are contiguous.
+
+    The text-first RoPE ``table`` moves along, so every token keeps its position.
+    """
+    order = mask.int().argsort(dim=1, stable=True)
+    rows = torch.arange(len(order), device=order.device)[:, None]
+    text_table, image_table = table.unflatten(0, (len(order), -1)).tensor_split((order.shape[1],), dim=1)
+    table = torch.cat((text_table[rows, order], image_table), dim=1).flatten(0, 1)
+    return text[rows, order], mask[rows, order], table
 
 
 def _tensor_version(tensor: torch.Tensor) -> int | None:
@@ -1080,7 +1095,8 @@ class QwenImageCrossAttention(nn.Module):
                         )
                     )
                 joint_mask = torch.cat(mask_list, dim=1) if len(mask_list) > 1 else mask_list[0]
-                attn_metadata = AttentionMetadata(attn_mask=joint_mask)
+                extra = {"attention_mask_mode": "left_padding"} if is_batch_invariant() and use_fused_joint else {}
+                attn_metadata = AttentionMetadata(attn_mask=joint_mask, extra=extra)
 
             joint_hidden_states = self.attn(joint_query, joint_key, joint_value, attn_metadata)
 
@@ -1252,16 +1268,20 @@ class QwenImageTransformerBlock(nn.Module):
         modulation_timestep: torch.Tensor | None = None,
         modulation_guidance: torch.Tensor | None = None,
         modulation_additional_t_cond: torch.Tensor | None = None,
+        modulation: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Get modulation parameters for both streams
-        img_mod_params, txt_mod_params = self._get_modulation_params(
-            temb,
-            modulation_cache_enabled,
-            modulation_timestep,
-            modulation_guidance,
-            modulation_additional_t_cond,
-            hidden_states,
-        )
+        if modulation is not None:
+            img_mod_params, txt_mod_params = modulation.split([6 * self.dim] * 2, dim=-1)
+        else:
+            img_mod_params, txt_mod_params = self._get_modulation_params(
+                temb,
+                modulation_cache_enabled,
+                modulation_timestep,
+                modulation_guidance,
+                modulation_additional_t_cond,
+                hidden_states,
+            )
 
         # Split modulation parameters for norm1 and norm2
         img_mod1, img_mod2 = img_mod_params.chunk(2, dim=-1)  # Each [B, 3*dim]
@@ -1529,7 +1549,9 @@ class QwenImageTransformer2DModel(CachedTransformer):
                     zero_cond_t=zero_cond_t,
                     quant_config=quant_config,
                     prefix=f"transformer_blocks.{i}",
-                    reference_eager=od_config.enforce_eager and od_config.dtype == torch.bfloat16,
+                    reference_eager=od_config.enforce_eager
+                    and od_config.dtype == torch.bfloat16
+                    and not is_batch_invariant(),
                     reference_layered=reference_layered,
                 )
                 for i in range(num_layers)
@@ -1584,6 +1606,24 @@ class QwenImageTransformer2DModel(CachedTransformer):
         # This ensures modulate_index dimensions align with hidden_states after sharding
         # Only active when zero_cond_t=True (image editing models)
         self.modulate_index_prepare = ModulateIndexPrepare(zero_cond_t=zero_cond_t)
+        self.inductor_compile_options = {"batch_invariant": True} if is_batch_invariant() else {}
+
+    def precompute_modulation(self, timesteps: torch.Tensor) -> torch.Tensor | None:
+        """Image and text modulation of every block, ``[num_steps, num_blocks, 12 * dim]``.
+
+        Batch-invariant kernels give a row the same bits at any row count, so one
+        launch per layer serves the whole schedule. ``None`` if the modulation
+        depends on more than the timestep, or if the weights are offloaded, because
+        hooks load those only during a forward pass.
+        """
+        if self.zero_cond_t or self.guidance_embeds:
+            return None
+        weights = [p for b in self.transformer_blocks for mod in (b.img_mod, b.txt_mod) for p in mod.parameters()]
+        if any(p.device != timesteps.device or p.numel() == 0 for p in weights):
+            return None
+        temb = self.time_text_embed(timesteps, timesteps)
+        blocks = self.transformer_blocks
+        return torch.stack([torch.cat((b.img_mod(temb), b.txt_mod(temb)), dim=-1) for b in blocks], dim=1)
 
     def forward(
         self,
@@ -1597,6 +1637,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
         attention_kwargs: dict[str, Any] | None = None,
         additional_t_cond=None,
         return_dict: bool = True,
+        modulation: torch.Tensor | None = None,
     ) -> torch.Tensor | Transformer2DModelOutput | list[torch.Tensor]:
         """
         The [`QwenTransformer2DModel`] forward method.
@@ -1619,6 +1660,8 @@ class QwenImageTransformer2DModel(CachedTransformer):
             return_dict (`bool`, *optional*, defaults to `True`):
                 Whether or not to return a [`~models.transformer_2d.Transformer2DModelOutput`] instead of a plain
                 tuple.
+            modulation (`torch.Tensor` of shape `(batch_size, num_blocks, 12 * inner_dim)`, *optional*):
+                This step's rows of `precompute_modulation`.
 
         Returns:
             If `return_dict` is True, an [`~models.transformer_2d.Transformer2DModelOutput`] is returned, otherwise a
@@ -1716,6 +1759,10 @@ class QwenImageTransformer2DModel(CachedTransformer):
             qk_norm_rope_table = _packed_qk_norm_rope_table(
                 image_rotary_emb[0], image_rotary_emb[1], hidden_states.shape[0], hidden_states.dtype
             )
+        if is_batch_invariant() and qk_norm_rope_table is not None and encoder_hidden_states_mask is not None:
+            encoder_hidden_states, encoder_hidden_states_mask, qk_norm_rope_table = _move_text_padding_to_front(
+                encoder_hidden_states, encoder_hidden_states_mask, qk_norm_rope_table
+            )
         if qk_norm_rope_table is not None:
             attention_kwargs = {**(attention_kwargs or {}), QK_NORM_ROPE_TABLE_KEY: qk_norm_rope_table}
         elif attention_kwargs is not None:
@@ -1735,6 +1782,7 @@ class QwenImageTransformer2DModel(CachedTransformer):
                 modulation_timestep=modulation_timestep,
                 modulation_guidance=modulation_guidance,
                 modulation_additional_t_cond=modulation_additional_t_cond,
+                modulation=None if modulation is None else modulation[:, index_block],
             )
 
         if self.zero_cond_t:

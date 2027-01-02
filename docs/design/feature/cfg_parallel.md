@@ -191,7 +191,8 @@ tuples element by element, and passes through values that are the same object in
 scalars). Anything else, such as different prompt lengths or `None` in one branch, makes that step run sequentially
 with a one-time warning. Declare every unbatched tensor in `cfg_batching_shared_kwargs`: the dim-0 check runs before
 the identity check, so an unbatched tensor whose length happens to equal the branch batch size (one image token at
-batch 1, for example) would otherwise be concatenated. Override `merge_cfg_branch_kwargs()` for custom merging. Batching is skipped with
+batch 1, for example) would otherwise be concatenated. Override `merge_cfg_branch_kwargs()` for custom merging, as Qwen-Image does to
+pad prompts of different lengths. Batching is skipped with
 CFG-Parallel, pipeline parallelism and any `cache_backend`; the merged call is not stamped with
 `transformer.cfg_branch`. Parity is tested in `tests/diffusion/models/test_cfg_batching_parity.py`; add the pipeline
 there when opting in.

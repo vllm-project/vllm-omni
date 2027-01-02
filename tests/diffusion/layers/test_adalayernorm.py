@@ -235,3 +235,16 @@ def test_adalayernorm_continuous_matches_diffusers():
     out_ref = ref(x, cond)
 
     torch.testing.assert_close(out_ours, out_ref, atol=1e-5, rtol=1e-5)
+
+
+def test_adalayernorm_op_compiles_for_a_transposed_input_when_batch_invariant(monkeypatch):
+    from vllm_omni.diffusion.layers.adalayernorm import AdaLayerNorm
+
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    norm = AdaLayerNorm(8)
+    x = torch.randn(2, 8, 5, device=device).transpose(1, 2)
+    scale, shift = torch.randn(2, 2, 1, 8, device=device)
+    compiled = torch.compile(norm.forward_cuda, options={"fx_graph_cache": False})
+
+    torch.testing.assert_close(compiled(x, scale, shift), norm.forward_native(x, scale, shift))

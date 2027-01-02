@@ -23,6 +23,7 @@ from torch import nn
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2Tokenizer
 from vllm.model_executor.models.utils import AutoWeightsLoader
 
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage import DistributedAutoencoderKLQwenImage
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
@@ -264,6 +265,8 @@ class QwenImagePipeline(
     QwenImageLoraLoaderMixin,
 ):
     supports_request_batch = True
+    supports_batch_invariance = True
+    supports_cfg_batching = True
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -275,6 +278,31 @@ class QwenImagePipeline(
     supports_mixfusion: ClassVar[bool] = True
 
     supports_weight_reload: ClassVar[bool] = True
+
+    def merge_cfg_branch_kwargs(
+        self, positive_kwargs: dict[str, Any], negative_kwargs: dict[str, Any]
+    ) -> tuple[dict[str, Any], int, int] | None:
+        """Pad the prompts of both branches to the same length, then merge.
+
+        Without a text mask, or with ring attention, which ignores the mask, the
+        model would attend to the padding.
+        """
+        branches = (positive_kwargs, negative_kwargs)
+        has_masks = all(kwargs["encoder_hidden_states_mask"] is not None for kwargs in branches)
+        if not has_masks or self.transformer.parallel_config.ring_degree > 1:
+            return super().merge_cfg_branch_kwargs(positive_kwargs, negative_kwargs)
+        length = max(kwargs["encoder_hidden_states"].shape[1] for kwargs in branches)
+        padded = []
+        for kwargs in branches:
+            embeds, mask = kwargs["encoder_hidden_states"], kwargs["encoder_hidden_states_mask"]
+            padding = length - embeds.shape[1]
+            if padding > 0:
+                embeds = nn.functional.pad(embeds, (0, 0, 0, padding))
+                mask = nn.functional.pad(mask, (0, padding))
+            padded.append(
+                kwargs | {"encoder_hidden_states": embeds, "encoder_hidden_states_mask": mask, "txt_seq_lens": [length]}
+            )
+        return super().merge_cfg_branch_kwargs(*padded)
 
     def _get_diffusion_lora_name_aliases(self, full_module_name: str) -> list[str]:
         """Map Qwen-Image engine module names to Diffusers PEFT adapter keys.
@@ -386,6 +414,8 @@ class QwenImagePipeline(
             prefetch_list=qwen_subfolders,
             local_files_only=local_files_only,
         ).to(enc_vae_device)
+        if is_batch_invariant():
+            od_config.vae_use_slicing = self.vae.use_slicing = True
         transformer_kwargs = get_transformer_config_kwargs(od_config.tf_model_config, QwenImageTransformer2DModel)
         self.transformer = QwenImageTransformer2DModel(
             od_config=od_config,
@@ -521,13 +551,24 @@ class QwenImagePipeline(
             baseline_attention_mask=template_tokens.attention_mask,
             error_context="after applying the Qwen prompt template",
         )
-        encoder_hidden_states = self.text_encoder(
-            input_ids=txt_tokens.input_ids,
-            attention_mask=txt_tokens.attention_mask,
-            output_hidden_states=True,
-        )
-        hidden_states = encoder_hidden_states.hidden_states[-1]
-        split_hidden_states = self._extract_masked_hidden(hidden_states, txt_tokens.attention_mask)
+        if is_batch_invariant():
+            encoded = {}
+            for text, input_ids, attention_mask in zip(
+                txt, txt_tokens.input_ids, txt_tokens.attention_mask, strict=True
+            ):
+                if text not in encoded:
+                    input_ids = input_ids[attention_mask.bool()].unsqueeze(0)
+                    encoder_hidden_states = self.text_encoder(input_ids=input_ids, output_hidden_states=True)
+                    encoded[text] = encoder_hidden_states.hidden_states[-1][0]
+            split_hidden_states = [encoded[text] for text in txt]
+        else:
+            encoder_hidden_states = self.text_encoder(
+                input_ids=txt_tokens.input_ids,
+                attention_mask=txt_tokens.attention_mask,
+                output_hidden_states=True,
+            )
+            hidden_states = encoder_hidden_states.hidden_states[-1]
+            split_hidden_states = self._extract_masked_hidden(hidden_states, txt_tokens.attention_mask)
         split_hidden_states = [e[drop_idx:] for e in split_hidden_states]
         attn_mask_list = [torch.ones(e.size(0), dtype=torch.long, device=e.device) for e in split_hidden_states]
         max_seq_len = max([e.size(0) for e in split_hidden_states])
@@ -1150,7 +1191,12 @@ class QwenImagePipeline(
 
 
 class QwenImageDMD2Pipeline(DMD2PipelineMixin, QwenImagePipeline):
-    """QwenImage pipeline for FastGen DMD2-distilled models."""
+    """QwenImage pipeline for FastGen DMD2-distilled models.
+
+    Not batch-invariant: its SDE solver draws one noise tensor for the whole batch.
+    """
+
+    supports_batch_invariance = False
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__(od_config=od_config, prefix=prefix)

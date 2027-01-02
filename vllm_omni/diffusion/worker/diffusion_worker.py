@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.workspace import init_workspace_manager
 
+from vllm_omni.diffusion.batch_invariance import init_batch_invariance
 from vllm_omni.diffusion.data import (
     AsyncDiffusionOutput,
     AsyncOutputKind,
@@ -621,6 +622,7 @@ class DiffusionWorker:
         # Setup device
         self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
+        init_batch_invariance(self.od_config)
 
         hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
         if hccl_mode is not None:

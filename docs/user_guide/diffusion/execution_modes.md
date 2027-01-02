@@ -69,6 +69,42 @@ Only pipelines that declare request-batch support accept
 `max_num_seqs>1` in request mode. Unsupported pipelines fail during engine
 initialization; use `max_num_seqs=1` instead.
 
+### Batch-Invariant Outputs
+
+By default, a request can give a visibly different image depending on which
+requests share its batch. Set `VLLM_BATCH_INVARIANT=1` to make a seeded request
+produce the same output alone and in a batch, for example for reinforcement
+learning rollouts:
+
+```bash
+VLLM_BATCH_INVARIANT=1 vllm serve Qwen/Qwen-Image --omni \
+  --port 8091 \
+  --max-num-seqs 4 \
+  --enable-cfg-batching \
+  --diffusion-attention-backend TORCH_SDPA
+```
+
+It works for the Qwen-Image text-to-image pipeline with:
+
+- bf16 without quantization
+- one CUDA GPU with compute capability 8.0 or newer (tested on an A100)
+- the `TORCH_SDPA` attention backend, without attention schedules
+- request mode, without `cache_backend`
+- eager execution or regional `torch.compile` with dynamic shapes (the default)
+
+Otherwise, the diffusion worker logs a warning that names what is missing, and the
+outputs can depend on the batch. Several images per prompt are not covered either.
+
+The switch installs vLLM's batch-invariant operators in the diffusion worker, computes
+attention over each request's own tokens, and keeps the QK-norm, RoPE, and layer
+norm kernels independent of the batch size. The pipeline also encodes prompts and
+decodes images one at a time.
+[CFG batching](parallelism/cfg_parallel.md#cfg-batching-on-one-cfg-rank) is
+optional: it makes single requests and small batches of Qwen-Image faster, uses
+more memory, and gives the same output.
+Eager and compiled execution still round differently from each other. The operators
+apply to the whole process, so use a separate process for any other model or setting.
+
 ## Step Execution
 
 Step execution lets the scheduler advance and abort requests between denoise

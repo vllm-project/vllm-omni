@@ -112,6 +112,7 @@ def _run_pipeline_init(monkeypatch, *, enable_cpu_offload, loader_device, diffus
         enable_cpu_offload=enable_cpu_offload,
         diffusion_offload_config=diffusion_offload_config,
         enable_diffusion_pipeline_profiler=False,
+        vae_use_slicing=False,
     )
     return QwenImagePipeline(od_config=od_config)
 
@@ -136,3 +137,11 @@ def test_pipeline_dit_follows_loader_cpu_without_override(monkeypatch):
     assert pipe.transformer.probe_device_type == "cpu"
     assert pipe.text_encoder.placed_device.type == "cuda"
     assert pipe.vae.placed_device.type == "cuda"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pipeline_slices_the_vae_when_batch_invariant(monkeypatch, enabled):
+    monkeypatch.setattr("vllm_omni.diffusion.batch_invariance._enabled", enabled)
+    pipe = _run_pipeline_init(monkeypatch, enable_cpu_offload=False, loader_device="cuda")
+    assert pipe.od_config.vae_use_slicing is enabled
+    assert getattr(pipe.vae, "use_slicing", False) is enabled

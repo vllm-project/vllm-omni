@@ -24,6 +24,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     ParallelStrategy,
 )
 from vllm_omni.diffusion.attention.contracts import MethodCapabilities
+from vllm_omni.diffusion.batch_invariance import is_batch_invariant
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -87,6 +88,31 @@ def _sdpa_attention(
             scale=scale,
             enable_gqa=enable_gqa,
         )
+
+
+def _packed_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    valid: torch.Tensor | None,
+    scale: float,
+) -> torch.Tensor:
+    """Attend all requests in one FlashAttention call, each over its own tokens.
+
+    With ``num_splits=1``, a request gets the same bits whatever else is in the batch.
+    The padding comes before the valid tokens of a request and is a sequence of its
+    own, so no token has to move.
+    """
+    from torch.nn.attention.varlen import varlen_attn
+
+    batch, length = query.shape[:2]
+    ends = torch.arange(0, (batch + 1) * length, length, device=query.device, dtype=torch.int32)
+    if valid is not None:
+        starts = ends[1:] - valid.sum(1, dtype=torch.int32)
+        ends = torch.cat((torch.stack((ends[:-1], starts), dim=1).flatten(), ends[-1:]))
+    query, key, value = (tensor.flatten(0, 1) for tensor in (query, key, value))
+    output = varlen_attn(query, key, value, ends, ends, length, length, scale=scale, num_splits=1)
+    return output.unflatten(0, (batch, length))
 
 
 if not hasattr(torch.ops.vllm_omni, "sdpa_gqa_attention"):
@@ -245,6 +271,7 @@ class SDPAImpl(AttentionImpl):
         unverified = ExecutionPathResult.unmigrated("SDPA", context, path="sdpa_unverified")
         if (
             context.platform != "cuda"
+            or is_batch_invariant()
             or not query.is_cuda
             or torch.is_autocast_enabled("cuda")
             or self.causal
@@ -347,9 +374,15 @@ class SDPAImpl(AttentionImpl):
         # Normalize mask before permuting q/k/v.
         # _maybe_reshape_attn_mask expects sequence length on dim=1.
         attention_mask = None
+        is_padding = False
         if attn_metadata:
             attention_mask = _maybe_reshape_attn_mask(query, key, attn_metadata.attn_mask, mask_mode=mask_mode)
+            is_padding = attn_metadata.extra.get("attention_mask_mode") == "left_padding"
 
+        can_pack = attention_mask is None or is_padding
+        if is_batch_invariant() and can_pack and query.shape == key.shape and not self.causal:
+            valid = None if attention_mask is None else attention_mask.flatten(1)
+            return _packed_flash_attention(query, key, value, valid, self.softmax_scale)
         query, key, value = (x.permute(0, 2, 1, 3) for x in (query, key, value))
         if (
             use_gqa_custom_op

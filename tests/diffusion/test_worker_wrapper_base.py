@@ -1274,3 +1274,26 @@ def test_worker_rendezvous_preserves_local_device_rank(
     assert os.environ["MASTER_PORT"] == expected_port
     assert os.environ["LOCAL_RANK"] == str(local_rank)
     assert os.environ["RANK"] == str(rank)
+
+
+def test_worker_installs_batch_invariance_before_the_model_is_built(monkeypatch, mocker):
+    """The transformer reads the switch in ``__init__``."""
+    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
+
+    class InitDoneError(Exception):
+        pass
+
+    worker = object.__new__(DiffusionWorker)
+    worker.rank = worker.local_rank = 0
+    worker.distributed_init_method = "tcp://127.0.0.1:1"
+    worker.od_config = SimpleNamespace(num_gpus=1)
+    for key in ("LOCAL_RANK", "RANK", "WORLD_SIZE"):
+        monkeypatch.setenv(key, "0")
+    mocker.patch.object(worker_module, "current_omni_platform")
+    install = mocker.patch.object(worker_module, "init_batch_invariance")
+    mocker.patch.object(worker_module, "create_diffusion_vllm_config", side_effect=InitDoneError)
+
+    with pytest.raises(InitDoneError):
+        worker.init_device()
+
+    install.assert_called_once_with(worker.od_config)
