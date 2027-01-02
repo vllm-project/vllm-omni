@@ -1495,13 +1495,21 @@ def test_turn_prefill_preserves_seed_across_per_row_step(history_source, device,
     logits = torch.zeros(2, _NUM_AUDIO_TOKENS, device=device)
     logits[:, [37, 42, 43, 44]] = logits.new_tensor([10.0, 9.0, 8.0, 7.5])
 
+    hidden = torch.zeros(6, 8, device=device)
+    if device == "cuda":
+        model.vllm_config = SimpleNamespace(model_config=SimpleNamespace(session_mode="turn"))
+        with torch.no_grad():
+            model.head_code[0].bias.copy_(logits[0])
+
     def mixed(peer):
         kwargs = {
             "model_intermediate_buffer": [{"request_id": peer}, row],
             "request_token_spans": [(0, 5), (5, 6)],
         }
-        assert model._sample_turn_prefill_batch(torch.zeros(6, 8, device=device), logits, kwargs) is not None
-        if device == "cuda":
+        if device == "cpu":
+            assert model._sample_turn_prefill_batch(hidden, logits, kwargs) is not None
+        else:
+            model.make_omni_output(hidden, **kwargs)
             assert model._request_audio_states[peer].get("step", 0) == 0
             assert model.kstep_rows_ready([peer, "r1"])
             model.flush_cuda_kstep_feedback()

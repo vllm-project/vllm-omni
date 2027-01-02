@@ -3141,7 +3141,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 and any(end - start > 1 for start, end in spans)
                 and current_omni_platform.is_cuda()
                 and not emit_duplex_metadata
-                and not self._mrv2_duplex_session()
+                and not self._is_duplex_session()
             ):
                 output = self._sample_turn_prefill_batch(hidden, head_logits_all, kwargs)
                 if output is not None:
