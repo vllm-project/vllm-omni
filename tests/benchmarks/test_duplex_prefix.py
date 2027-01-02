@@ -488,6 +488,63 @@ def test_invalid_record_cannot_pass(tmp_path, problem):
     assert not (tmp_path / "new").exists()
 
 
+@pytest.mark.parametrize("key", ["mode", "tp", "seed"])
+def test_missing_report_config(tmp_path, key):
+    write_run(tmp_path, example())
+    path = tmp_path / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["args"][key]
+    path.write_text(json.dumps(manifest))
+    out = tmp_path / "new"
+    with pytest.raises(ValueError, match="manifest"):
+        results.main([str(tmp_path), "--out", str(out)])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "invalid"])
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("prefill_ms", True),
+        ("first_ms", float("inf")),
+        ("correct_ms", "150"),
+        ("early", None),
+        ("enabled", 1),
+        ("active", 1),
+        ("reset_ok", 0),
+        ("salt_injected", 0),
+    ],
+)
+def test_invalid_report_field(tmp_path, key, value, missing):
+    rows = example()
+    row = rows[8]
+    record = row if key in row else row["trace"]
+    if missing:
+        del record[key]
+    else:
+        record[key] = value
+    write_run(tmp_path, rows)
+    out = tmp_path / "new"
+    with pytest.raises(ValueError, match=r"raw\.jsonl:9 "):
+        results.main([str(tmp_path), "--out", str(out)])
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_offline_report_preserves_timed_out_trials(tmp_path, early):
+    rows = example()
+    row = rows[8]
+    row.update(timeout=True, early=early, correct_ms=None, first_ms=-20 if early else None)
+    if not early:
+        row.update(calls=0, first=None)
+    row["trace"]["reset_ok"] = None
+    write_run(tmp_path, rows)
+    out = tmp_path / "new"
+    assert results.main([str(tmp_path), "--out", str(out)]) == 1
+    assert json.loads((out / "summary.json").read_text())["verdict"] == "FAIL"
+    assert len((out / "trials.csv").read_text().splitlines()) == len(rows) + 1
+
+
 @pytest.mark.parametrize(
     "invalid",
     [

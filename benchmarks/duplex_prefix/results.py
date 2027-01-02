@@ -247,18 +247,35 @@ def report(dest, rows, cases, rounds, *, source=None):
     return result["verdict"]
 
 
+def _require_fields(record, label, *keys):
+    if not isinstance(record, dict):
+        raise ValueError(f"{label} expected a JSON object")
+    for key in keys:
+        if key not in record:
+            raise ValueError(f"{label} missing {key}")
+
+
+def _valid_ms(value, *, allow_negative=False):
+    return type(value) in (int, float) and math.isfinite(value) and (allow_negative or value >= 0)
+
+
 def measured_rows(path, config, cases):
     """Read measured sessions without guessing the workload from a partial run."""
     with path.open(encoding="utf-8") as stream:
         for number, line in enumerate(stream, 1):
             row = json.loads(line)
+            label = f"{path}:{number}"
+            _require_fields(row, label, "index", "case", "arm")
             i, case, arm = row["index"], row["case"], row["arm"]
             if i == -1:
                 continue
             trace = row.get("trace")
-            label = f"{path}:{number}"
             if not trace:
                 raise ValueError(f"{label} missing scheduler trace")
+            _require_fields(
+                row, label, "id", "screen_seed", "stimulus", "target", "calls", "first", "first_ms", "correct_ms"
+            )
+            _require_fields(trace, label, "id", "case", "tp", "declared_policy", "policy", "prefill_ms", "reset_ok")
             if (
                 type(i) is not int
                 or not 0 <= i < config["rounds"]
@@ -283,15 +300,23 @@ def measured_rows(path, config, cases):
                 or not trace["audio_tokens"] <= trace["static"] <= trace["prompt"]
             ):
                 raise ValueError(f"{label} invalid prefill counts")
+            if (
+                type(row.get("early")) is not bool
+                or type(row.get("timeout", False)) is not bool
+                or any(type(trace.get(k)) is not bool for k in ("enabled", "active", "salt_injected"))
+                or (trace["reset_ok"] is not None and type(trace["reset_ok"]) is not bool)
+            ):
+                raise ValueError(f"{label} invalid trial flags")
             calls = row["calls"]
             if type(calls) is not int or calls < 0 or bool(calls) != (row["first"] is not None):
                 raise ValueError(f"{label} inconsistent call count")
-            prefill = trace["prefill_ms"]
+            first = row["first_ms"]
             click = row["correct_ms"]
             if (
-                not math.isfinite(prefill)
-                or prefill < 0
-                or (click is not None and (not math.isfinite(click) or click < 0))
+                not _valid_ms(trace["prefill_ms"])
+                or bool(calls) != (first is not None)
+                or (first is not None and not _valid_ms(first, allow_negative=row["early"]))
+                or (click is not None and not _valid_ms(click))
             ):
                 raise ValueError(f"{label} invalid timing")
             yield row
@@ -303,7 +328,18 @@ def main(argv=None):
     parser.add_argument("--out", type=Path, required=True, help="New directory for the report")
     args = parser.parse_args(argv)
     manifest = json.loads((args.source / "manifest.json").read_text(encoding="utf-8"))
+    _require_fields(manifest, "manifest.json", "args", "cases", "revision")
     config, cases = manifest["args"], manifest["cases"]
+    _require_fields(config, "manifest.json args", "mode", "tp", "rounds", "seed")
+    if (
+        not isinstance(manifest["revision"], str)
+        or not isinstance(cases, list)
+        or not isinstance(config["mode"], str)
+        or type(config["tp"]) is not int
+        or config["tp"] <= 0
+        or type(config["seed"]) is not int
+    ):
+        raise ValueError("Invalid manifest.json metadata")
     rounds = config["rounds"]
     expected = {"full": CASES, "smoke": CASES[:2]}.get(config["mode"])
     if type(rounds) is not int or rounds < 1 or tuple(cases) != expected:
