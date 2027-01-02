@@ -447,6 +447,7 @@ class OmniGenerationModelRunner(OmniGPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        self.kv_connector.handle_preemptions(scheduler_output)
         prev_step_idle = self._prev_step_idle
         # Dummy forwards also break consecutive idle polls: their device work
         # may still be in flight when the next real idle step arrives.

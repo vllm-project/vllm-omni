@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, call, create_autospec, patch
 
 import numpy as np
 import pytest
@@ -24,6 +24,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor, CudaGraphManager
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR, KVConnector
 from vllm.v1.worker.gpu.lora_utils import LoraState
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -546,7 +547,7 @@ def test_duplex_kv_reanchor_runs_after_block_table_writes():
     # Encoder payload updates are disabled in this fixture.
     runner.encoder_cache = None
     output = object()
-    runner.kv_connector = SimpleNamespace(no_forward=lambda _s: output)
+    runner.kv_connector = SimpleNamespace(handle_preemptions=lambda _s: None, no_forward=lambda _s: output)
     runner._merge_ec_connector_no_forward = lambda _s, value: value
     runner._attach_native_data_plane_signals = lambda value: value
     scheduler_output = SchedulerOutput.make_empty()
@@ -1396,6 +1397,7 @@ def test_real_step_activates_loras_per_token_and_logits_row(num_drafts, expected
     runner.model_state = MagicMock()
     runner.kv_cache_config = None
     runner.req_states = MagicMock()
+    runner.kv_connector = NO_OP_KV_CONNECTOR
     runner._set_active_loras = MagicMock(side_effect=_StopAfterLoraActivationError)
     scheduler_output = SchedulerOutput.make_empty()
     scheduler_output.num_scheduled_tokens = {"with-adapter": 3, "base": 1}
@@ -1795,3 +1797,100 @@ def test_model_state_empty_capture_keeps_empty_metadata(monkeypatch):
     assert model.seen["seq_token_counts"] == []
     assert model.seen["model_intermediate_buffer"] == []
     assert model.seen["runtime_additional_information"] is model.seen["model_intermediate_buffer"]
+
+
+@pytest.mark.parametrize(
+    ("runner_kind", "dummy_run", "num_tokens", "request_update"),
+    [
+        ("gpu", False, 1, False),
+        ("ar", False, 0, False),
+        ("gpu", True, 1, False),
+        ("generation", False, 1, False),
+        ("generation", False, 0, False),
+        ("generation", False, 0, True),
+        ("generation", True, 1, False),
+    ],
+    ids=[
+        "gpu-normal",
+        "ar-zero",
+        "gpu-dummy",
+        "generation-normal",
+        "generation-zero-control",
+        "generation-zero-update",
+        "generation-dummy",
+    ],
+)
+def test_execute_model_handles_kv_preemptions_before_lifecycle(runner_kind, dummy_run, num_tokens, request_update):
+    from vllm_omni.worker.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker.omni_generation_model_runner import OmniGenerationModelRunner
+
+    events = []
+    output = object()
+    connector = create_autospec(KVConnector, instance=True)
+
+    def record_no_forward(_s):
+        events.append("no_forward")
+        return output
+
+    connector.handle_preemptions.side_effect = lambda _s: events.append("handle_preemptions")
+    connector.no_forward.side_effect = record_no_forward
+    runner_cls = {
+        "gpu": OmniGPUModelRunner,
+        "ar": OmniARModelRunner,
+        "generation": OmniGenerationModelRunner,
+    }[runner_kind]
+    runner = object.__new__(runner_cls)
+    runner._staged_writes = staged_writes.StagedWrites()
+    runner.kv_connector = connector
+    runner.model = SimpleNamespace()
+    runner.execute_model_state = None
+    runner.aux_output_connector = None
+    runner.encoder_cache = None
+    runner._prev_step_idle = False
+    runner.block_tables = SimpleNamespace(apply_staged_writes=lambda: events.append("block_tables"))
+    for name in (
+        "_prefix_cache_step_begin",
+        "_prepare_native_data_plane",
+        "finish_requests",
+        "free_states",
+        "add_requests",
+        "update_requests",
+        "_handle_async_chunk_updates",
+        "_sync_native_data_plane_payloads",
+        "_apply_block_table_staged_writes_if_available",
+        "_update_pending_generation_recv_hold",
+    ):
+        setattr(runner, name, lambda *_args, name=name: events.append(name))
+    runner._merge_ec_connector_no_forward = lambda _s, value: value
+    runner._attach_native_data_plane_signals = lambda value: value
+
+    def stop_before_forward(*_args):
+        events.append("gather_batch_req_state")
+        raise RuntimeError("stop before forward")
+
+    runner.gather_batch_req_state = stop_before_forward
+    if runner_kind == "ar":
+        runner._apply_hybrid_checkpoint_ops = lambda *_args, **_kwargs: None
+
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.total_num_scheduled_tokens = num_tokens
+    scheduler_output.num_scheduled_tokens = {"req": num_tokens} if num_tokens else {}
+    if request_update:
+        scheduler_output.scheduled_new_reqs = [SimpleNamespace(req_id="req")]
+
+    if num_tokens == 0 and not dummy_run:
+        assert runner.execute_model(scheduler_output, dummy_run=dummy_run) is output
+    else:
+        with pytest.raises(RuntimeError, match="stop before forward"):
+            runner.execute_model(scheduler_output, dummy_run=dummy_run)
+
+    connector.handle_preemptions.assert_called_once_with(scheduler_output)
+    assert events[0] == "handle_preemptions"
+    if not dummy_run:
+        assert {"finish_requests", "free_states"} <= set(events)
+        if num_tokens > 0 or runner_kind != "generation" or request_update:
+            assert {"add_requests", "update_requests"} <= set(events)
+    if num_tokens == 0 and not dummy_run:
+        assert "no_forward" in events
+    else:
+        assert "gather_batch_req_state" in events

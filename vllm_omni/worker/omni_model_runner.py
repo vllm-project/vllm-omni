@@ -1033,6 +1033,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> Any:
+        self.kv_connector.handle_preemptions(scheduler_output)
         if not dummy_run:
             # Before finish_requests: finished writes escalate while their slots are live.
             self._prefix_cache_step_begin(scheduler_output)
