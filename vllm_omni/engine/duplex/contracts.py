@@ -118,6 +118,7 @@ class DuplexOutputContext:
     # Session stats (RFC #8325): the (epoch, seq) chunks this output finishes
     # handling for. Their spans reach the ledger directly (``on_stage_work``).
     perf_chunks: frozenset[tuple[int, int]] = frozenset()
+    output_chunk: tuple[int, int] | None = None
     # Snapshot the producer's model turn before the bridge advances it. The
     # protocol response can still belong to an earlier, draining Talker turn.
     model_turn_id: int | None = None

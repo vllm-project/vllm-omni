@@ -15,6 +15,7 @@ from vllm.multimodal import image
 from vllm.v1.core.sched.utils import check_stop
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.plugin import (
     OPTIONS_KEY,
     MiniCPMO55DuplexPlugin,
@@ -27,6 +28,17 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 def test_cancel_instead_of_resident_interruption():
     assert MiniCPMO55DuplexPlugin(lambda *args: None).interruption_payload() is None
+
+
+def test_speak_open_is_not_reported_for_slot_units():
+    speak, spoken_end, unit_end = 1, 2, 3
+    unit = {
+        "segment_token_ids": (speak, spoken_end, unit_end),
+        "segment_output_metadata": {"segment_output_token_count": 3},
+        "output": SimpleNamespace(outputs=[]),
+    }
+    assert MiniCPMO45DuplexPlugin(lambda *args: None).output_carries_speech(**unit)
+    assert not MiniCPMO55DuplexPlugin(lambda *args: None).output_carries_speech(**unit)
 
 
 def test_stop_ids_replace_scheduler_cache():

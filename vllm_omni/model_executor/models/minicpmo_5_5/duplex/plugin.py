@@ -309,6 +309,11 @@ class MiniCPMO55DuplexPlugin(MiniCPMO45DuplexPlugin):
             prompt[EVENTS] = events
         return DuplexAppendPlan(prompt=prompt)
 
+    def output_carries_speech(self, *, segment_token_ids, segment_output_metadata, output) -> bool:
+        """Not reported: the 4.5 rule would count a unit's slot and tool-call tokens as speech."""
+        del segment_token_ids, segment_output_metadata, output
+        return False
+
     def runtime_patch_for_submitted_prompt(self, prompt):
         events = prompt.pop(EVENTS, None)
         return {EVENTS: events} if events else None
