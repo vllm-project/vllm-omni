@@ -1273,7 +1273,7 @@ steps:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 2 285m rocm-mammoth-moda2-weekly-1gpu
-            'tests/e2e/offline_inference/test_mammoth_moda2_expansion.py::test_mammothmoda2_t2i_e2e[omni_runner0]'
+            'tests/e2e/offline_inference/test_mammoth_moda2_expansion.py::test_mammothmoda2_t2i_e2e[cfg1-no-cfg]'
             tests/diffusion/models/mammoth_moda2/test_mammoth_moda2_dit_quantization_quality.py::test_mammoth_moda2_dit_online_fp8_quality_and_memory
             -m 'slow and diffusion and rocm and MI300 and cards_1'
 
