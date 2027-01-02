@@ -658,6 +658,7 @@ async def test_async_pipeline_defers_sync_stage_until_audio_finishes(mocker):
         ),
     )
     orchestrator.stage_pools = [audio_pool, aligner_pool]
+    orchestrator.stage_metadata = [make_stage_metadata(), make_stage_metadata(stage_id=1)]
     state = OrchestratorRequestState(
         request_id="aligned",
         prompt={"additional_information": {"text": ["Hello world"]}},

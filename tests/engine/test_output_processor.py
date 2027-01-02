@@ -319,6 +319,26 @@ def test_native_text_tpot_only_accepts_positive_finished_metric(
     assert processor.pop_native_text_metrics("r")["vllm_tpot_ms"] == expected_tpot_ms
 
 
+@pytest.mark.parametrize(("taken_per_segment", "expected"), [(False, 60 + 40 + 72), (True, 72)])
+def test_token_count_sums_the_segments_of_a_record_that_is_kept(monkeypatch, taken_per_segment, expected):
+    monkeypatch.setattr(VLLMOutputProcessor, "_update_stats_from_output", lambda *args, **kwargs: None)
+    processor = object.__new__(MultimodalOutputProcessor)
+    processor._native_text_metrics_by_request = {}
+    state = _make_state(RequestOutputKind.FINAL_ONLY)
+    for count, segment_finished in ((60, True), (25, False), (40, True), (72, False)):
+        output = SimpleNamespace(new_token_ids=[], num_generation_tokens=count, is_segment_finished=segment_finished)
+        processor._update_stats_from_output(state, output, None, None)
+        if taken_per_segment and segment_finished:
+            assert processor.pop_native_text_metrics("r")["num_generation_tokens"] == count
+    assert processor.pop_native_text_metrics("r") == {
+        "num_generation_tokens": expected,
+        "vllm_ttft_ms": 0.0,
+        "vllm_tpot_ms": 0.0,
+        "vllm_itl_ms": 0.0,
+        "vllm_itls_ms": [],
+    }
+
+
 def test_suppressed_native_tokens_use_authoritative_count_even_without_stats(monkeypatch):
     monkeypatch.setattr(VLLMOutputProcessor, "_update_stats_from_output", lambda *args, **kwargs: None)
     processor = object.__new__(MultimodalOutputProcessor)

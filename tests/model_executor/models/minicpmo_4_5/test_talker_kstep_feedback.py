@@ -1476,6 +1476,37 @@ def test_turn_prefill_batch_commits_one_sample_per_request(history_source):
     assert [states[r]["step"] for r in ("b", "a")] == [5, 2]
 
 
+def test_next_turn_chunk_block_keeps_its_penalty_window_in_a_mixed_prefill_batch():
+    """A later block's first frame is sampled with the last 16 codes confirmed before it, from step 0 and under its own cap."""
+    model, states, _ = _cuda_prepare_stub()
+    model._codec_repetition_penalty = 1.5
+    confirmed = [42, 42, 42, 42, 37, *range(1, 16)]
+    model._request_codec_history["a"] = list(confirmed)
+    states["a"] = {
+        "step": 0,
+        "finished": False,
+        "max_tokens": 200,
+        "recent_codes": confirmed[-16:],
+        "host_condition_seq": 1,
+    }
+    cls = MiniCPMO45OmniTTSForConditionalGeneration
+    model.prepare_cuda_kstep = cls.prepare_cuda_kstep.__get__(model)
+    model.commit_cuda_kstep = cls.commit_cuda_kstep.__get__(model)
+    logits = torch.zeros(2, _NUM_AUDIO_TOKENS)
+    logits[:, 37] = 10
+    logits[:, 42] = 9
+    kwargs = {
+        "model_intermediate_buffer": [{"request_id": "b"}, {"request_id": "a"}],
+        "request_token_spans": [(0, 5), (5, 16)],
+    }
+    assert cls._sample_turn_prefill_batch(model, torch.zeros(16, 8), logits, kwargs) is not None
+    (workspace,) = model._cuda_kstep_workspaces.values()
+    assert workspace.max_tokens.tolist() == [100, 200]
+    assert [states[r]["last_code"] for r in ("b", "a")] == [37, 42]
+    assert states["a"]["step"] == 1
+    assert model._request_codec_history["a"] == [*confirmed, 42]
+
+
 @pytest.mark.parametrize("history_source", ["state", "accumulated"])
 @pytest.mark.parametrize(("device", "fused"), [("cpu", False), ("cuda", False), ("cuda", True)])
 def test_turn_prefill_preserves_seed_across_per_row_step(history_source, device, fused):

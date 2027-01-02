@@ -50,6 +50,7 @@ from vllm_omni.core.sched.output import (
 from vllm_omni.data_entry_keys import (
     ASYNC_CHUNK_PREWARM_NS,
     JOYAI_FINISH_ON_NEXT_STOP_KEY,
+    TURN_CHUNK_CLOSE_KEY,
     deserialize_payload,
     request_flag_is_set,
     returns_stage_payload,
@@ -1458,8 +1459,10 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             if finishes_on_next_stop:
                 setattr(existing, _FINISH_ON_NEXT_STOP_ATTR, True)
             if existing.status == RequestStatus.WAITING_FOR_STREAMING_REQ and not getattr(request, "resumable", False):
-                if getattr(self, "_native_resumable", False) or (
-                    getattr(self, "_native_data_plane", False) and _request_finishes_on_next_stop(existing)
+                if (
+                    getattr(self, "_native_resumable", False)
+                    or (getattr(self, "_native_data_plane", False) and _request_finishes_on_next_stop(existing))
+                    or request_flag_is_set(existing, TURN_CHUNK_CLOSE_KEY)
                 ):
                     self._pending_data_plane_terminal_req_ids.add(existing.request_id)
                     existing.resumable = False

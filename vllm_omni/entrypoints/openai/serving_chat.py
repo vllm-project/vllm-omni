@@ -132,6 +132,7 @@ from vllm.tokenizers.mistral import (
 from vllm.tool_parsers import ToolParser
 from vllm.tool_parsers.streaming import RequiredToolCallScanner, extract_required_tool_call_streaming
 from vllm.utils.collection_utils import as_list
+from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, create_wav_header
@@ -356,6 +357,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_stage = cls._stage_get(engine_args, "model_stage")
         return model_arch, model_stage
 
+    @classmethod
+    def _stage_takes_partial_source_outputs(cls, stage: Any) -> bool:
+        """Whether a stage's input processor consumes unfinished upstream outputs."""
+        qualname = cls._stage_get(stage, "custom_process_input_func")
+        if not qualname:
+            return False
+        return bool(getattr(resolve_obj_by_qualname(qualname), "accepts_partial_source_outputs", False))
+
     def _pipeline_capabilities(self, model_arch: str | None) -> PipelineCapabilities:
         engine = getattr(self.engine_client, "engine", None)
         pipeline = getattr(engine, "pipeline_config", None)
@@ -499,6 +508,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         MiniCPM-o and synchronous Ming3 hand off to the Talker on completion.
         CUDA and Ascend Turn can stream text deltas while retaining that full handoff.
+        A Talker bridge that takes partial source outputs gets every delta.
         """
         if not output_modalities or "audio" not in output_modalities:
             return sampling_params_list
@@ -513,8 +523,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_arch, model_stage = self._stage_model_metadata(stage)
             if self._pipeline_capabilities(model_arch).completion_audio_handoff:
                 if model_stage == "llm":
+                    next_stage = stage_configs[idx + 1] if idx + 1 < len(stage_configs) else None
                     model_config = getattr(self.engine_client, "model_config", None)
-                    if (
+                    if self._stage_takes_partial_source_outputs(next_stage) or (
                         "text" in output_modalities
                         and getattr(model_config, "session_mode", None) == "turn"
                         and (current_omni_platform.is_npu() or current_omni_platform.is_cuda())
@@ -1988,7 +1999,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 final_output_type = omni_res.final_output_type
                 res = omni_res
                 if final_output_type not in first_iteration_dict:
-                    logger.warning(f"final output type: {final_output_type} is not needed by the request")
+                    logger.warning_once("final output type: %s is not needed by the request", final_output_type)
                     continue
                 if audio_only and final_output_type == "audio":
                     audio_usage.observe(omni_res)

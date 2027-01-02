@@ -92,6 +92,7 @@ def _pad_logprob_columns(array: np.ndarray, width: int, fill: int | float) -> np
 
 _TPOT_ELAPSED_MS = "_tpot_elapsed_ms"
 _TPOT_INTERVALS = "_tpot_intervals"
+_FINISHED_SEGMENT_TOKENS = "_finished_segment_tokens"
 
 
 def _mean_time_per_output_token_ms(stats: RequestStateStats) -> float:
@@ -592,6 +593,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         record = self._native_text_metrics_by_request.pop(request_id, {})
         record.pop(_TPOT_ELAPSED_MS, None)
         record.pop(_TPOT_INTERVALS, None)
+        record.pop(_FINISHED_SEGMENT_TOKENS, None)
         return record
 
     def abort_requests(self, request_ids, internal: bool) -> list[str]:
@@ -1207,6 +1209,19 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
 
         return request_outputs, reqs_to_abort
 
+    def _record_segment_tokens(self, req_state: RequestState, engine_core_output: EngineCoreOutput, count: int) -> None:
+        """Set the request's token count from the current segment's ``count``.
+
+        Streaming sessions take the record at each segment stop. A request
+        that keeps it, such as a Talker fed its reply in blocks, reports the
+        sum over its segments.
+        """
+        record = self._native_text_metric_record(req_state.external_req_id)
+        total = record.get(_FINISHED_SEGMENT_TOKENS, 0) + count
+        record["num_generation_tokens"] = total
+        if getattr(engine_core_output, "is_segment_finished", False) is True:
+            record[_FINISHED_SEGMENT_TOKENS] = total
+
     def _update_stats_from_output(
         self,
         req_state: RequestState,
@@ -1236,7 +1251,9 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
 
         reported_count = getattr(engine_core_output, "num_generation_tokens", None)
         if isinstance(reported_count, int) and not isinstance(reported_count, bool) and reported_count >= 0:
-            self._native_text_metric_record(req_state.external_req_id)["num_generation_tokens"] = reported_count
+            self._record_segment_tokens(req_state, engine_core_output, reported_count)
+        else:
+            reported_count = None
 
         if iteration_stats is None or engine_core_timestamp is None or native_stats is None:
             return
@@ -1254,12 +1271,9 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         if is_coalesced:
             # Keep all upstream state updates, but not the batched interval as one ITL.
             del iteration_stats.inter_token_latencies_iter[num_itls_before:]
+        if reported_count is None:
+            self._record_segment_tokens(req_state, engine_core_output, int(native_stats.num_generation_tokens))
         record = self._native_text_metric_record(req_state.external_req_id)
-        record["num_generation_tokens"] = (
-            reported_count
-            if isinstance(reported_count, int) and not isinstance(reported_count, bool) and reported_count >= 0
-            else int(native_stats.num_generation_tokens)
-        )
         if was_prefilling:
             record["vllm_ttft_ms"] = max(float(native_stats.first_token_latency) * 1000.0, 0.0)
             return

@@ -11,7 +11,7 @@ from tokenizers.decoders import DecodeStream
 from vllm.inputs import TextPrompt
 from vllm.logger import init_logger
 
-from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.data_entry_keys import TURN_CHUNK_CLOSE_KEY, CodesStruct, MetaStruct, OmniPayloadStruct
 from vllm_omni.engine.duplex.intermediate import (
     build_duplex_intermediate_buffer,
     set_ref_audio,
@@ -1226,31 +1226,14 @@ def llm2tts(
                 tts_inputs.append(live_input)
             continue
         output = llm_output.outputs[0]
-        request_mm_output = getattr(llm_output, "multimodal_output", None)
-        completion_mm_output = getattr(output, "multimodal_output", None)
-        if isinstance(request_mm_output, Mapping):
-            mm_output = request_mm_output
-        elif isinstance(completion_mm_output, Mapping):
-            mm_output = completion_mm_output
-        else:
-            mm_output = {}
+        mm_output = _thinker_payload(llm_output, output)
         special_token_ids = _special_token_ids_from_mm_output(mm_output)
         prompt_token_ids = (
             _coerce_token_id_list(unpack_duplex_prompt_ids(mm_output.get("duplex_prompt_token_ids")))
             or _coerce_token_id_list(mm_output.get("ids.prompt"))
             or list(llm_output.prompt_token_ids)
         )
-        llm_output_ids = getattr(output, "token_ids", None)
-        cumulative_output_ids = getattr(output, "cumulative_token_ids", None)
-        if llm_output_ids is None:
-            llm_output_ids = cumulative_output_ids or []
-        elif cumulative_output_ids is not None and len(cumulative_output_ids) > len(llm_output_ids):
-            # DELTA outputs (any streaming client) carry only the newest tokens,
-            # while the forwarded hidden states span prompt + whole reply. With
-            # the delta alone, tts_bos lands at the end of full_token_ids, the
-            # tts_bos..tts_eos slice collapses to nothing and the Talker is
-            # conditioned on an empty span, so the reply is silent.
-            llm_output_ids = cumulative_output_ids
+        llm_output_ids = _reply_token_ids(output)
         # Always copy: CompletionOutput.token_ids can alias the upstream
         # detokenizer's live token list. Forwarding that exact object as the
         # talker prompt makes the stage-1 streaming update extend the list
@@ -1690,6 +1673,278 @@ def _resolve_talker_streaming_prompt_config(model_config: Any) -> tuple[int, int
     return max_model_len, 0, False
 
 
+MINICPMO45_TURN_CHUNK_TOKENS = 10
+MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN = 20
+_TURN_CHUNK_SAMPLE_RESERVE = 32
+_TURN_CHUNK_BLOCK_SLACK = 16
+_TURN_CHUNK_CLOSE_RESERVE = 2 * MINICPMO45_TURN_CHUNK_TOKENS * (1 + MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN) + 2
+_TURN_CHUNK_STATE = "minicpmo45_turn_chunks"
+
+
+def _thinker_payload(llm_output: Any, output: Any) -> Mapping[str, Any]:
+    """The multimodal payload of a Thinker output, from the request or else its completion."""
+    for source in (llm_output, output):
+        payload = getattr(source, "multimodal_output", None)
+        if isinstance(payload, Mapping):
+            return payload
+    return {}
+
+
+def _reply_token_ids(output: Any) -> Sequence[int]:
+    """Every reply token so far; the caller copies before keeping it.
+
+    DELTA outputs (any streaming client) carry only the newest tokens in
+    ``token_ids``, while the forwarded hidden states span prompt + whole reply.
+    With the delta alone the tts_bos..tts_eos slice collapses to nothing and
+    the reply is silent.
+    """
+    token_ids = getattr(output, "token_ids", None)
+    cumulative = getattr(output, "cumulative_token_ids", None)
+    if cumulative is not None and (token_ids is None or len(cumulative) > len(token_ids)):
+        return cumulative
+    return () if token_ids is None else token_ids
+
+
+def _turn_tts_boundaries(mm_output: Mapping[str, Any]) -> tuple[int, set[int]]:
+    """``<|tts_bos|>`` and the ids that end the spoken span; plain chat reports none and gets the fixed ones."""
+    special_token_ids = _special_token_ids_from_mm_output(mm_output)
+    tts_bos_id = special_token_ids.get("tts_bos_token_id")
+    tts_end_ids = set(_native_tts_boundary_token_ids(special_token_ids))
+    if tts_bos_id is None:
+        return 151703, tts_end_ids | {151704, 151645}
+    return tts_bos_id, tts_end_ids
+
+
+def _row_tensor(item: torch.Tensor) -> torch.Tensor:
+    return item.squeeze(0) if item.ndim == 3 and item.shape[0] == 1 else item.reshape(-1, *item.shape[1:])
+
+
+def _stacked_rows(value: Any) -> torch.Tensor | None:
+    """One tensor from a DELTA-mode payload value, which accumulates per-step tensors in a list."""
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, (list, tuple)) and value and all(isinstance(item, torch.Tensor) for item in value):
+        return torch.cat([_row_tensor(item) for item in value], dim=0)
+    return None
+
+
+def _turn_chunk_rows(
+    state: dict[str, Any],
+    mm_output: Mapping[str, Any],
+    output: Any,
+    full_token_ids: Sequence[int],
+    start: int,
+    end: int,
+    request_id: str,
+) -> torch.Tensor | None:
+    """Thinker rows for ``full_token_ids[start:end]``, or None without a latent.
+
+    A DELTA payload holds one tensor per step. Only steps that forwarded a
+    position at or past ``start`` can hold the block's rows, so the prompt's
+    rows and earlier blocks' rows are not concatenated again for every block.
+    """
+    steps = [
+        value
+        for key in ("latent", "latent_input_ids", "latent_positions")
+        if isinstance(value := mm_output.get(key), (list, tuple)) and value
+    ]
+    if len(steps) == 3 and len({len(value) for value in steps}) == 1:
+        step_rows, row_ids, row_positions = steps
+        if all(isinstance(item, torch.Tensor) for value in steps for item in value):
+            maxima = state.setdefault("step_max_position", [])
+            if len(maxima) > len(row_positions):
+                maxima.clear()
+            maxima.extend(int(item.max()) if item.numel() else -1 for item in row_positions[len(maxima) :])
+            used = [index for index, maximum in enumerate(maxima) if maximum >= start]
+            if not used:
+                return torch.empty(0, 0)
+            ledger = {
+                "latent_input_ids": torch.cat([row_ids[index].reshape(-1) for index in used]),
+                "latent_positions": torch.cat([row_positions[index].reshape(-1) for index in used]),
+            }
+            rows = torch.cat([_row_tensor(step_rows[index]) for index in used], dim=0)
+            return _turn_hidden_rows(ledger, rows.detach(), full_token_ids, start, end, request_id)
+    latent = _stacked_rows(mm_output.get("latent"))
+    if latent is None:
+        latent = getattr(output, "hidden_states", None)
+    if latent is None:
+        return None
+    if latent.ndim == 3 and latent.shape[0] == 1:
+        latent = latent.squeeze(0)
+    ledger = {key: _stacked_rows(mm_output.get(key)) for key in ("latent_input_ids", "latent_positions")}
+    return _turn_hidden_rows(ledger, latent.detach(), full_token_ids, start, end, request_id)
+
+
+def _next_turn_chunk(
+    llm_output,
+    prompt,
+    requires_multimodal_data: bool,
+    state: dict[str, Any],
+    talker_context: int | None,
+):
+    """Build the next Talker condition for one turn request, or None while a block is incomplete.
+
+    The newest sampled token has no Thinker row until the next step, so an open
+    block waits for it and the closing block is never empty. Blocks start after
+    ``<|tts_bos|>``, searched as in ``llm2tts`` from the last prompt token on; a
+    reply without it goes out when the Thinker finishes, since a template may
+    still emit the marker after a preamble.
+
+    ``state["context"]`` bounds the Talker context the blocks sent so far can
+    take: each open block's condition, its code cap and the step that samples
+    its EOS. An open block goes out only while the bound leaves room for it and
+    a closing block; past that the rest of the reply waits for the closing
+    block, whose text is cut to what fits. Without the bound a long reply
+    would extend the resumable Talker past ``max_model_len`` and fail the
+    request, where a whole-reply condition only truncates the audio.
+    """
+    request_id = str(llm_output.request_id)
+    finished = bool(getattr(llm_output, "finished", False))
+    output = llm_output.outputs[0]
+    mm_output = _thinker_payload(llm_output, output)
+    if _has_native_duplex_prompt_metadata(mm_output):
+        raise ValueError("MiniCPM-o turn-chunked Talker handoff does not serve native duplex requests")
+    context = int(state.setdefault("context", 0))
+    open_codes = MINICPMO45_TURN_CHUNK_TOKENS * MINICPMO45_TURN_CHUNK_CODES_PER_TOKEN
+    open_cost = MINICPMO45_TURN_CHUNK_TOKENS + 1 + open_codes + _TURN_CHUNK_BLOCK_SLACK
+    if (
+        not finished
+        and talker_context is not None
+        and context + open_cost + _TURN_CHUNK_CLOSE_RESERVE + _TURN_CHUNK_SAMPLE_RESERVE > talker_context
+    ):
+        return None
+
+    prompt_ids = llm_output.prompt_token_ids or ()
+    reply_ids = _reply_token_ids(output)
+    total = len(prompt_ids) + len(reply_ids)
+    start = state.get("start")
+    if start is None:
+        tts_bos_id, _ = _turn_tts_boundaries(mm_output)
+        searched = int(state.get("searched", max(len(prompt_ids) - 1, 0)))
+        unseen = [*prompt_ids[searched:], *reply_ids[max(searched - len(prompt_ids), 0) :]]
+        for index, token_id in enumerate(unseen, searched):
+            if token_id == tts_bos_id:
+                start = index + 1
+        state["searched"] = total
+        if start is None and finished and reply_ids:
+            start = len(prompt_ids)
+        if start is not None:
+            state["start"] = start
+    block_start = (start or 0) + int(state["sent"])
+    if not finished and (start is None or total - block_start <= MINICPMO45_TURN_CHUNK_TOKENS):
+        return None
+
+    full_token_ids = [*prompt_ids, *reply_ids]
+    end = total
+    if start is not None:
+        _, tts_end_ids = _turn_tts_boundaries(mm_output)
+        end = next((index for index in range(block_start, total) if full_token_ids[index] in tts_end_ids), total)
+    if not finished:
+        if end - block_start <= MINICPMO45_TURN_CHUNK_TOKENS:
+            return None
+        block_end = block_start + MINICPMO45_TURN_CHUNK_TOKENS
+    else:
+        block_end = end
+        if talker_context is not None:
+            room = talker_context - context - _TURN_CHUNK_SAMPLE_RESERVE - 2
+            if block_end - block_start > max(room, 0):
+                logger.warning(
+                    "MiniCPM-o turn-chunked handoff: req=%s outgrew the Talker context; the text past it is not spoken",
+                    request_id,
+                )
+                block_end = block_start + max(room, 0)
+    if start is None or block_end <= block_start:
+        rows = torch.empty(0, 0)
+    else:
+        rows = _turn_chunk_rows(state, mm_output, output, full_token_ids, block_start, block_end, request_id)
+        if rows is None:
+            if not finished:
+                return None
+            raise ValueError("No latent or hidden_states found in thinker output")
+        if not finished and rows.shape[0] < MINICPMO45_TURN_CHUNK_TOKENS:
+            return None
+    block_ids = full_token_ids[block_start : block_start + rows.shape[0]]
+
+    buffer = build_duplex_intermediate_buffer(request_id=request_id)
+    if "ref_audio" not in state:
+        ref_audio = _extract_prompt_reference_audio(prompt)
+        state["ref_audio"] = None if ref_audio is None else (pack_handoff_tensor(ref_audio[0]), ref_audio[1])
+    if state["ref_audio"] is not None:
+        set_ref_audio(buffer, *state["ref_audio"])
+    set_tts_handoff(buffer, block_ids, pack_handoff_tensor(rows.to(torch.float32)))
+    condition_length = len(block_ids) + (2 if finished or not block_ids else 1)
+    condition_seq = int(state["condition_seq"])
+    meta = buffer.setdefault("meta", {})
+    meta["next_stage_prompt_len"] = condition_length
+    meta["turn_chunk"] = True
+    meta[TURN_CHUNK_CLOSE_KEY] = finished
+    meta["streaming_condition_seq"] = condition_seq
+    if not finished:
+        meta["turn_chunk_max_codes"] = open_codes
+    multi_modal_data = None
+    if requires_multimodal_data:
+        multi_modal_data = (
+            prompt.get("multi_modal_data") if isinstance(prompt, Mapping) else getattr(prompt, "multi_modal_data", None)
+        )
+    tts_input = OmniTokensPrompt(
+        prompt_token_ids=[0] * condition_length,
+        model_intermediate_buffer=buffer,
+        multi_modal_data=multi_modal_data,
+        mm_processor_kwargs=None,
+    )
+    state["sent"] = int(state["sent"]) + len(block_ids)
+    state["condition_seq"] = condition_seq + 1
+    state["context"] = context + (condition_length if finished else open_cost)
+    if finished:
+        state["closed"] = tts_input
+    return tts_input
+
+
+def llm2tts_chunked(
+    source_outputs,
+    prompt: OmniTokensPrompt | TextPrompt = None,
+    requires_multimodal_data: bool = False,
+    _streaming_context=None,
+    *,
+    target_model_config: Any = None,
+):
+    """Hand the Talker the reply one block of tokens at a time (opt-in turn profile).
+
+    The orchestrator calls this on every Stage-0 output, because it sets
+    ``accepts_partial_source_outputs``. Each block of
+    ``MINICPMO45_TURN_CHUNK_TOKENS`` reply tokens becomes a Talker condition
+    ending in <audio_bos>; once Stage 0 finishes, the rest of the reply becomes
+    the last condition, closed with <text_eos><audio_bos>, as in HF
+    ``streaming_generate``. The Talker keeps one resumable request: it stops at
+    each block's EOS and continues from its KV cache on the next block. The
+    Talker's ``target_model_config`` sizes the blocks to its context. A
+    streaming-input request, whose every input segment finishes a reply, goes
+    through ``llm2tts``.
+    """
+    if not source_outputs:
+        raise ValueError("source_outputs cannot be empty")
+    if _streaming_context.enabled:
+        return llm2tts(source_outputs, prompt, requires_multimodal_data, _streaming_context)
+    chunk_states = _streaming_context.bridge_states.setdefault(_TURN_CHUNK_STATE, {})
+    talker_context = None
+    if target_model_config is not None:
+        talker_context = _resolve_talker_streaming_prompt_config(target_model_config)[0] or None
+    prompts = prompt if isinstance(prompt, list) else [prompt] * len(source_outputs)
+    tts_inputs = []
+    for llm_output, prompt_item in zip(source_outputs, prompts):
+        state = chunk_states.setdefault(str(llm_output.request_id), {"sent": 0, "condition_seq": 0, "closed": None})
+        if state["closed"] is not None:
+            tts_inputs.append(state["closed"])
+            continue
+        tts_input = _next_turn_chunk(llm_output, prompt_item, requires_multimodal_data, state, talker_context)
+        if tts_input is not None:
+            tts_inputs.append(tts_input)
+    return tts_inputs
+
+
+setattr(llm2tts_chunked, "accepts_partial_source_outputs", True)
+
+
 def _update_native_talker_prompt(model_config: Any, session: Any, payload: dict[str, Any]) -> bool | None:
     """Apply the Talker window policy to a runner-owned stream.
 
@@ -1699,6 +1954,13 @@ def _update_native_talker_prompt(model_config: Any, session: Any, payload: dict[
     """
     from vllm_omni.distributed.omni_connectors.adapter import construct_next_stage_streaming_input_prompt
 
+    meta = payload.get("meta")
+    if payload.get("native_duplex") is not True and isinstance(meta, Mapping) and meta.get("turn_chunk") is True:
+        if int(meta.get("streaming_condition_seq") or 0) > 0:
+            payload.setdefault("ids", {})["streaming_prompt_previous_codes"] = list(
+                session._all_token_ids[session.num_prompt_tokens : session.num_computed_tokens]
+            )
+        return None
     limit, previous_chunks, on_capacity = _resolve_talker_streaming_prompt_config(model_config)
     if previous_chunks != 1 or payload.get("native_duplex") is not True:
         return None

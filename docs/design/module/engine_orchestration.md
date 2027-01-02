@@ -125,7 +125,12 @@ was checked at the revision in `last_verified_commit`.
    [`StageEngineCoreClientBase.process_engine_inputs`](https://github.com/vllm-project/vllm-omni/blob/main/vllm_omni/engine/stage_engine_core_client.py). `_submit_to_stage`
    hands the resulting request to the stage 1 pool with the same orchestration
    ID. The two-stage test checks that ID and the new prompt
-   tokens.
+   tokens. An input processor that sets `accepts_partial_source_outputs` also
+   gets the stage's unfinished outputs of a plain streaming request, and stage 1
+   keeps one resumable request across them. The finish then sends the last input
+   followed by a terminal (`resumable=False`) update. The processor marks that
+   last input with `turn_chunk_close`, so a stage 1 already stopped on it ends as
+   a stop and still sends its last output on.
 4. **Final output and cleanup.** When stage 1 finishes, the orchestrator
    enqueues a finished `OutputMessage`. `_cleanup_request_ids`
    releases stage bindings and request transfer resources and removes

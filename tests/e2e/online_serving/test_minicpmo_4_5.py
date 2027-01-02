@@ -22,6 +22,7 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -139,6 +140,32 @@ turn_test_params = [
             ],
         ),
         id="turn_async_chunk",
+    ),
+]
+
+turn_chunked_params = [
+    pytest.param(
+        OmniServerParams(
+            model=_MODEL,
+            stage_config_path=modify_stage_config(
+                get_deploy_config_path("minicpmo_4_5_turn_chunked.yaml"),
+                updates={
+                    "stages": {
+                        0: {"default_sampling_params.max_tokens": 64},
+                        1: {"default_sampling_params.max_tokens": 1024, "default_sampling_params.temperature": 0.0},
+                    },
+                },
+            ),
+            use_stage_cli=False,
+            server_args=[
+                "--trust-remote-code",
+                "--chat-template",
+                str(_NATIVE_CHAT_TEMPLATE),
+                "--chat-template-content-format",
+                "openai",
+            ],
+        ),
+        id="turn_chunked",
     ),
 ]
 
@@ -301,6 +328,45 @@ def _read_prompt_selection_log(offset: int) -> str:
     with open(_PROMPT_SELECTION_LOG, "rb") as log_file:
         log_file.seek(offset)
         return log_file.read().decode("utf-8")
+
+
+@pytest.mark.slow
+@pytest.mark.omni
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+@pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the chunked profile is only validated on CUDA")
+@pytest.mark.parametrize("omni_server", turn_chunked_params, indirect=True)
+def test_text_to_audio_turn_chunked(omni_server, openai_client) -> None:
+    """
+    Test streamed text + audio output when the answer reaches the Talker in blocks of 10 tokens.
+    Deploy Setting: default single GPU, minicpmo_4_5_turn_chunked.yaml
+    Input Modal: text
+    Output Modal: text + audio
+    Input Setting: stream=True
+    """
+    request_config = {
+        "model": omni_server.model,
+        "messages": dummy_messages_from_mix_data(system_prompt=get_system_prompt(), content_text=get_prompt()),
+        "stream": True,
+        "key_words": {"audio": ["Beijing"]},
+        "extra_body": _TTS_EXTRA_BODY,
+    }
+
+    openai_client.send_omni_request(request_config)
+
+    chunks = openai_client.client.chat.completions.create(
+        model=omni_server.model,
+        messages=dummy_messages_from_mix_data(
+            system_prompt=get_system_prompt(), content_text="Describe the water cycle in about fifty words."
+        ),
+        modalities=["text", "audio"],
+        stream=True,
+        extra_body=_TTS_EXTRA_BODY,
+    )
+    order = [
+        chunk.modality for chunk in chunks if any(getattr(choice.delta, "content", None) for choice in chunk.choices)
+    ]
+    last_text = len(order) - 1 - order[::-1].index("text")
+    assert order.index("audio") < last_text, "the Talker started only after the whole reply"
 
 
 # Merge selection (`-m 'advanced_model and cuda'`) reuses module-scoped

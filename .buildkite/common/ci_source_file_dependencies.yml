@@ -312,6 +312,7 @@ x-minicpmo-shared: &minicpmo_shared
 x-minicpmo-4-5: &minicpmo_4_5
   - *minicpmo_shared
   - vllm_omni/deploy/minicpmo_4_5.yaml
+  - vllm_omni/deploy/minicpmo_4_5_turn_chunked.yaml
   - vllm_omni/transformers_utils/chat_templates/minicpmo45_native.jinja
 
 # Shared serving/runtime changes must exercise MiniCPM's basic functional
