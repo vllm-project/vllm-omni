@@ -17,6 +17,7 @@ mod copy;
 mod graph;
 mod ipc;
 mod memory;
+mod nccl;
 mod pinned;
 mod scope;
 mod stream;
@@ -28,6 +29,8 @@ mod graph_tests;
 #[cfg(test)]
 mod ipc_tests;
 #[cfg(test)]
+mod nccl_tests;
+#[cfg(test)]
 mod pinned_tests;
 #[cfg(test)]
 mod stream_tests;
@@ -38,6 +41,7 @@ pub use copy::CopySpan;
 pub use graph::GraphExec;
 pub use ipc::{EventHandle, IpcBuffer, Mapping, MemHandle, ProducerEvent, ReaderEvent};
 pub use memory::DeviceBuffer;
+pub use nccl::{DType, NcclGroup, RankIo, ReduceOp};
 pub use pinned::{Direction, HostMode, Registration};
 pub use stream::{CudaEvent, CudaStream, StreamRef};
 
@@ -49,6 +53,7 @@ const CUDART: &[&CStr] = &[
     c"libcudart.so",
 ];
 const DRIVER: &[&CStr] = &[c"libcuda.so.1"];
+const NCCL: &[&CStr] = &[c"libnccl.so.2", c"libnccl.so"];
 
 pub(super) type Handle = *mut c_void;
 
@@ -285,12 +290,61 @@ impl GraphApi {
     }
 }
 
+pub(super) struct NcclApi {
+    pub(super) get_version: unsafe extern "C" fn(*mut c_int) -> c_int,
+    pub(super) comm_init_all: unsafe extern "C" fn(*mut Handle, c_int, *const c_int) -> c_int,
+    pub(super) comm_destroy: unsafe extern "C" fn(Handle) -> c_int,
+    pub(super) comm_abort: unsafe extern "C" fn(Handle) -> c_int,
+    pub(super) comm_get_async_error: unsafe extern "C" fn(Handle, *mut c_int) -> c_int,
+    pub(super) group_start: unsafe extern "C" fn() -> c_int,
+    pub(super) group_end: unsafe extern "C" fn() -> c_int,
+    pub(super) all_reduce:
+        unsafe extern "C" fn(*const c_void, Handle, usize, c_int, c_int, Handle, Handle) -> c_int,
+    pub(super) _lib: Option<Library>,
+}
+
+impl NcclApi {
+    fn load() -> Result<Self, LibMissing> {
+        let lib = Library::open(NCCL).map_err(LibMissing::from_err)?;
+        unsafe {
+            Ok(Self {
+                get_version: lib
+                    .load_fn(c"ncclGetVersion")
+                    .map_err(LibMissing::from_err)?,
+                comm_init_all: lib
+                    .load_fn(c"ncclCommInitAll")
+                    .map_err(LibMissing::from_err)?,
+                comm_destroy: lib
+                    .load_fn(c"ncclCommDestroy")
+                    .map_err(LibMissing::from_err)?,
+                comm_abort: lib
+                    .load_fn(c"ncclCommAbort")
+                    .map_err(LibMissing::from_err)?,
+                comm_get_async_error: lib
+                    .load_fn(c"ncclCommGetAsyncError")
+                    .map_err(LibMissing::from_err)?,
+                group_start: lib
+                    .load_fn(c"ncclGroupStart")
+                    .map_err(LibMissing::from_err)?,
+                group_end: lib.load_fn(c"ncclGroupEnd").map_err(LibMissing::from_err)?,
+                all_reduce: lib
+                    .load_fn(c"ncclAllReduce")
+                    .map_err(LibMissing::from_err)?,
+                _lib: Some(lib),
+            })
+        }
+    }
+}
+
 pub(super) struct OptionalApis {
     pub(super) d2d: Result<D2dApi, LibMissing>,
     pub(super) ipc_mem: Result<IpcMemApi, LibMissing>,
     pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
     pub(super) pinned: Result<PinnedApi, LibMissing>,
     pub(super) graph: Result<GraphApi, LibMissing>,
+    pub(super) nccl: Result<NcclApi, LibMissing>,
+    pub(super) device_get_attribute:
+        Option<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>,
 }
 
 pub(super) struct CudaRuntime {
@@ -301,7 +355,10 @@ pub(super) struct CudaRuntime {
     pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
     pub(super) pinned: Result<PinnedApi, LibMissing>,
     pub(super) graph: Result<GraphApi, LibMissing>,
+    pub(super) nccl: Result<NcclApi, LibMissing>,
     read_only_host: Vec<bool>,
+    compute_major: Vec<c_int>,
+    nccl_version: c_int,
     poisoned: AtomicBool,
     pub(super) _libs: Option<(Library, Library)>,
 }
@@ -318,6 +375,7 @@ impl CudaRuntime {
         let count =
             u32::try_from(raw_count).map_err(|_| DeviceError::InvalidState("negative count"))?;
         let mut read_only_host = vec![false; count as usize];
+        let mut compute_major = vec![0; count as usize];
         if opt.d2d.is_ok()
             && let Ok(ref pinned) = opt.pinned
         {
@@ -337,6 +395,33 @@ impl CudaRuntime {
                 }
             }
         }
+        if let Some(get_attr) = opt
+            .device_get_attribute
+            .or_else(|| opt.pinned.as_ref().ok().map(|p| p.device_get_attribute))
+        {
+            for (idx, slot) in compute_major.iter_mut().enumerate() {
+                let mut major: c_int = 0;
+                let maj_rc = unsafe {
+                    get_attr(
+                        &mut major,
+                        nccl::CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR,
+                        idx as c_int,
+                    )
+                };
+                if maj_rc == 0 {
+                    *slot = major;
+                } else {
+                    let _ = unsafe { (api.last_error)() };
+                }
+            }
+        }
+        let mut nccl_version: c_int = 0;
+        if let Ok(ref n) = opt.nccl {
+            let mut ver: c_int = 0;
+            if unsafe { (n.get_version)(&mut ver) } == 0 {
+                nccl_version = ver;
+            }
+        }
         Ok(Arc::new(Self {
             count,
             api,
@@ -345,7 +430,10 @@ impl CudaRuntime {
             ipc_event: opt.ipc_event,
             pinned: opt.pinned,
             graph: opt.graph,
+            nccl: opt.nccl,
             read_only_host,
+            compute_major,
+            nccl_version,
             poisoned: AtomicBool::new(false),
             _libs: libs,
         }))
@@ -365,6 +453,19 @@ impl CudaRuntime {
     }
     pub(super) fn graph(&self) -> DeviceResult<&GraphApi> {
         self.graph.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn nccl(&self) -> DeviceResult<&NcclApi> {
+        self.nccl.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn nccl_version(&self) -> c_int {
+        self.nccl_version
+    }
+    pub(super) fn compute_major(&self, ord: c_int) -> c_int {
+        usize::try_from(ord)
+            .ok()
+            .and_then(|i| self.compute_major.get(i))
+            .copied()
+            .unwrap_or(0)
     }
     pub(super) fn supports_read_only_host(&self, ord: c_int) -> bool {
         usize::try_from(ord)
@@ -441,6 +542,8 @@ impl CudaBackend {
             ipc_event: IpcEventApi::load(&rt_lib),
             pinned: PinnedApi::load(&rt_lib),
             graph: GraphApi::load(&rt_lib),
+            nccl: NcclApi::load(),
+            device_get_attribute: unsafe { rt_lib.load_fn(c"cudaDeviceGetAttribute") }.ok(),
         };
         let rt = CudaRuntime::from_api(api, opt, Some((rt_lib, drv_lib)))?;
         Ok(Self {
@@ -538,6 +641,10 @@ impl CudaBackend {
         unsafe { Registration::register(Arc::clone(&self.rt), d, base, bytes, mode) }
     }
 
+    pub fn nccl_group(&self, devices: &[DeviceId]) -> DeviceResult<NcclGroup> {
+        NcclGroup::new(Arc::clone(&self.rt), devices)
+    }
+
     /// Borrow an externally owned explicit CUDA stream without taking ownership.
     ///
     /// # Safety
@@ -603,6 +710,9 @@ impl DeviceBackend for CudaBackend {
         }
         if self.rt.graph.is_ok() {
             caps = caps.with(Capability::Graph);
+        }
+        if self.rt.nccl.is_ok() {
+            caps = caps.with(Capability::Nccl);
         }
         Ok(caps)
     }

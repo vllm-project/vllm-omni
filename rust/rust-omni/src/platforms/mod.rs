@@ -59,6 +59,7 @@ pub enum Capability {
     HostRegister = 1 << 5,
     ReadOnlyHost = 1 << 6,
     Graph = 1 << 7,
+    Nccl = 1 << 8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,6 +111,11 @@ pub enum DeviceError {
         op: &'static str,
         code: i32,
     },
+    Nccl {
+        op: &'static str,
+        code: i32,
+        rank: Option<usize>,
+    },
     Partial {
         submitted: usize,
         cause: Box<DeviceError>,
@@ -139,6 +145,7 @@ impl fmt::Display for DeviceError {
             Self::DeviceMismatch { expected, actual } => write!(f, "{expected}!={actual}"),
             Self::Cuda { op, code, last } => write!(f, "{op} cuda={code} last={last:?}"),
             Self::Driver { op, code } => write!(f, "{op} drv={code}"),
+            Self::Nccl { op, code, rank } => write!(f, "{op} nccl={code} rank={rank:?}"),
             Self::Partial { submitted, cause } => write!(f, "partial({submitted}): {cause}"),
             Self::Cleanup {
                 phase,

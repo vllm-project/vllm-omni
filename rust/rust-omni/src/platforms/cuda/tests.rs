@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::scope::DeviceScope;
 use super::{
     CoreApi, CudaBackend, CudaRuntime, D2dApi, EventHandle, GraphApi, Handle, IpcEventApi,
-    IpcMemApi, MemHandle, OptionalApis, PinnedApi,
+    IpcMemApi, MemHandle, NcclApi, OptionalApis, PinnedApi,
 };
 use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 
@@ -27,6 +27,11 @@ pub(super) enum Call {
     DelGraph,
     LaunchGraph,
     DelExec,
+    NcclGroupStart,
+    NcclGroupEnd,
+    NcclAllReduce(usize),
+    NcclDestroy(usize),
+    NcclAbort(usize),
 }
 
 #[derive(Default)]
@@ -65,6 +70,14 @@ pub(super) struct FakeState {
     pub(super) inst_rc: c_int,
     pub(super) launch_rc: c_int,
     pub(super) del_exec_rc: c_int,
+    pub(super) compute_major: c_int,
+    pub(super) nccl_version: c_int,
+    pub(super) nccl_init_rc: c_int,
+    pub(super) nccl_init_partial: usize,
+    pub(super) nccl_start_rc: c_int,
+    pub(super) nccl_end_rc: c_int,
+    pub(super) nccl_ar_rcs: VecDeque<c_int>,
+    pub(super) nccl_async_errs: VecDeque<c_int>,
 }
 
 thread_local! {
@@ -80,6 +93,8 @@ pub(super) fn reset_fake() {
             count: 2,
             next_handle: 0x1000,
             ro_attr_val: 1,
+            compute_major: 8,
+            nccl_version: 22000,
             ..FakeState::default()
         }
     });
@@ -288,6 +303,23 @@ pub(super) fn fake_ipc_event_api() -> IpcEventApi {
     }
 }
 
+unsafe extern "C" fn fake_get_attr(out: *mut c_int, attr: c_int, _dev: c_int) -> c_int {
+    with_fake(|s| {
+        if attr == 113 {
+            if s.ro_attr_rc == 0 {
+                unsafe { out.write(s.ro_attr_val) };
+            }
+            return s.ro_attr_rc;
+        }
+        if attr == 75 {
+            unsafe { out.write(s.compute_major) };
+            return 0;
+        }
+        unsafe { out.write(0) };
+        0
+    })
+}
+
 pub(super) fn fake_pinned_api() -> PinnedApi {
     unsafe extern "C" fn host_reg(ptr: Handle, bytes: usize, flags: c_uint) -> c_int {
         with_fake(|s| {
@@ -303,22 +335,10 @@ pub(super) fn fake_pinned_api() -> PinnedApi {
             s.host_unreg_rcs.pop_front().unwrap_or(0)
         })
     }
-    unsafe extern "C" fn get_attr(out: *mut c_int, attr: c_int, _dev: c_int) -> c_int {
-        with_fake(|s| {
-            if attr == 113 {
-                if s.ro_attr_rc == 0 {
-                    unsafe { out.write(s.ro_attr_val) };
-                }
-                return s.ro_attr_rc;
-            }
-            unsafe { out.write(0) };
-            0
-        })
-    }
     PinnedApi {
         host_register: host_reg,
         host_unregister: host_unreg,
-        device_get_attribute: get_attr,
+        device_get_attribute: fake_get_attr,
     }
 }
 
@@ -381,6 +401,86 @@ pub(super) fn fake_graph_api() -> GraphApi {
     }
 }
 
+pub(super) fn fake_nccl_api() -> NcclApi {
+    unsafe extern "C" fn get_ver(out: *mut c_int) -> c_int {
+        with_fake(|s| {
+            unsafe { out.write(s.nccl_version) };
+            0
+        })
+    }
+    unsafe extern "C" fn init_all(out: *mut Handle, ndev: c_int, _devs: *const c_int) -> c_int {
+        with_fake(|s| {
+            s.current = 1; // Simulate NCCL changing current device internally.
+            let n = if s.nccl_init_rc != 0 {
+                s.nccl_init_partial.min(ndev as usize)
+            } else {
+                ndev as usize
+            };
+            for i in 0..n {
+                s.next_handle += 16;
+                unsafe { out.add(i).write(s.next_handle as Handle) };
+            }
+            s.nccl_init_rc
+        })
+    }
+    unsafe extern "C" fn destroy(c: Handle) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::NcclDestroy(c as usize));
+            0
+        })
+    }
+    unsafe extern "C" fn abort(c: Handle) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::NcclAbort(c as usize));
+            0
+        })
+    }
+    unsafe extern "C" fn async_err(_: Handle, out: *mut c_int) -> c_int {
+        with_fake(|s| {
+            let e = s.nccl_async_errs.pop_front().unwrap_or(0);
+            unsafe { out.write(e) };
+            0
+        })
+    }
+    unsafe extern "C" fn grp_start() -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::NcclGroupStart);
+            s.nccl_start_rc
+        })
+    }
+    unsafe extern "C" fn grp_end() -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::NcclGroupEnd);
+            s.nccl_end_rc
+        })
+    }
+    unsafe extern "C" fn all_reduce(
+        _: *const c_void,
+        _: Handle,
+        count: usize,
+        _: c_int,
+        _: c_int,
+        _: Handle,
+        _: Handle,
+    ) -> c_int {
+        with_fake(|s| {
+            s.calls.push(Call::NcclAllReduce(count));
+            s.nccl_ar_rcs.pop_front().unwrap_or(0)
+        })
+    }
+    NcclApi {
+        get_version: get_ver,
+        comm_init_all: init_all,
+        comm_destroy: destroy,
+        comm_abort: abort,
+        comm_get_async_error: async_err,
+        group_start: grp_start,
+        group_end: grp_end,
+        all_reduce,
+        _lib: None,
+    }
+}
+
 pub(super) fn fake_optional_apis() -> OptionalApis {
     OptionalApis {
         d2d: Ok(fake_d2d_api()),
@@ -388,6 +488,8 @@ pub(super) fn fake_optional_apis() -> OptionalApis {
         ipc_event: Ok(fake_ipc_event_api()),
         pinned: Ok(fake_pinned_api()),
         graph: Ok(fake_graph_api()),
+        nccl: Ok(fake_nccl_api()),
+        device_get_attribute: Some(fake_get_attr),
     }
 }
 
