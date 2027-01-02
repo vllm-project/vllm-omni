@@ -26,6 +26,7 @@ from vllm.config import LoRAConfig as VllmLoRAConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
+from vllm.config import StructuredOutputsConfig as VllmStructuredOutputsConfig
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni import platforms
@@ -944,14 +945,93 @@ def test_from_pipeline_config_rejects_explicit_unowned_engine_cli_fields(cli_ove
         _from_pipeline_key("qwen3_tts", cli_overrides=cli_overrides)
 
 
-def test_from_pipeline_config_accepts_frontend_consumed_reasoning_parser():
-    """The API worker consumes --reasoning-parser, so stages must not claim it."""
-    omni_config = _from_pipeline_key(
-        "qwen3_omni_moe_thinker_only",
-        cli_overrides={"reasoning_parser": "qwen3"},
-    )
+_THINKER = "qwen3_omni_moe_thinker_only"
+_OMNI = "qwen3_omni_moe"
+_PARSER = {"reasoning_parser": "qwen3"}
+_PARSER_FLAGS = {**_PARSER, "reasoning_parser_plugin": "/tmp/custom_parser.py"}
+_BACKEND = VllmStructuredOutputsConfig(backend="xgrammar")
 
-    assert omni_config.stage_by_id(0) is not None
+
+def _stage_outputs(model, overrides):
+    hf = Qwen3OmniMoeConfig(enable_audio_output=True) if model == _OMNI else None
+    plan = _from_pipeline_key(model, hf_config=hf, cli_overrides=overrides)
+    return [stage.structured_outputs_config for stage in plan.stage_configs]
+
+
+@pytest.mark.parametrize("scope", [{}, {SERVE_CLI_SCOPE_KEY: True}])
+def test_reasoning_parser_msgpack(scope):
+    hf = Qwen3OmniMoeConfig(enable_audio_output=True)
+    plan = _from_pipeline_key(_OMNI, hf, cli_overrides={**scope, **_PARSER_FLAGS})
+    stages = msgspec.msgpack.decode(msgspec.msgpack.encode(_serialize_stage_config(plan.stage_configs)))
+    expected = VllmStructuredOutputsConfig(**_PARSER_FLAGS)
+    assert [s.get("structured_outputs_config") for s in stages] == [asdict(expected), None, None]
+    stages[0]["structured_outputs_config"]["reasoning_parser"] = "changed"
+    assert plan.stage_by_id(0).structured_outputs_config == expected
+
+
+@pytest.mark.parametrize("cli", [{}, {"reasoning_parser": ""}, _PARSER])
+def test_from_pipeline_config_accepts_frontend_consumed_reasoning_parser(cli):
+    expected = VllmStructuredOutputsConfig(**cli) if cli.get("reasoning_parser") else None
+    assert _stage_outputs(_THINKER, cli) == [expected]
+
+
+@pytest.mark.parametrize("field,default", _PARSER_FLAGS.items())
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("value", [..., "", None, False, 0, []])
+def test_nested_parser_fields_preserve_invalid_values(field, default, fallback, value):
+    nested = {} if value is ... else {field: value}
+    cli = {field: default} if fallback else {}
+    cli["stage_0_structured_outputs_config"] = {"backend": "xgrammar", **nested}
+    if value in (..., ""):
+        (actual,) = _stage_outputs(_THINKER, cli)
+        assert actual.backend == "xgrammar" and getattr(actual, field) == (default if fallback else "")
+    else:
+        with pytest.raises(ValidationError):
+            _stage_outputs(_THINKER, cli)
+
+
+@pytest.mark.parametrize("scope", [{}, {SERVE_CLI_SCOPE_KEY: True}])
+def test_reasoning_parser_only_on_text_ar_stages(scope):
+    for model, ids in {_OMNI: [0], "bagel": [0], "aura_omni": [1], "qwen3_tts": [], "hunyuan_image3_dit": []}.items():
+        outputs = _stage_outputs(model, {**scope, **_PARSER_FLAGS})
+        assert [i for i, cfg in enumerate(outputs) if cfg is not None] == ids, model
+        assert all(outputs[i] == VllmStructuredOutputsConfig(**_PARSER_FLAGS) for i in ids)
+
+
+@pytest.mark.parametrize(
+    "cli", [{SERVE_CLI_SCOPE_KEY: True, "stage_id": 1, **_PARSER}, {"stage_0_structured_outputs_config": _PARSER}]
+)
+def test_reasoning_parser_isolated_on_multi_llm(cli):
+    assert _stage_outputs(_OMNI, cli) == [VllmStructuredOutputsConfig(**_PARSER), None, None]
+
+
+def test_explicit_structured_outputs_precedence():
+    cli = {**_PARSER, "structured_outputs_config": _BACKEND}
+    assert _stage_outputs(_OMNI, cli) == [replace(_BACKEND, **_PARSER), _BACKEND, _BACKEND]
+    assert _BACKEND.reasoning_parser == ""
+    explicit = VllmStructuredOutputsConfig(reasoning_parser="deepseek_r1")
+    assert _stage_outputs(_THINKER, {**_PARSER, "stage_0_structured_outputs_config": explicit}) == [explicit]
+
+
+@pytest.mark.parametrize("config", [{"backend": "xgrammar", "reasoning_parser": "deepseek_r1"}, _BACKEND])
+def test_reasoning_parser_cli_over_deploy(config):
+    stage = StageDeployConfig(stage_id=0, engine_extras={"structured_outputs_config": config})
+    deploy = DeployConfig(stages=[stage])
+    pipeline = _resolve_pipeline_or_skip(_THINKER)
+    plan = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy, cli_overrides=_PARSER.copy())
+    assert plan.stage_by_id(0).structured_outputs_config == replace(_BACKEND, **_PARSER)
+
+
+def test_serve_rejects_ambiguous_structured_outputs_config():
+    with pytest.raises(ValueError, match="--structured-outputs-config"):
+        _stage_outputs(_OMNI, {SERVE_CLI_SCOPE_KEY: True, "structured_outputs_config": _PARSER})
+
+
+def test_diffusion_rejects_structured_outputs_config():
+    with pytest.raises(ValueError, match="Unknown diffusion config field"):
+        _stage_outputs("bagel", {"stage_1_structured_outputs_config": _PARSER})
+    with pytest.raises(ValueError, match="no structured config owner"):
+        _stage_outputs("hunyuan_image3_dit", {"structured_outputs_config": _PARSER})
 
 
 @pytest.mark.parametrize(
@@ -2395,6 +2475,7 @@ def test_vllm_omni_stage_config_public_fields_use_typed_stage_realizations():
         # engine: the Talker K-step block is read by the engine, not unpacked
         # structurally like the other stage configs.
         "speculative_config",
+        "structured_outputs_config",
     }
     assert "diffusion_config" not in public_fields
     assert {f.name for f in fields(VllmOmniDiffusionStageConfig)} == public_fields | {"diffusion_config"}

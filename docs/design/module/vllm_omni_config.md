@@ -87,14 +87,34 @@ generation stages, while diffusion stages keep their own LoRA fields on
 or projected through two config concerns. Effective-engine-argument tests cover
 both the dynamic mapping and this exclusion boundary.
 
-`CompilationConfig`, `KernelConfig`, and `ProfilerConfig` are direct structured-stage
-fields: `stage.compilation_config`, `stage.kernel_config`, and
-`stage.profiler_config`. They accept mapping/YAML
-inputs and complete upstream value objects. Mapping inputs are validated and
-materialized as their concrete upstream types when the structured config is
-constructed, so downstream consumers see one resolved representation.
-Prebuilt upstream objects retain their type across the structured projection
-boundary.
+`CompilationConfig`, `KernelConfig`, `ProfilerConfig`, and
+`StructuredOutputsConfig` are direct structured-stage fields:
+`stage.compilation_config`, `stage.kernel_config`, `stage.profiler_config`, and
+`stage.structured_outputs_config`. They accept mapping/YAML inputs and complete
+upstream value objects. Mapping inputs are validated and materialized as their
+concrete upstream types when the structured config is constructed, so
+downstream consumers see one resolved representation. Prebuilt upstream objects
+retain their type across the structured projection boundary.
+`structured_outputs_config` is owned only by AR and generation stages. Global
+`--reasoning-parser` and `--reasoning-parser-plugin` remain frontend-consumed
+flags and propagate into `structured_outputs_config` on final text-producing
+`LLM_AR` stages when that field is absent or explicitly `""`. That fallback runs
+within the CLI layer before deploy merging; wrong-typed or `None` nested values
+are preserved for upstream `StructuredOutputsConfig` validation. When a CLI
+mapping merges over deploy YAML, the CLI-resolved parser overrides a nonempty
+deploy-configured parser while preserving unrelated deploy fields such as
+`backend` (whereas a complete prebuilt CLI `StructuredOutputsConfig` object
+replaces the deploy object as a unit). On multi-LLM pipelines such as
+`qwen3_omni_moe`, serve scoping rejects a flat explicit
+`--structured-outputs-config` as ambiguous; target specific stages with
+`--stage-overrides`. Setting a stage's
+`structured_outputs_config.reasoning_parser` via `--stage-overrides` alone
+configures engine-side structured-output gating and does not enable frontend
+response splitting in `api_server.py`; configure a matching global
+`--reasoning-parser` when both boundaries should parse reasoning. Parser-only
+global defaults leave non-text and diffusion stages unaffected, while explicit
+LLM `structured_outputs_config` values still apply to their targeted LLM stages
+without inheriting the global fallback parser onto non-text stages.
 
 Quantization remains on its existing Omni-owned transport contract. This
 reuse step does not adopt upstream `QuantizationConfigArgs`, because the

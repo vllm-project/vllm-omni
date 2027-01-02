@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping
-from dataclasses import InitVar, dataclass, field, fields
+from dataclasses import InitVar, dataclass, field, fields, replace
 from functools import wraps
 from inspect import Parameter, signature
 from pathlib import Path
@@ -31,6 +31,7 @@ from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
 from vllm.config import SpeculativeConfig as VllmSpeculativeConfig
+from vllm.config import StructuredOutputsConfig as VllmStructuredOutputsConfig
 from vllm.config.utils import config
 from vllm.config.weight_transfer import WeightTransferConfig as VllmWeightTransferConfig
 from vllm.engine.arg_utils import EngineArgs as VllmEngineArgs
@@ -369,6 +370,7 @@ class _StageEngineValues:
     kernel_config: Mapping[str, Any] | KernelConfig | None
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
+    structured_outputs_config: Mapping[str, object] | VllmStructuredOutputsConfig | None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None
 
 
@@ -435,12 +437,56 @@ def _global_stage_engine_fields(
     return owned_fields - {"step_execution"}
 
 
+def _is_text_output_llm_stage(topology: StagePipelineConfig) -> bool:
+    return (
+        topology.execution_type == StageExecutionType.LLM_AR
+        and topology.final_output
+        and topology.final_output_type == "text"
+    )
+
+
+def _merge_reasoning_parser_into_structured_outputs(
+    existing: object,
+    *,
+    reasoning_parser: object,
+    reasoning_parser_plugin: object,
+) -> object:
+    parser = reasoning_parser if isinstance(reasoning_parser, str) and reasoning_parser else ""
+    plugin = reasoning_parser_plugin if isinstance(reasoning_parser_plugin, str) and reasoning_parser_plugin else ""
+    if not parser and not plugin:
+        return existing
+    if existing is None:
+        merged: dict[str, object] = {}
+        if parser:
+            merged["reasoning_parser"] = parser
+        if plugin:
+            merged["reasoning_parser_plugin"] = plugin
+        return merged
+    if isinstance(existing, VllmStructuredOutputsConfig):
+        return replace(
+            existing,
+            reasoning_parser=parser if existing.reasoning_parser == "" and parser else existing.reasoning_parser,
+            reasoning_parser_plugin=(
+                plugin if existing.reasoning_parser_plugin == "" and plugin else existing.reasoning_parser_plugin
+            ),
+        )
+    if isinstance(existing, Mapping):
+        merged = {str(key): _copy_value(value) for key, value in existing.items()}
+        if parser and ("reasoning_parser" not in merged or merged["reasoning_parser"] == ""):
+            merged["reasoning_parser"] = parser
+        if plugin and ("reasoning_parser_plugin" not in merged or merged["reasoning_parser_plugin"] == ""):
+            merged["reasoning_parser_plugin"] = plugin
+        return merged
+    return existing
+
+
 def _stage_cli_overrides(
     stage_id: int,
     cli_overrides: Mapping[str, Any],
     *,
     execution_type: StageExecutionType | None = None,
     stage_scoped_lora: bool = False,
+    propagate_reasoning_parser: bool = False,
 ) -> dict[str, Any]:
     scoped_inputs = {
         match[2]: value
@@ -498,6 +544,14 @@ def _stage_cli_overrides(
                 )
                 continue
             result.setdefault(field_name, _copy_value(value))
+    if propagate_reasoning_parser:
+        structured_outputs = _merge_reasoning_parser_into_structured_outputs(
+            result.get("structured_outputs_config"),
+            reasoning_parser=cli_overrides.get("reasoning_parser"),
+            reasoning_parser_plugin=cli_overrides.get("reasoning_parser_plugin"),
+        )
+        if structured_outputs is not None:
+            result["structured_outputs_config"] = structured_outputs
     return result
 
 
@@ -1598,6 +1652,7 @@ _LORA_ENGINE_FIELDS = frozenset(_LoRAEngineOverrides.__annotations__)
 _DIRECT_VLLM_CONFIG_ENGINE_FIELDS = frozenset(
     {"compilation_config", "kernel_config", "profiler_config", "speculative_config", "weight_transfer_config"}
 )
+_LLM_DIRECT_VLLM_CONFIG_ENGINE_FIELDS = frozenset({"structured_outputs_config"})
 _LLM_LOAD_ENGINE_FIELDS = _LOAD_ENGINE_FIELDS | frozenset(_LOAD_CONFIG_ENGINE_FIELD_MAP.values())
 _LLM_CACHE_ENGINE_FIELDS = _CACHE_ENGINE_FIELDS | frozenset(_CACHE_CONFIG_ENGINE_FIELD_MAP.values())
 _LLM_SCHEDULER_ENGINE_FIELDS = _SCHEDULER_ENGINE_FIELDS | frozenset(_SCHEDULER_CONFIG_ENGINE_FIELD_MAP.values())
@@ -1629,6 +1684,7 @@ _LLM_STAGE_ENGINE_FIELDS = (
     | _LLM_PARALLEL_CONFIG_ENGINE_FIELDS
     | _POOLING_ENGINE_FIELDS
     | _LLM_LORA_ENGINE_FIELDS
+    | _LLM_DIRECT_VLLM_CONFIG_ENGINE_FIELDS
     | {"parallel_config"}
 )
 _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS = (
@@ -1949,6 +2005,14 @@ def _stage_engine_values(
                 existing = _normalize_replica_route_aliases(existing)
                 if isinstance(value, Mapping):
                     value = _normalize_replica_route_aliases(dict(value))
+            if (
+                key == "structured_outputs_config"
+                and isinstance(existing, VllmStructuredOutputsConfig)
+                and isinstance(value, Mapping)
+            ):
+                existing = {
+                    config_field.name: getattr(existing, config_field.name) for config_field in fields(existing)
+                }
             if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
                 engine[key] = _get_recursively_merged_dict(existing, dict(value))
             else:
@@ -2023,6 +2087,7 @@ def _stage_engine_values(
         # silently disappears (no error) and speculative decoding loses effect
         # (engine logs show speculative_config=None).
         speculative_config=_copy_value(engine.get("speculative_config")),
+        structured_outputs_config=_copy_value(engine.get("structured_outputs_config")),
         weight_transfer_config=_copy_value(engine.get("weight_transfer_config")),
     )
 
@@ -2085,6 +2150,7 @@ class BaseVllmOmniStageConfig:
     # dict early and break that step with "SpeculativeConfig object has no
     # attribute 'items'". Keep the Mapping shape and let vLLM do the conversion.
     speculative_config: Mapping[str, Any] | None = None
+    structured_outputs_config: VllmStructuredOutputsConfig | None = None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None = None
     quantization_config: _QuantizationConfigType = None
 
@@ -2266,6 +2332,7 @@ def _build_common_stage_config_kwargs(
             "kernel_config": _copy_value(engine.kernel_config),
             "profiler_config": _copy_value(engine.profiler_config),
             "speculative_config": _copy_value(engine.speculative_config),
+            "structured_outputs_config": _copy_value(engine.structured_outputs_config),
             "weight_transfer_config": _copy_value(
                 _first_defined(engine.weight_transfer_config, deploy.weight_transfer_config)
             ),
@@ -2865,6 +2932,7 @@ class VllmOmniConfig:
                         cli_overrides,
                         execution_type=topology.execution_type,
                         stage_scoped_lora=len(pipeline_cfg.stages) > 1,
+                        propagate_reasoning_parser=_is_text_output_llm_stage(topology),
                     ),
                     pipeline=pipeline_cfg,
                     deploy=deploy,

@@ -41,16 +41,18 @@ Not covered here (add elsewhere if needed)
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import signal
 from argparse import Namespace
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, NoReturn
 
+import janus
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
@@ -61,10 +63,20 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast, Qwen3Config
+from vllm.config import ModelConfig, StructuredOutputsConfig, VllmConfig
 from vllm.config.speech_to_text import SpeechToTextConfig
+from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
+from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
+from vllm.entrypoints.generate.base.protocol import DeltaMessage, RequestResponseMetadata
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
@@ -72,13 +84,28 @@ from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, Tokeniz
 from vllm.entrypoints.speech_to_text.transcription.serving import OpenAIServingTranscription
 from vllm.exceptions import RetryableRequestError
 from vllm.model_executor import model_loader
+from vllm.reasoning import ReasoningParser
 from vllm.renderers.hf import HfRenderer
+from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
+from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.structured_output import StructuredOutputManager
 
+from tests.engine.test_orchestrator import FakeStageClient, _build_stage_pools
+from tests.entrypoints.test_async_omni import get_async_omni_instance
+from tests.helpers.serving_chat import make_text_omni_output
 from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.config.omni_config import VllmOmniConfig
+from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+from vllm_omni.engine import OmniEngineCoreRequest
+from vllm_omni.engine.async_omni_engine import AsyncOmniEngine, StageRuntimeInfo
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
+from vllm_omni.engine.orchestrator import Orchestrator
+from vllm_omni.engine.stage_init_utils import extract_stage_metadata_from_omni_stage_config
 from vllm_omni.entrypoints.openai import api_server, stores
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
+from vllm_omni.request import OmniRequest
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -2426,3 +2453,308 @@ def test_video_lifecycle_guard_precedes_processing(monkeypatch, count, status, m
     with TestClient(app) as client:
         response = client.request(method, path)
     assert response.status_code == status
+
+
+_CITY_SCHEMA = dict(
+    type="object", properties={"city": {"type": "string"}}, required=["city"], additionalProperties=False
+)
+_SCHEMA = {"name": "answer", "schema": _CITY_SCHEMA}
+_FORMAT = {"type": "json_schema", "json_schema": _SCHEMA}
+_MESSAGES = [{"role": "user", "content": "hello"}]
+_DISABLED = {"enable_thinking": False}
+_CHAT = dict(model="m", messages=_MESSAGES, response_format=_FORMAT, chat_template_kwargs=_DISABLED)
+_TEMPLATE = (
+    "{% for m in messages %}<|im_start|>{{ m['role'] }} {{ m['content'] }} <|im_end|>{% endfor %}"
+    "<|im_start|>assistant \n{% if enable_thinking is undefined or enable_thinking %}<think>\n{% endif %}"
+)
+_STOCK = _TEMPLATE.replace("{% endif %}", "{% else %}<think>\n\n</think>\n\n{% endif %}")
+_SPECIAL = "<|im_start|> <|im_end|> <think> </think>".split()
+_TOKENS = ["<unk>", *_SPECIAL, "assistant", "user", "Paris", "{", "}", '"', "city", ":", " ", "\n", "hello"]
+_VOCAB = {token: i for i, token in enumerate(_TOKENS)}
+_ENFORCE = (0, False, True, False)
+_DEFER = (1, True, True, True)
+
+
+def _mask(state, core):
+    mgr = StructuredOutputManager(state.vllm_config)
+    try:
+        req = OmniRequest.from_engine_core_request(core, block_hasher=None)
+        mgr.grammar_init(req)
+        output = req.structured_output_request
+        assert output is not None and output._grammar is not None
+        output.grammar = output._grammar.result(timeout=10)
+        _, start = mgr._get_constraint_bounds(req, [])
+        bits = mgr.grammar_bitmask({req.request_id: req}, [req.request_id], {})
+
+        def allowed(token):
+            i = _VOCAB[token]
+            return bool(bits[0, i // 32] & (1 << (i % 32)))
+
+        return start, allowed("Paris"), allowed("{"), mgr.accept_tokens(req, [_VOCAB["Paris"]])
+    finally:
+        mgr.clear_backend()
+
+
+async def _results(request_id="req", *args, **kwargs):
+    output = make_text_omni_output(request_id, '{"city": "Paris"}', [8, 10, 11, 10, 12, 13, 10, 7, 10, 9], "stop")
+    output.metrics = None
+    yield output
+
+
+@pytest.fixture
+def reasoning_app(tmp_path, request, mocker):
+    tokenizer = Tokenizer(models.WordLevel(_VOCAB, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    Qwen3Config(vocab_size=len(_VOCAB)).save_pretrained(tmp_path)
+    tok = PreTrainedTokenizerFast(tokenizer_object=tokenizer, additional_special_tokens=_SPECIAL)
+    tok.save_pretrained(tmp_path)
+
+    async def build(frontend="qwen3", stage="qwen3", *, model="qwen3_omni_moe_thinker_only", dual=False, **overrides):
+        cfg = VllmConfig(
+            model_config=ModelConfig(model=str(tmp_path), max_model_len=512, enforce_eager=True),
+            structured_outputs_config=StructuredOutputsConfig(backend="xgrammar", reasoning_parser=stage),
+        )
+        cli = {"reasoning_parser": stage}
+        plan = VllmOmniConfig.from_pipeline_config(resolve_pipeline_config(model), cli_overrides=cli)
+        omni = get_async_omni_instance()
+        engine = omni.engine = object.__new__(AsyncOmniEngine)
+        engine.stage_configs = list(plan.stage_configs)
+        if dual:
+            (first,) = engine.stage_configs
+            pipeline = replace(first.stage_pipeline_config, stage_id=1, input_sources=(0,))
+            engine.stage_configs.append(replace(first, stage_pipeline_config=pipeline))
+        engine.num_stages = len(engine.stage_configs)
+        engine.default_sampling_params_list = [SamplingParams(max_tokens=16) for _ in engine.stage_configs]
+        omni.default_sampling_params_list = list(engine.default_sampling_params_list)
+        engine.stage_metadata = [extract_stage_metadata_from_omni_stage_config(s) for s in engine.stage_configs]
+        engine.stage_vllm_configs = [cfg] * engine.num_stages
+        engine.stage_pools = [mocker.Mock(takes_full_payload_input=False) for _ in engine.stage_configs]
+        engine.supported_tasks = ("generate",)
+        engine.input_processor = omni.input_processor = InputProcessor(cfg)
+        engine.request_queue = janus.Queue()
+        request.addfinalizer(engine.request_queue.close)
+        engine.stage_clients = []
+        engine.prompt_expand_func = omni.io_processor = None
+        engine.is_alive = lambda: True
+        omni.output_modalities = ["text"]
+        omni._process_orchestrator_results = _results
+        args = _minimal_args(model=str(tmp_path), served_model_name=["m"], reasoning_parser=frontend, **overrides)
+        args.chat_template = args.chat_template or _TEMPLATE
+        state = State()
+        await api_server.omni_init_app_state(omni, state, args)
+        return state
+
+    return build
+
+
+async def _submit(state, response, stream=False):
+    result = await response
+    assert not isinstance(result, ErrorResponse), result
+    if stream:
+        chunks = [chunk async for chunk in result]
+        assert chunks and not any('"error": {' in str(chunk) for chunk in chunks)
+    return state.engine_client.engine.request_queue.sync_q.get_nowait()
+
+
+def test_chat_preserves_merged_template_kwargs():
+    create = api_server.OmniOpenAIServingChat._create_chat_completion
+    assert "merged_template_kwargs" in create.__code__.co_varnames
+
+
+@pytest.mark.parametrize(
+    "frontend,stage,thinking,ended,mask",
+    [
+        ("qwen3", "qwen3", False, True, _ENFORCE),
+        ("", "qwen3", False, None, _ENFORCE),
+        ("", "qwen3", True, None, _DEFER),
+        ("deepseek_r1", "qwen3", False, None, _ENFORCE),
+        ("qwen3", "deepseek_r1", False, None, _DEFER),
+        ("qwen3", "qwen3", True, False, _DEFER),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template", ["chat", "stock"])
+async def test_stage_parser_first_token_mask(reasoning_app, frontend, stage, thinking, ended, mask, stream, template):
+    app = await reasoning_app(frontend, stage, chat_template=_STOCK if template == "stock" else _TEMPLATE)
+    options = dict(model="m", stream=stream, chat_template_kwargs={"enable_thinking": thinking})
+    req = ChatCompletionRequest(messages=_MESSAGES, response_format=_FORMAT, **options)
+    response = app.openai_serving_chat.create_chat_completion(req)
+    core = (await _submit(app, response, stream)).prompt
+    assert core.reasoning_ended is ended
+    assert core.reasoning_parser_kwargs["chat_template_kwargs"]["enable_thinking"] is thinking
+    assert _mask(app, core) == (_ENFORCE if template == "stock" and not thinking else mask)
+
+
+@pytest.mark.parametrize(
+    "stage,grammar,reads", [("", False, 0), ("deepseek_r1", False, 0), ("qwen3", True, 0), ("qwen3", False, 1)]
+)
+def test_reasoning_parser_avoids_prompt_copy(mocker, stage, grammar, reads):
+    from vllm.reasoning import ReasoningParserManager
+
+    from vllm_omni.entrypoints.openai.serving_reasoning import resolve_engine_reasoning_kwargs
+
+    tokens = mocker.MagicMock(spec=Sequence)
+    tokens.__len__.return_value = 131072
+    tokens.__iter__.side_effect = tokens.__getitem__.side_effect = AssertionError("unexpected token copy")
+    getter = mocker.Mock(return_value=tokens)
+    cls = ReasoningParserManager.get_reasoning_parser("qwen3")
+    parser = mocker.Mock(is_reasoning_end=mocker.Mock(return_value=True))
+    stages = [{"structured_outputs_config": {"reasoning_parser": stage}}]
+    out = resolve_engine_reasoning_kwargs(stages, 0, cls, parser, grammar, {}, get_prompt_token_ids=getter)
+    assert getter.call_count == reads
+    assert out.get("reasoning_ended") is (True if grammar or reads else None)
+    if reads:
+        assert parser.is_reasoning_end.call_args.args[0] is tokens
+
+
+def test_prompt_token_ids_preserve_sequences_but_reject_strings():
+    from vllm_omni.entrypoints.openai.serving_reasoning import extract_prompt_token_ids
+
+    tokens = range(131072)
+    assert extract_prompt_token_ids({"prompt_token_ids": tokens}) is tokens
+    for value in ("123", b"123", 123, None):
+        assert extract_prompt_token_ids({"prompt_token_ids": value}) is None
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mode", ["plain", "metadata", "entry_only", "omni"])
+async def test_chat_stage_reasoning_generate_signature(reasoning_app, mocker, mode, stream):
+    plain = mode in ("plain", "metadata")
+    app = await reasoning_app(dual=not plain)
+    chat = app.openai_serving_chat
+    req = ChatCompletionRequest(stream=stream, **_CHAT)
+    if plain:
+        client = chat.engine_client = mocker.create_autospec(EngineClient, instance=True)
+        client.errored = False
+        if mode == "metadata":
+            client.resolve_entry_stage_id = app.engine_client.resolve_entry_stage_id
+            client.stage_configs = app.engine_client.stage_configs
+        client.generate.return_value = _results()
+    else:
+        client = chat.engine_client
+        client.default_sampling_params_list[1] = req.to_sampling_params(16, {})
+        client.generate = mocker.create_autospec(client.generate, side_effect=client.generate)
+        if mode == "entry_only":
+            sig = inspect.signature(client.generate)
+            params = [p for p in sig.parameters.values() if p.name != "stage_reasoning_parser_kwargs"]
+            client.generate.__signature__ = sig.replace(parameters=params)
+    result = await chat.create_chat_completion(req)
+    if stream:
+        chunks = [chunk async for chunk in result]
+        assert "Paris" in "".join(chunks) and chunks[-1].strip() == "data: [DONE]"
+    else:
+        assert result.choices[0].message.content == '{"city": "Paris"}'
+    client.generate.assert_called_once()
+    args, kwargs = client.generate.call_args
+    inspect.signature(client.generate).bind(*args, **kwargs)
+    assert (args[1] if plain else kwargs["sampling_params_list"][1]).structured_outputs
+    expected = {"chat_template_kwargs": chat._effective_chat_template_kwargs(req)}
+    assert kwargs["reasoning_ended"] is True and kwargs["reasoning_parser_kwargs"] == expected
+    if mode == "omni":
+        assert kwargs["stage_reasoning_parser_kwargs"] == {1: expected}
+    else:
+        assert "stage_reasoning_parser_kwargs" not in kwargs
+
+
+async def test_chat_validation_without_generate(reasoning_app, mocker):
+    chat = (await reasoning_app(dual=True)).openai_serving_chat
+    chat.engine_client.generate = None
+    assert chat._omni_chat_engine() is chat.engine_client
+    req = ChatCompletionRequest(**_CHAT)
+    parser = mocker.Mock(spec=ReasoningParser, is_reasoning_end=lambda ids: True)
+    params = [req.to_sampling_params(16, {})] * 2
+    kwargs = chat._resolve_engine_reasoning_kwargs(req, parser, _DISABLED, {"prompt_token_ids": [4]}, 0, params)
+    assert kwargs == {"reasoning_ended": True, "reasoning_parser_kwargs": {"chat_template_kwargs": _DISABLED}}
+
+
+@pytest.mark.parametrize("mode", ["full", "stream", "raw_request"])
+async def test_plain_client_direct_generator_keywords(reasoning_app, mocker, mode):
+    app = await reasoning_app(frontend="", chat_template=_STOCK)
+    chat = app.openai_serving_chat
+    client = chat.engine_client = mocker.Mock(spec=EngineClient, model_config=app.vllm_config.model_config)
+    req = ChatCompletionRequest(messages=_MESSAGES, modalities=["text"], stream=mode != "full")
+    tok = app.engine_client.renderer.get_tokenizer()
+    args: tuple = ("req", "m", [], tok, RequestResponseMetadata(request_id="req"))
+    parser = mocker.Mock(spec=ReasoningParser)
+    if mode == "full":
+        parser.extract_reasoning.return_value = ("parsed", "Paris")
+        result = await chat.chat_completion_full_generator(req, _results(), *args, reasoning_parser=parser)
+        assert result.choices[0].message.reasoning == "parsed"
+        return
+    if mode == "stream":
+        parser.is_reasoning_end.return_value = False
+        parser.extract_reasoning_streaming.return_value = DeltaMessage(reasoning="parsed")
+        stream = chat.chat_completion_stream_generator(req, _results(), *args, reasoning_parser=parser)
+    else:
+        terminate = mocker.patch("vllm_omni.entrypoints.openai.serving_chat.terminate_if_errored")
+        failed, raw = mocker.MagicMock(), mocker.Mock()
+        failed.__aiter__.side_effect = EngineDeadError()
+        stream = chat.chat_completion_stream_generator(req, failed, *args, raw_request=raw)
+    chunks = [chunk async for chunk in stream]
+    assert chunks[-1].strip() == "data: [DONE]"
+    if mode == "stream":
+        assert any(json.loads(c[6:])["choices"][0]["delta"].get("reasoning") == "parsed" for c in chunks[:-1])
+    else:
+        terminate.assert_called_once_with(server=raw.app.state.server, engine=client)
+
+
+@pytest.mark.parametrize("nested", ["", "deepseek_r1"])
+async def test_api_server_parser_isolation(monkeypatch, nested):
+    config = StructuredOutputsConfig(backend="xgrammar", reasoning_parser=nested)
+    args = _minimal_args(reasoning_parser="qwen3", structured_outputs_config=config)
+    await _serve_assembled_app(monkeypatch, _FakeEngineClient(), args)
+    assert api_server.OpenAIServingCompletion is OpenAIServingCompletion
+    assert api_server.OpenAIServingResponses is OpenAIServingResponses
+    assert api_server.AnthropicServingMessages is AnthropicServingMessages
+    assert config.reasoning_parser == nested
+    assert api_server._resolve_frontend_reasoning_parser(args) == (nested or "qwen3")
+    cli = {"reasoning_parser": args.reasoning_parser, "structured_outputs_config": args.structured_outputs_config}
+    plan = VllmOmniConfig.from_pipeline_config(resolve_pipeline_config("qwen3_tts_fused"), cli_overrides=cli)
+    assert plan.stage_by_id(0).structured_outputs_config == config
+
+
+@pytest.mark.parametrize("kind", ["raw", "prebuilt", "diffusion"])
+async def test_stage_zero_reasoning_metadata(reasoning_app, kind):
+    engine = (await reasoning_app()).engine_client.engine
+    if kind == "diffusion":
+        engine.stage_metadata[0] = StageRuntimeInfo(True, "image", "diffusion")
+    engine.stage_pools[0].takes_full_payload_input = kind == "raw"
+    params = engine.default_sampling_params_list[0]
+    prompt = EngineCoreRequest("req", [1], None, params, None, 0.0, None, None, None) if kind == "prebuilt" else "hi"
+    kwargs = _DISABLED.copy()
+    msg = engine._build_add_request_message("req", prompt, reasoning_ended=True, reasoning_parser_kwargs=kwargs)
+    assert msg.reasoning_ended is msg.reasoning_parser_kwargs is None
+    kwargs.clear()
+    if kind != "diffusion":
+        assert msg.prompt.reasoning_ended is True and msg.prompt.reasoning_parser_kwargs == _DISABLED
+    if kind == "prebuilt":
+        assert msg.prompt is prompt
+
+
+@pytest.mark.parametrize("entry", [0, 1])
+async def test_joyai_stage1_reasoning_handoff(reasoning_app, entry):
+    app = await reasoning_app(model="joyai_vl_interaction_asr")
+    omni = app.engine_client
+    omni._compute_final_stage_id = lambda _: 1
+    omni._compute_final_output_stage_ids = lambda _: [1]
+    omni.resolve_entry_stage_id = lambda _: entry
+    omni.get_stage_renderer = lambda _: omni.renderer
+    req = ChatCompletionRequest(**_CHAT)
+    msg = await _submit(app, app.openai_serving_chat.create_chat_completion(req))
+    assert msg.entry_stage_id == entry and msg.final_stage_id == 1
+    text = FakeStageClient(final_output=True, is_comprehension=True)
+    pools = _build_stage_pools([[FakeStageClient()], [text]], stage_vllm_configs=omni.engine.stage_vllm_configs)
+    metadata = omni.engine.stage_metadata
+    orch = Orchestrator(asyncio.Queue(), asyncio.Queue(), asyncio.Queue(), pools, stage_metadata=metadata)
+    orch._stage_input_processors[1] = omni.input_processor
+    orch._upgrade_processed_stage_request = lambda req, _: OmniEngineCoreRequest.from_request(req)
+    await orch._handle_add_request(msg)
+    if not entry:
+        assert msg.prompt.reasoning_ended is msg.prompt.reasoning_parser_kwargs is None
+        state = orch.request_states[msg.request_id]
+        output = make_text_omni_output(msg.request_id, "hello", [15], "stop")
+        await orch._forward_to_next_stage(msg.request_id, 0, output, state, target_stage_id=1)
+    core = text.add_request_calls[0][0]
+    assert core.reasoning_ended is (True if entry else None)
+    assert core.reasoning_parser_kwargs["chat_template_kwargs"]["enable_thinking"] is False
+    assert _mask(app, core) == _ENFORCE
