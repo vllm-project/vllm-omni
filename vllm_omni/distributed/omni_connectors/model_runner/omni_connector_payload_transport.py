@@ -11,6 +11,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import fields as dataclasses_fields
 from dataclasses import replace
@@ -28,7 +29,52 @@ from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime i
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.errors import OmniClientError
 from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
+
+
+def _first_device_tensor_index(obj: Any) -> int | None:
+    if isinstance(obj, torch.Tensor):
+        return obj.device.index if obj.device.type != "cpu" else None
+    seq = obj.values() if isinstance(obj, dict) else (obj if isinstance(obj, (list, tuple)) else ())
+    return next((idx for v in seq if (idx := _first_device_tensor_index(v)) is not None), None)
+
+
+def _with_device(dev_idx: int, fn: Any, *, restore: bool = True) -> Any:
+    prev = torch.accelerator.current_device_index() if restore else dev_idx
+    if prev != dev_idx or not restore:
+        current_omni_platform.set_device(dev_idx)
+    try:
+        return fn()
+    finally:
+        if restore and prev != dev_idx:
+            current_omni_platform.set_device(prev)
+
+
+def _record_device_ready_event(payload: Any) -> tuple[Any, int] | None:
+    if (dev_idx := _first_device_tensor_index(payload)) is None:
+        return None
+    return _with_device(dev_idx, lambda: ((ev := current_omni_platform.Event()).record(), (ev, dev_idx))[1])
+
+
+def _record_payload_stream(obj: Any, dev_idx: int, stream: Any) -> None:
+    if isinstance(obj, torch.Tensor):
+        obj.device.type != "cpu" and obj.device.index == dev_idx and obj.record_stream(stream)
+    elif isinstance(obj, (dict, list, tuple)):
+        [_record_payload_stream(v, dev_idx, stream) for v in (obj.values() if isinstance(obj, dict) else obj)]
+
+
+def _wait_device_ready_event(h: tuple[Any, int] | None, payload: Any = None, *, restore_device: bool = True) -> None:
+    if h is None:
+        return
+    ev, dev_idx = h
+
+    def _sync() -> None:
+        s = current_omni_platform.current_stream()
+        s.wait_event(ev)
+        payload is not None and _record_payload_stream(payload, dev_idx, s)
+
+    _with_device(dev_idx, _sync, restore=restore_device)
 
 
 def _is_full_payload_row_tensor(key: str, value: Any) -> bool:
@@ -77,13 +123,31 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     #  Local payload cache (RFC §2.4 – Model Runner ownership)
     # ------------------------------------------------------------------ #
 
+    def _record_recv_gpu_ready_locked(self, req_id: str, payload: Any) -> None:
+        if (handoff := _record_device_ready_event(payload)) is not None:
+            self.__dict__.setdefault("_recv_gpu_ready_events", {})[req_id] = handoff
+
+    def _pop_recv_gpu_handoffs_locked(self, req_ids: Any, *, pop: bool = True) -> list[tuple[Any, int]]:
+        ev = getattr(self, "_recv_gpu_ready_events", None)
+        if not ev or not req_ids:
+            return []
+        return [h for rid in req_ids if (h := (ev.pop(rid, None) if pop else ev.get(rid))) is not None]
+
+    def _take_local_stage_payload(self, req_id: str, *, pop: bool) -> OmniPayload | None:
+        cache, lock = self._local_stage_payload_cache, getattr(self, "_lock", None)
+        with lock if lock is not None else nullcontext():
+            payload = cache.pop(req_id, None) if pop else cache.get(req_id)
+            handoffs = self._pop_recv_gpu_handoffs_locked((req_id,), pop=pop)
+        [_wait_device_ready_event(h, payload) for h in handoffs]
+        return cast(OmniPayload | None, payload)
+
     def get_local_stage_payload(self, req_id: str) -> OmniPayload | None:
         """Read a stage payload without removing it."""
-        return cast(OmniPayload | None, self._local_stage_payload_cache.get(req_id))
+        return self._take_local_stage_payload(req_id, pop=False)
 
     def pop_local_stage_payload(self, req_id: str) -> OmniPayload | None:
         """Remove and return a stage payload (consume after use)."""
-        return cast(OmniPayload | None, self._local_stage_payload_cache.pop(req_id, None))
+        return self._take_local_stage_payload(req_id, pop=True)
 
     def _extract_scheduling_metadata_update(
         self, payload: dict[str, Any] | OmniPayload
@@ -583,6 +647,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         is_data_transfer_rank = self.is_data_transfer_rank()
         with self._lock:
             results = self._snapshot_full_payload_results_locked() if is_data_transfer_rank else None
+            handoffs = self._pop_recv_gpu_handoffs_locked(results)
+        for handoff in handoffs:
+            _wait_device_ready_event(handoff, results)
         results = self._broadcast_tp_payload_packet(results)
         if not results:
             return None
@@ -864,9 +931,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
         Returns list of request IDs successfully enqueued.
         """
-        if self._omni_connector is None:
-            logger.debug("[Stage-%s] send_full_payload_outputs: connector is None, skip", self._stage_id)
-            return []
         if not self.is_data_transfer_rank():
             logger.debug(
                 "[Stage-%s] send_full_payload_outputs: not data_transfer_rank (rank=%s), skip",
@@ -874,6 +938,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._local_rank,
             )
             return list(outputs.keys())
+        if self._omni_connector is None:
+            logger.debug("[Stage-%s] send_full_payload_outputs: connector is None, skip", self._stage_id)
+            return []
         sent_ids: list[str] = []
         next_stage_id = self._next_stage_id
         for req_id, value in outputs.items():
@@ -937,6 +1004,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 "request_id": req_id,
                 "client_index": self._task_client_index(request),
             }
+            if getattr(self._omni_connector, "supports_gpu_ipc", False):
+                task["gpu_ready_handoff"] = _record_device_ready_event(payload)
             with self._lock:
                 self._pending_save_reqs.setdefault(req_id, deque()).append(task)
                 self._pending_save_counts[req_id] += 1
@@ -1011,6 +1080,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             for rid in finished:
                 payload = self._local_stage_payload_cache.get(rid)
                 result[rid] = dict(payload) if isinstance(payload, dict) else payload
+            handoffs = self._pop_recv_gpu_handoffs_locked(finished, pop=False)
+        for handoff in handoffs:
+            _wait_device_ready_event(handoff, result)
 
         self._chunk_ready_req_ids.update(finished)
         return result
@@ -1030,11 +1102,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         ``connector.put()`` is done by the background save thread.
         Non-KV data is identical across TP ranks; only rank 0 sends.
         """
+        if not self.is_data_transfer_rank():
+            return True
         if self._omni_connector is None:
             logger.warning("[Stage-%s] send_chunk: connector is None", self._stage_id)
             return False
-        if not self.is_data_transfer_rank():
-            return True
         raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
         if not isinstance(raw_req_id, str):
             logger.warning("[Stage-%s] send_chunk: missing request_id", self._stage_id)
@@ -1220,6 +1292,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         waits = getattr(self, "_recv_waiting_since", None)
         if waits is not None:
             waits.pop(req_id, None)
+        recv_events = getattr(self, "_recv_gpu_ready_events", None)
+        if recv_events is not None:
+            recv_events.pop(req_id, None)
         super()._clear_recv_delivery_state(req_id)
 
     def _full_payload_recv_deadline(self, req_id: str) -> float | None:
@@ -1499,6 +1574,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         payload_data, _size = result
         if not payload_data:
             return False
+        record_gpu_ipc = bool(getattr(connector, "supports_gpu_ipc", False))
         if isinstance(payload_data, dict):
             logger.debug(
                 "[Stage-%s] recv_chunk_result: req=%s ext=%s key=%s keys=%s finished=%s",
@@ -1560,6 +1636,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     existing.update(payload_data)
                 else:
                     self._local_stage_payload_cache[req_id] = payload_data
+                if record_gpu_ipc:
+                    self._record_recv_gpu_ready_locked(req_id, payload_data)
                 self._async_chunk_updated_req_ids.add(req_id)
                 metadata_payload = (
                     payload_data
@@ -1614,6 +1692,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             else:
                 engine_inputs = payload_data
             with self._lock:
+                if record_gpu_ipc:
+                    self._record_recv_gpu_ready_locked(req_id, engine_inputs)
                 self._stage_full_payload_locked(req_id, engine_inputs)
             logger.debug(
                 "[Stage-%s] full_payload recv complete: req=%s key=%s payload_type=%s",
@@ -1775,6 +1855,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._decrement_pending_save_count(request_id)
                 return True
 
+        _wait_device_ready_event(task.get("gpu_ready_handoff"), payload_data, restore_device=False)
         success, _size, _metadata = connector.put(
             from_stage=str(task["stage_id"]),
             to_stage=str(task["next_stage_id"]),
@@ -1866,6 +1947,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             if self.is_data_transfer_rank():
                 with self._lock:
                     fanout_packet = self._collect_async_chunk_fanout_packet_locked()
+                    staged = fanout_packet["staged_payloads"] if fanout_packet else ()
+                    handoffs = self._pop_recv_gpu_handoffs_locked(staged)
+                for handoff in handoffs:
+                    _wait_device_ready_event(handoff, staged)
             else:
                 fanout_packet = None
             fanout_packet = self._broadcast_tp_payload_packet(fanout_packet)
@@ -1973,6 +2058,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             "client_index": self._task_client_index(request),
             "completion": completion,
         }
+        if getattr(self._omni_connector, "supports_gpu_ipc", False):
+            task["gpu_ready_handoff"] = _record_device_ready_event(payload_data)
         with self._lock:
             self._pending_save_reqs.setdefault(request_id, deque()).append(task)
             self._pending_save_counts[request_id] += 1
@@ -2109,10 +2196,12 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         D2H copies across requests. Models without one retain the scalar
         builder contract.
         """
-        if not entries or self._omni_connector is None:
+        if not entries:
             return 0
         if not self.is_data_transfer_rank():
             return len(entries)
+        if self._omni_connector is None:
+            return 0
 
         batch_func = getattr(self, "_custom_process_batch_func", None)
         if batch_func is None:

@@ -474,10 +474,15 @@ class OmniGPUWorkerBase(GPUWorker):
         """
         quiescent_window = self._quiescent_profiling_window
         self._quiescent_profiling_window = False
+        prealloc_non_torch = self._connector_prealloc_non_torch_gpu_bytes()
         if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
             self.model_runner.profile_run()
             if current_omni_platform.is_rocm():
                 torch.accelerator.synchronize()
+            if prealloc_non_torch > 0:
+                self._validate_fixed_kv_cache_memory(
+                    kv_cache_memory_bytes, prealloc_non_torch, quiescent_window=quiescent_window
+                )
             return kv_cache_memory_bytes
 
         with memory_profiling(
@@ -501,7 +506,11 @@ class OmniGPUWorkerBase(GPUWorker):
         # Compared with what capture_model() reports, so it leaves out the
         # auxiliary graphs, which warmup captures after it.
         self.cudagraph_memory_estimate = cudagraph_memory_estimate
-        non_torch_increase = self._profiled_non_torch_increase(profile_result, quiescent_window)
+        non_torch_increase = self._profiled_non_torch_increase(
+            profile_result,
+            quiescent_window,
+            prealloc_non_torch=prealloc_non_torch,
+        )
         self.non_torch_memory = non_torch_increase
         # Upstream adds the applied estimate here as well, then adds the actual
         # graph size again when it suggests --kv-cache-memory in
@@ -553,8 +562,125 @@ class OmniGPUWorkerBase(GPUWorker):
 
         return int(self.available_kv_cache_memory_bytes)
 
+    def _iter_active_runner_connectors(self) -> list[object]:
+        """Collect unique active connectors owned by ``self.model_runner``.
+
+        Reads already-initialized connector attributes without triggering lazy
+        connector creation.
+        """
+        runner = getattr(self, "model_runner", None)
+        if runner is None:
+            return []
+
+        candidates: list[object] = []
+
+        def _add_connector(conn: object) -> None:
+            if conn is not None and conn is not False:
+                candidates.append(conn)
+
+        def _add_manager(mgr: object) -> None:
+            if mgr is not None:
+                _add_connector(getattr(mgr, "_connector", None))
+
+        _add_connector(getattr(runner, "_omni_connector", None))
+        _add_manager(getattr(runner, "kv_transfer_manager", None))
+        _add_manager(getattr(runner, "_kv_transfer_manager", None))
+
+        plane = getattr(runner, "_omni_data_plane", None)
+        if plane is not None:
+            _add_connector(getattr(plane, "_omni_connector", None))
+            _add_manager(getattr(plane, "kv_transfer_manager", None))
+            _add_manager(getattr(plane, "_kv_transfer_manager", None))
+
+        unique: list[object] = []
+        seen_ids: set[int] = set()
+        for conn in candidates:
+            cid = id(conn)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                unique.append(conn)
+        return unique
+
+    def _connector_prealloc_non_torch_gpu_bytes(self) -> int:
+        """Sum raw (non-Torch) GPU memory pre-allocated by active runner connectors."""
+        total = 0
+        for conn in self._iter_active_runner_connectors():
+            fn = getattr(conn, "prealloc_non_torch_gpu_bytes", None)
+            if not callable(fn):
+                continue
+            val = fn()
+            if isinstance(val, bool) or not isinstance(val, int):
+                continue
+            if val > 0:
+                total += val
+        return total
+
+    def _validate_fixed_kv_cache_memory(
+        self, kv_cache_memory_bytes: int, prealloc_non_torch: int, *, quiescent_window: bool = False
+    ) -> None:
+        """Validate explicit ``kv_cache_memory_bytes`` against pre-allocated connector GPU memory."""
+        self.non_torch_memory = prealloc_non_torch
+        weights_memory = int(getattr(self.model_runner, "model_memory_usage", 0) or 0)
+        needed_total = weights_memory + prealloc_non_torch + kv_cache_memory_bytes
+
+        available_now: int | None = None
+        device = getattr(self, "device", None)
+        if device is not None and getattr(device, "type", "cpu") != "cpu":
+            try:
+                free_now = int(torch.accelerator.get_memory_info(device)[0])
+            except Exception:
+                free_now = None
+            if free_now is not None:
+                try:
+                    reusable_torch = max(
+                        0,
+                        int(torch.accelerator.memory_reserved(device))
+                        - int(torch.accelerator.memory_allocated(device)),
+                    )
+                except Exception:
+                    reusable_torch = 0
+                available_now = free_now + reusable_torch
+                if kv_cache_memory_bytes > available_now:
+                    raise ValueError(
+                        f"Configured kv_cache_memory_bytes ({format_gib(kv_cache_memory_bytes)} GiB) "
+                        f"exceeds remaining available device memory ({format_gib(available_now)} GiB: "
+                        f"driver_free={format_gib(free_now)} GiB + reusable_torch={format_gib(reusable_torch)} GiB) "
+                        f"after connector pre-allocated non-Torch GPU memory ({format_gib(prealloc_non_torch)} GiB)."
+                    )
+
+        init_free = getattr(getattr(self, "init_snapshot", None), "free_memory", None)
+        if (
+            not (quiescent_window and available_now is not None)
+            and isinstance(init_free, int)
+            and init_free > 0
+            and needed_total > init_free
+        ):
+            raise ValueError(
+                f"Configured kv_cache_memory_bytes ({format_gib(kv_cache_memory_bytes)} GiB) plus "
+                f"connector pre-allocated non-Torch GPU memory ({format_gib(prealloc_non_torch)} GiB) "
+                f"and model weights ({format_gib(weights_memory)} GiB) = {format_gib(needed_total)} GiB "
+                f"exceeds initial free device memory ({format_gib(init_free)} GiB)."
+            )
+
+        requested_memory = getattr(self, "requested_memory", None)
+        if isinstance(requested_memory, int) and requested_memory > 0 and needed_total > requested_memory:
+            logger.warning(
+                "Configured kv_cache_memory_bytes (%s GiB) plus connector pre-allocated non-Torch GPU "
+                "memory (%s GiB) and model weights (%s GiB) = %s GiB exceeds requested_memory (%s GiB).",
+                format_gib(kv_cache_memory_bytes),
+                format_gib(prealloc_non_torch),
+                format_gib(weights_memory),
+                format_gib(needed_total),
+                format_gib(requested_memory),
+            )
+
     @staticmethod
-    def _profiled_non_torch_increase(profile_result: MemoryProfilingResult, quiescent_window: bool) -> int:
+    def _profiled_non_torch_increase(
+        profile_result: MemoryProfilingResult,
+        quiescent_window: bool,
+        *,
+        prealloc_non_torch: int = 0,
+    ) -> int:
         """Non-torch memory this stage added, from device-level free-memory deltas.
 
         ``memory_profiling`` measures it from ``init_snapshot``, taken before the
@@ -565,17 +691,20 @@ class OmniGPUWorkerBase(GPUWorker):
         exclusive device lock (``engine/stage_phase_lock``), so measure over that
         window instead.
 
-        The window leaves out non-torch memory the stage itself allocated
-        between ``init_device`` and profiling, such as the kernel modules its
-        first kernel launches load and torch's side-stream pool. Under
-        ``parallel_stage_init`` that memory sits outside the stage's budget, like
-        its CUDA context does in either mode.
+        Because ``before_profile`` is taken after runner/connector initialization,
+        any raw (non-Torch) GPU memory pre-allocated by connectors cancels out of
+        ``after_profile - before_profile`` under ``quiescent_window=True`` and is
+        added back explicitly. Under sequential init (``quiescent_window=False``),
+        ``init_snapshot`` is taken in ``init_device`` before runner/connector
+        construction, so ``profile_result.non_torch_increase`` already includes
+        pre-allocated connector memory; flooring with ``prealloc_non_torch``
+        avoids both double-counting and under-counting when external frees occur.
 
-        Either way the value is clamped at zero, so memory released elsewhere on
-        the device (e.g. by a co-located stage that exited) cannot raise the
-        budget above the request. A release that overlaps this stage's own
-        growth still hides that much of it.
+        Either way the device delta is clamped at zero, so memory released
+        elsewhere on the device (e.g. by a co-located stage that exited) cannot
+        raise the budget above the request.
         """
+        prealloc = max(0, int(prealloc_non_torch))
         if quiescent_window:
             increase = profile_result.after_profile.non_torch_memory - profile_result.before_profile.non_torch_memory
         else:
@@ -586,7 +715,10 @@ class OmniGPUWorkerBase(GPUWorker):
                 "memory was released elsewhere on the device. Counting 0 for this stage.",
                 format_gib(-increase),
             )
-        return max(0, int(increase))
+        clamped = max(0, int(increase))
+        if quiescent_window:
+            return clamped + prealloc
+        return max(clamped, prealloc)
 
     def _restore_quiescent_requested_memory(
         self,

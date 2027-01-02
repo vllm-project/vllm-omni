@@ -101,6 +101,14 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         if missing or (isinstance(handle, dict) and not required_keys and not isinstance(payload, dict)):
             raise RuntimeError(f"Stage payload unavailable for {req.request_id}; missing keys: {missing}")
 
+    def _stage_payload_keeps_device_tensors(self) -> bool:
+        if not getattr(self.od_config, "stage_output_payload_keys", None) or not self.is_data_transfer_rank():
+            return False
+        if (mgr := getattr(self, "_kv_transfer_manager", None)) is None:
+            return False
+        from_stage, to_stage = mgr.send_stages
+        return bool(from_stage and to_stage and getattr(self._stage_payload_connector(), "supports_gpu_ipc", False))
+
     def _maybe_send_stage_payload(
         self,
         reqs: list[OmniDiffusionRequest],
@@ -111,6 +119,18 @@ class DiffusionStagePayloadMixin(OmniConnectorModelRunnerMixin):
         Pipelines must gather sharded outputs before calling this adapter.
         Every rank publishes the same handle and drops only transferred keys.
         """
+        try:
+            self._send_stage_payload(reqs, outputs)
+        finally:
+            for output in outputs:
+                if getattr(output, "_deferred_to_cpu", False):
+                    output.move_to_cpu()
+
+    def _send_stage_payload(
+        self,
+        reqs: list[OmniDiffusionRequest],
+        outputs: list[DiffusionOutput],
+    ) -> None:
         if all(OmniDiffusionRequest.is_dummy_run_request_id(req.request_id) for req in reqs):
             return
         payload_keys = tuple(getattr(self.od_config, "stage_output_payload_keys", ()) or ())

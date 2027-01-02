@@ -19,6 +19,9 @@ from vllm.logger import init_logger
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_resumable_speech
 from vllm_omni.core.sched.output import OmniChunkCommit
 from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload, unflatten_payload
+from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
+    _wait_device_ready_event,
+)
 from vllm_omni.worker.delivery import (
     DeliveryTimeoutError,
     OmniDeliveryManager,
@@ -724,6 +727,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                     ext_id = handle.external_req_id or req_id
                     self._send_side_request_payload.pop(ext_id, None)
                     self._local_stage_payload_cache.pop(req_id, None)
+                    self._pop_recv_gpu_handoffs_locked((req_id,))
                     handles.append(handle)
         for handle in handles:
             self.register_chunk_recv(handle)
@@ -810,6 +814,7 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
         """
         with self._lock:
             payload = self._local_stage_payload_cache.pop(req_id, None)
+            handoffs = self._pop_recv_gpu_handoffs_locked((req_id,))
             if payload is None:
                 return None
             if getattr(self, "_supports_pending_generation", False) and self._async_chunk and self._model_mode != "ar":
@@ -833,7 +838,9 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 ids = accumulated.get("ids")
                 if isinstance(ids, dict):
                     ids.pop("output", None)
-            return delivered
+        for handoff in handoffs:
+            _wait_device_ready_event(handoff, delivered)
+        return delivered
 
     def update_pending_generation_recv_hold(
         self,
