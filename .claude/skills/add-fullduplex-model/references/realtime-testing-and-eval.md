@@ -73,7 +73,7 @@ pytest -q -m "core_model and cpu" \
 Repo pre-commit gotchas on new duplex files (`pre-commit run --files ...`, `git diff --check`, DCO `git commit -s`):
 - Use `# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project` on all new `.py` files (`check-spdx-header`).
 - Inside `vllm_omni/`, use `pybase64`, `regex`, `vllm_omni.transformers_utils.repo_utils.hf_api()`, and `current_omni_platform` instead of stdlib `base64`/`re`, direct `huggingface_hub` download imports, or `torch.cuda.*` (`check-forbidden-imports`, `check-torch-cuda-call`).
-- Match Python 3.10 superclass signatures (`get_text_config(self, decoder: bool = False, encoder: bool = False)`, `super().on_requests_finished(set(finished_req_ids))`) for `mypy-3.10`.
+- Match Python 3.11 superclass signatures (`get_text_config(self, decoder: bool = False, encoder: bool = False)`, `super().on_requests_finished(set(finished_req_ids))`) for `mypy-3.11`.
 
 ### L2–L4: Live GPU E2E (`pytest.mark.omni` + `@hardware_test`)
 
