@@ -616,6 +616,10 @@ def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(tmp_path, mon
     (tmp_path / "base" / "model.safetensors.index.json").write_text("{}")
     (tmp_path / "turbo_vae").mkdir()
     (tmp_path / "turbo_vae" / "model.safetensors").write_bytes(b"")
+
+    class _CustomMagiSubclass(Magi2VideoPipeline):
+        pass
+
     stage_cfgs = [
         SimpleNamespace(
             diffusion_config=SimpleNamespace(
@@ -645,6 +649,13 @@ def test_magi2_sleep_only_allows_level1_and_xpu_encoder_swap_guard(tmp_path, mon
                 model_class_name="FluxPipeline",
                 additional_config={},
                 custom_pipeline_args={"pipeline_class": "vllm_omni.diffusion.models.magi2.pipeline.Magi2VideoPipeline"},
+            )
+        ),
+        SimpleNamespace(
+            diffusion_config=SimpleNamespace(
+                model_class_name="FluxPipeline",
+                additional_config={},
+                custom_pipeline_args={"pipeline_class": _CustomMagiSubclass},
             )
         ),
     ]

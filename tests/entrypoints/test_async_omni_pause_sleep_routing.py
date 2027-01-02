@@ -408,6 +408,82 @@ def test_retained_core_sleep_rejected_before_admission(level, stage_ids, legacy,
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("level", [2, 0, True])
+@pytest.mark.parametrize("use_qualname", [True, False])
+def test_adapter_only_subclass_sleep_level_rejected_before_admission(level, use_qualname):
+    from vllm_omni.diffusion.models.magi2.pipeline import Magi2VideoPipeline
+
+    class CustomMagi(Magi2VideoPipeline):
+        pass
+
+    class DenseCapableCustomMagi(Magi2VideoPipeline):
+        supports_dense_weight_reload = True
+
+    async def run() -> None:
+        omni = _make_omni(stage_types=["diffusion", "llm"])
+        diffusion_ack = OmniACK(task_id="diff", status="SUCCESS", stage_id=0, rank=0)
+        omni._sleep_diffusion = AsyncMock(return_value=[diffusion_ack])
+
+        if use_qualname:
+            import sys
+            import types
+
+            mod_name = "_test_custom_magi_sleep_preflight"
+            fake_mod = types.ModuleType(mod_name)
+            fake_mod.CustomMagi = CustomMagi
+            fake_mod.DenseCapableCustomMagi = DenseCapableCustomMagi
+            sys.modules[mod_name] = fake_mod
+            custom_ref: object = f"{mod_name}.CustomMagi"
+            dense_ref: object = f"{mod_name}.DenseCapableCustomMagi"
+        else:
+            mod_name = None
+            custom_ref = CustomMagi
+            dense_ref = DenseCapableCustomMagi
+
+        try:
+            omni.engine.stage_configs[0].diffusion_config = SimpleNamespace(
+                model_class_name=None,
+                additional_config={},
+                custom_pipeline_args={"pipeline_class": custom_ref},
+            )
+            pending = asyncio.get_running_loop().create_future()
+            omni._pending_submits = {"queued": pending}
+
+            with pytest.raises(ValueError, match=f"CustomMagi.*sleep\\(level={level}\\)"):
+                await omni.sleep(level=level, stage_ids=[0])
+
+            assert omni._generation_admission_ready()
+            assert omni._paused is False
+            assert not pending.cancelled()
+            assert not await omni.is_sleeping()
+            assert omni._sleeping_tags == set()
+            assert omni._stage_sleeping_tags == {}
+            assert omni._level2_sleeping is False
+            omni._sleep_diffusion.assert_not_awaited()
+            omni.collective_rpc.assert_not_awaited()
+            omni.engine.collective_rpc_async.assert_not_awaited()
+            omni._clear_frontend_mm_cache.assert_not_awaited()
+
+            await omni.sleep(level=1, stage_ids=[0])
+            omni._sleep_diffusion.assert_awaited_once_with([0], 1)
+
+            omni_dense = _make_omni(stage_types=["diffusion"])
+            omni_dense._sleep_diffusion = AsyncMock(return_value=[diffusion_ack])
+            omni_dense.engine.stage_configs[0].diffusion_config = SimpleNamespace(
+                model_class_name="Magi2VideoPipeline",
+                additional_config={},
+                custom_pipeline_args={"pipeline_class": dense_ref},
+            )
+            await omni_dense.sleep(level=2, stage_ids=[0])
+            omni_dense._sleep_diffusion.assert_awaited_once_with([0], 2)
+        finally:
+            if mod_name is not None:
+                sys.modules.pop(mod_name, None)
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize(("model_class_name", "retain"), [("FluxPipeline", True), ("MiniMaxH3ImagePipeline", False)])
 def test_sleep_allows_diffusion_stage_without_active_h3_retention(model_class_name, retain):
     async def run() -> None:
