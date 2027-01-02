@@ -2411,6 +2411,7 @@ class LingBotWorldCausalDMDPipeline(
             camera_cache=extra.pop("camera_cache"),
             camera_pose=extra.get("retrieval_pose"),
         )
+        del extra["camera"]
         completed_chunk_index = state.chunk_index
         inputs: _LingBotRequestInputs = extra["inputs"]
         # "video" is the payload key the output formatter treats as primary, so
