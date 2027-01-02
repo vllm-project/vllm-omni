@@ -690,7 +690,7 @@ def test_worker_strategy(startup, monkeypatch, strategy):
         pass
 
     def probe(loader, **kwargs):
-        assert loader.load_config.safetensors_load_strategy is None
+        assert loader.load_config.safetensors_load_strategy == strategy
         assert loader.od_config.safetensors_load_strategy == strategy
         source = loader.ComponentSource(model_or_path=str(startup.component), subfolder=None, revision=None, prefix="")
         assert loader.prepare_mmap_source(source)
