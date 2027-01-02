@@ -2073,7 +2073,8 @@ class StagePool:
         watermark_failed_request_ids = await self._process_watermark_outputs(raw_outputs.outputs, late_output)
         # NOTE: Careful about ordering here, we need to be careful to take this after
         # processing watermarks since an abort could also land during it
-        active_request_ids = self._active_request_ids(raw_outputs)
+        active_request_ids = self._active_request_ids(raw_outputs) if self._watermarkers else set()
+
         processed = processor.process_outputs(
             raw_outputs.outputs,
             raw_outputs.timestamp,
