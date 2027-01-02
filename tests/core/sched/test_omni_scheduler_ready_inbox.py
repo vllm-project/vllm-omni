@@ -304,3 +304,149 @@ def test_connector_metadata_rejects_oversized_prompt_without_blocking_peer(mocke
     args = scheduler.input_coordinator.process_pending_chunks.call_args.args
     assert args[2:] == ({"peer"}, set())
     assert "8193" in scheduler._pending_input_timeout_outputs["large"][1].stop_reason
+
+
+def test_ready_inbox_coalesces_metadata_fields_without_clobbering(mocker):
+    """Coalescing two notifications for the same request must preserve pending fields."""
+    scheduler = OmniSchedulerMixin()
+    ar_req = Request("ar-req", [0], SamplingParams(max_tokens=16), pooling_params=None)
+    gen_req = Request("gen-req", [0], SamplingParams(max_tokens=16), pooling_params=None)
+    replace_req = Request("replace-req", [1, 2, 3], SamplingParams(max_tokens=16), pooling_params=None)
+    replace_req.resumable = True
+    turn_req = Request("turn-req", [1, 2], SamplingParams(max_tokens=16), pooling_params=None)
+    turn_req.resumable = True
+    scheduler.requests = {
+        "ar-req": ar_req,
+        "gen-req": gen_req,
+        "replace-req": replace_req,
+        "turn-req": turn_req,
+    }
+    scheduler.waiting, scheduler.running, scheduler.kv_holding_waiting = [], [], []
+    scheduler._native_resumable = True
+    scheduler._resume_chunk_receivers = set()
+    scheduler._pending_data_plane_terminal_req_ids = set()
+    scheduler._outputs_awaiting_stage_payload = {}
+    scheduler._release_replaced_streaming_prompt_cache = mocker.Mock()
+    scheduler._reset_streaming_session_replacement_state = mocker.Mock()
+    coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True)
+    scheduler.input_coordinator = coordinator
+    scheduler._init_omni_connector_output_inbox()
+
+    # Notification 1: AR prompt resize + duplex perf chunk, generation audio
+    # codes, first replacement prompt (len 10), and a prior turn segment end.
+    scheduler.enqueue_omni_connector_output(
+        OmniConnectorOutput(
+            chunk_ready_req_ids={"ar-req", "gen-req", "replace-req"},
+            request_metadata={
+                "ar-req": SchedulingMetadataUpdate(resize_prompt_to=37, duplex_perf_chunk=(0, 4)),
+                "gen-req": SchedulingMetadataUpdate(prompt_token_ids=(10, 20, 30)),
+                "replace-req": SchedulingMetadataUpdate(replace_prompt=True, resize_prompt_to=10),
+                "turn-req": SchedulingMetadataUpdate(segment_finished=True),
+            },
+        )
+    )
+    # Notification 2 arrives in the same scheduler tick:
+    # - ar-req: finish sentinel without resize_prompt_to or duplex_perf_chunk
+    # - gen-req: finish sentinel without prompt_token_ids (None, not empty)
+    # - replace-req: newer prompt length 25 superseding stale length 10
+    # - turn-req: new turn replacement (segment_finished=False) superseding old boundary
+    scheduler.enqueue_omni_connector_output(
+        OmniConnectorOutput(
+            chunk_finished_req_ids={"ar-req", "gen-req"},
+            chunk_ready_req_ids={"replace-req", "turn-req"},
+            request_metadata={
+                "ar-req": SchedulingMetadataUpdate(input_terminal=True),
+                "gen-req": SchedulingMetadataUpdate(input_terminal=True),
+                "replace-req": SchedulingMetadataUpdate(replace_prompt=True, resize_prompt_to=25),
+                "turn-req": SchedulingMetadataUpdate(replace_prompt=True, resize_prompt_to=6),
+            },
+        )
+    )
+
+    scheduler._consume_pending_connector_output(model_mode="ar")
+
+    # AR resize + perf chunk + terminal flag all survived coalescing.
+    assert ar_req.num_prompt_tokens == 37
+    assert getattr(ar_req, "_omni_duplex_perf_chunk", None) == (0, 4)
+    assert "ar-req" in coordinator.input_terminal_req_ids
+
+    # Generation prompt_token_ids survived the coalesced terminal sentinel.
+    assert gen_req.prompt_token_ids == [10, 20, 30]
+    assert "gen-req" in coordinator.input_terminal_req_ids
+
+    # Newer replace_prompt length (25) superseded stale earlier length (10).
+    assert replace_req.num_prompt_tokens == 25
+
+    # Newer replace_prompt started a fresh segment without leaking old segment_finished.
+    assert turn_req.num_prompt_tokens == 6
+    assert "turn-req" not in coordinator.segment_finished_req_ids
+
+
+def test_ready_inbox_oversized_prompt_not_bypassed_by_coalesced_terminal(mocker):
+    """A coalesced terminal sentinel must not erase an oversized resize_prompt_to."""
+    scheduler = OmniSchedulerMixin()
+    request = Request("large", [1], SamplingParams(max_tokens=1), pooling_params=None)
+    scheduler.requests = {"large": request}
+    scheduler.max_model_len = 8192
+    scheduler.waiting, scheduler.running = [], []
+    scheduler._outputs_awaiting_stage_payload = {}
+    scheduler.input_coordinator = SimpleNamespace(
+        streams_chunks=True,
+        receives_chunks=True,
+        update_request_metadata=mocker.Mock(),
+        process_pending_chunks=mocker.Mock(),
+    )
+
+    def finish(ids, status):
+        for req_id in ids:
+            scheduler.requests.pop(req_id).status = status
+
+    scheduler.finish_requests = mocker.Mock(side_effect=finish)
+    scheduler._init_omni_connector_output_inbox()
+    scheduler.enqueue_omni_connector_output(
+        OmniConnectorOutput(
+            chunk_ready_req_ids={"large"},
+            request_metadata={"large": SchedulingMetadataUpdate(resize_prompt_to=8193)},
+        )
+    )
+    scheduler.enqueue_omni_connector_output(
+        OmniConnectorOutput(
+            chunk_finished_req_ids={"large"},
+            request_metadata={"large": SchedulingMetadataUpdate(input_terminal=True)},
+        )
+    )
+
+    scheduler._consume_pending_connector_output(model_mode="ar")
+
+    scheduler.finish_requests.assert_called_once_with(["large"], RequestStatus.FINISHED_ERROR)
+    assert "8193" in scheduler._pending_input_timeout_outputs["large"][1].stop_reason
+
+
+def test_scheduling_metadata_update_merge_semantics():
+    """Unit check for SchedulingMetadataUpdate.merge across explicit empty vs absent fields."""
+    # Explicit empty prompt_token_ids=() clears prior codes, while None preserves them.
+    first = SchedulingMetadataUpdate(prompt_token_ids=(1, 2, 3), duplex_perf_chunk=(0, 1))
+    assert first.merge(SchedulingMetadataUpdate(input_terminal=True)) == SchedulingMetadataUpdate(
+        prompt_token_ids=(1, 2, 3),
+        input_terminal=True,
+        duplex_perf_chunk=(0, 1),
+    )
+    assert first.merge(SchedulingMetadataUpdate(prompt_token_ids=(), input_terminal=True)) == SchedulingMetadataUpdate(
+        prompt_token_ids=(),
+        input_terminal=True,
+        duplex_perf_chunk=(0, 1),
+    )
+    # Sticky flags (skip_generation, segment_finished, input_terminal) stay set.
+    sticky = SchedulingMetadataUpdate(
+        replace_prompt=True,
+        resize_prompt_to=12,
+        segment_finished=True,
+        skip_generation=True,
+    )
+    assert sticky.merge(SchedulingMetadataUpdate(duplex_perf_chunk=(1, 2))) == SchedulingMetadataUpdate(
+        replace_prompt=True,
+        resize_prompt_to=12,
+        segment_finished=True,
+        skip_generation=True,
+        duplex_perf_chunk=(1, 2),
+    )

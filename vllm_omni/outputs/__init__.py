@@ -27,6 +27,29 @@ class SchedulingMetadataUpdate:
     replace_prompt: bool = False
     skip_generation: bool = False
 
+    def merge(self, newer: "SchedulingMetadataUpdate") -> "SchedulingMetadataUpdate":
+        """Merge a newer unapplied scheduling update onto an earlier one.
+
+        Non-``None`` payload fields from *newer* supersede earlier values,
+        while absent (``None``) fields preserve pending earlier updates.
+        Sticky lifecycle flags stay set across coalesced chunks, except that
+        a newer ``replace_prompt`` starts a fresh segment and therefore uses
+        ``newer.segment_finished`` instead of carrying over an older boundary.
+        """
+        return SchedulingMetadataUpdate(
+            prompt_token_ids=(newer.prompt_token_ids if newer.prompt_token_ids is not None else self.prompt_token_ids),
+            resize_prompt_to=(newer.resize_prompt_to if newer.resize_prompt_to is not None else self.resize_prompt_to),
+            input_terminal=self.input_terminal or newer.input_terminal,
+            duplex_perf_chunk=(
+                newer.duplex_perf_chunk if newer.duplex_perf_chunk is not None else self.duplex_perf_chunk
+            ),
+            segment_finished=(
+                newer.segment_finished if newer.replace_prompt else (self.segment_finished or newer.segment_finished)
+            ),
+            replace_prompt=self.replace_prompt or newer.replace_prompt,
+            skip_generation=self.skip_generation or newer.skip_generation,
+        )
+
 
 @dataclass
 class StagePostWarmupMemoryStats:

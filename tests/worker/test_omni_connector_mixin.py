@@ -1480,6 +1480,98 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
 
         host.shutdown_omni_connectors()
 
+    def test_ar_native_resumable_coalesced_polls_preserve_resize_perf_and_newer_replace(self):
+        host = MixinHost()
+        host.init_omni_connectors(
+            model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type="ar"),
+        )
+        host._omni_connector = MagicMock()
+        host._stage_id = 1
+        host._async_chunk = True
+        host._native_resumable = True
+        host._model_mode = "ar"
+        host._request_ids_mapping["r1"] = "ext-r1"
+        host._get_req_chunk["r1"] = 0
+        host._pending_load_reqs["r1"] = object()
+
+        # Two chunks polled before get_omni_connector_output():
+        # Chunk 0 sets next_stage_prompt_len=37 and duplex_perf_chunk=(0, 3);
+        # Chunk 1 is a finish sentinel without either field.
+        host._omni_connector.get.side_effect = [
+            (
+                {
+                    "embed": {"decode": torch.ones(1, 2)},
+                    "meta": {
+                        "next_stage_prompt_len": 37,
+                        "duplex_perf_chunk": [0, 3],
+                        "finished": torch.tensor(False),
+                    },
+                },
+                1,
+            ),
+            (
+                {
+                    "meta": {"finished": torch.tensor(True)},
+                },
+                1,
+            ),
+        ]
+
+        host._poll_single_request("r1", publish_ready=False)
+        host._poll_single_request("r1", publish_ready=False)
+        output = host.get_omni_connector_output()
+        self.assertEqual(
+            output.request_metadata["r1"],
+            SchedulingMetadataUpdate(
+                resize_prompt_to=37,
+                duplex_perf_chunk=(0, 3),
+                input_terminal=True,
+            ),
+        )
+
+        # Second request: two replacement prompts coalesced before drain must
+        # keep the newer prompt length (25), not revert to the earlier one (10).
+        host._request_ids_mapping["r2"] = "ext-r2"
+        host._get_req_chunk["r2"] = 0
+        host._pending_load_reqs["r2"] = object()
+        host._omni_connector.get.side_effect = [
+            (
+                {
+                    "embed": {"decode": torch.ones(1, 2)},
+                    "meta": {
+                        "replace_streaming_prompt": True,
+                        "next_stage_prompt_len": 10,
+                        "finished": torch.tensor(False),
+                    },
+                },
+                1,
+            ),
+            (
+                {
+                    "embed": {"decode": torch.ones(1, 2)},
+                    "meta": {
+                        "replace_streaming_prompt": True,
+                        "next_stage_prompt_len": 25,
+                        "finished": torch.tensor(False),
+                    },
+                },
+                1,
+            ),
+        ]
+
+        host._poll_single_request("r2", publish_ready=False)
+        host._poll_single_request("r2", publish_ready=False)
+        output2 = host.get_omni_connector_output()
+        self.assertEqual(
+            output2.request_metadata["r2"],
+            SchedulingMetadataUpdate(
+                replace_prompt=True,
+                resize_prompt_to=25,
+            ),
+        )
+
+        host.shutdown_omni_connectors()
+
     def test_non_ar_recv_does_not_overwrite_unconsumed_staged_chunk(self):
         host = MixinHost()
         host.init_omni_connectors(
