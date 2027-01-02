@@ -325,6 +325,21 @@ def from_layer(
         if instance is not None:
             return instance
 
+    lora_cls = select_linear_lora_wrapper(layer, lora_config, packed_modules_list, model_config)
+    if lora_cls is None:
+        return layer
+    instance = lora_cls(layer)
+    instance.create_lora_weights(max_loras, lora_config, model_config)
+    return instance
+
+
+def select_linear_lora_wrapper(
+    layer: nn.Module,
+    lora_config: LoRAConfig,
+    packed_modules_list: list[str],
+    model_config: PretrainedConfig | None = None,
+) -> type | None:
+    """Resolve the standard linear wrapper without constructing it."""
     lora_classes = [
         OmniMergedQKVParallelLinearWithLoRA,
         OmniQKVParallelLinearWithLoRA,
@@ -341,11 +356,8 @@ def from_layer(
             packed_modules_list=packed_modules_list,
             model_config=model_config,
         ):
-            instance = lora_cls(layer)  # type: ignore[arg-type]
-            instance.create_lora_weights(max_loras, lora_config, model_config)
-            return instance
-
-    return layer
+            return lora_cls
+    return None
 
 
 # Compatibility with the former diffusion-only utility path.
