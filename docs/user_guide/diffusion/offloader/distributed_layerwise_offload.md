@@ -232,9 +232,11 @@ at each step. The activation belongs to one denoise invocation. Requests with
 per-step attention schedules use the ordinary refinement path. Execution
 requires eval and no-grad mode.
 
-For the CUDA image VAE, set `minimax_h3_vae_decode_tile_batch_size` in
+For the CUDA and XPU image VAE, set `minimax_h3_vae_decode_tile_batch_size` in
 `--additional-config` to batch decoder tiles per rank. The default is 1.
 Larger batches use eager decode and can increase peak activation memory.
+On XPU the projections back to the model width (attention `to_out` and FFN
+`w2`) keep the per-tile batch shape, so the pixels match tile batch 1.
 Reference image encoding keeps a batch size of 1 to preserve the reference
 latent. The single-GPU 2048×2048 profile on L20X uses these options together:
 
