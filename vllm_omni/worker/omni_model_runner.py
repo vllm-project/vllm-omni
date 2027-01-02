@@ -59,7 +59,7 @@ from vllm_omni.worker.omni_data_plane import OmniRunnerDataPlane
 from vllm_omni.worker.prefix_cache import MRv2PrefixCacheMixin
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
 from vllm_omni.worker.sampling_utils import sanitize_sampling_params_min_tokens_stop_ids
-from vllm_omni.worker.warmup import is_warmup_request
+from vllm_omni.worker.warmup import in_profile_run, is_warmup_request
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
@@ -661,6 +661,13 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         arch_config = getattr(self.model_config, "model_arch_config", None)
         if arch_config is not None and getattr(arch_config, "vocab_size", vocab) != vocab:
             arch_config.vocab_size = vocab
+
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        token = in_profile_run.set(True)
+        try:
+            super().profile_run(randomize_inputs=randomize_inputs)
+        finally:
+            in_profile_run.reset(token)
 
     # ------------------------------------------------------------------
     # CUDA Graph: conditionally exclude FULL mode
