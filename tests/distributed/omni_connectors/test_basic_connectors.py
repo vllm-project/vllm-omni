@@ -257,6 +257,131 @@ def test_mooncake_connector_defaults_missing_host_to_detected_ip(monkeypatch: py
         connector.close()
 
 
+def test_rdma_pinned_host_memory_capability_defaults():
+    from vllm_omni.platforms.interface import OmniPlatform
+
+    assert OmniPlatform.supports_rdma_pinned_host_memory() is True
+
+    pytest.importorskip("vllm_xpu_kernels")
+    from vllm_omni.platforms.xpu.platform import XPUOmniPlatform
+
+    assert XPUOmniPlatform.supports_rdma_pinned_host_memory() is False
+
+
+@pytest.mark.parametrize("pinning_supported", [True, False])
+def test_mooncake_cpu_pool_pins_only_when_platform_supports_it(
+    monkeypatch: pytest.MonkeyPatch, pinning_supported: bool
+):
+    import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
+    from vllm_omni import platforms
+
+    class _FakePool:
+        pinned = False
+
+        def pin_memory(self):
+            pinned_pool = _FakePool()
+            pinned_pool.pinned = True
+            return pinned_pool
+
+        def data_ptr(self):
+            return 5678 if self.pinned else 1234
+
+    class _FakeTransferEngine:
+        def register_memory(self, base_ptr, pool_size):
+            del pool_size
+            self.registered_ptr = base_ptr
+            return 0
+
+    alloc_kwargs: list[dict[str, object]] = []
+
+    def _fake_empty(*args, **kwargs):
+        del args
+        alloc_kwargs.append(kwargs)
+        return _FakePool()
+
+    monkeypatch.setattr(mooncake_module.torch, "empty", _fake_empty)
+    monkeypatch.setattr(platforms.current_omni_platform, "supports_rdma_pinned_host_memory", lambda: pinning_supported)
+
+    connector = object.__new__(mooncake_module.MooncakeTransferEngineConnector)
+    connector._closed = True
+    connector.pool_size = 4096
+    connector.pool_device = "cpu"
+    connector.engine = _FakeTransferEngine()
+
+    connector._init_pool()
+
+    assert alloc_kwargs == [{"dtype": mooncake_module.torch.uint8, "device": "cpu"}]
+    assert connector._pool_pinned is pinning_supported
+    assert connector.pool.pinned is pinning_supported
+    assert connector.engine.registered_ptr == connector.pool.data_ptr()
+
+
+@pytest.mark.parametrize("pool_pinned", [False, True])
+def test_mooncake_put_copy_into_pageable_pool_completes_before_publishing_slot(pool_pinned: bool):
+    import threading
+
+    import torch
+
+    import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
+
+    copy_entered = threading.Event()
+    release_copy = threading.Event()
+    recorded_non_blocking: list[bool] = []
+
+    class _FakeDstTensor:
+        device = torch.device("cpu")
+        is_cuda = False
+
+        def copy_(self, src, non_blocking: bool = False):
+            del src
+            recorded_non_blocking.append(non_blocking)
+            copy_entered.set()
+            if not non_blocking:
+                assert release_copy.wait(timeout=5.0)
+            return self
+
+    class _FakeHolder(mooncake_module.ManagedBuffer):
+        @property
+        def tensor(self):
+            return _FakeDstTensor()
+
+    connector = object.__new__(mooncake_module.MooncakeTransferEngineConnector)
+    connector._closed = False
+    connector.can_put = True
+    connector.host = "127.0.0.1"
+    connector.zmq_port = 50051
+    connector.base_ptr = 1000
+    connector.pool = torch.empty(8192, dtype=torch.uint8, device="cpu")
+    connector._pool_pinned = pool_pinned
+    connector.allocator = mooncake_module.BufferAllocator(8192, alignment=4096)
+    connector._put_lock = threading.Lock()
+    connector._local_buffers_lock = threading.Lock()
+    connector._local_buffers = {}
+    connector._metrics = {"puts": 0, "bytes_transferred": 0, "errors": 0}
+    src = torch.empty(4, dtype=torch.float32, device="meta")
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(mooncake_module, "ManagedBuffer", _FakeHolder)
+            put_result: list[tuple] = []
+            worker = threading.Thread(target=lambda: put_result.append(connector.put("s0", "s1", "req", src)))
+            worker.start()
+
+            assert copy_entered.wait(timeout=5.0)
+            if not pool_pinned:
+                with connector._local_buffers_lock:
+                    assert connector._local_buffers == {}
+                release_copy.set()
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+
+        assert recorded_non_blocking == [pool_pinned]
+        assert len(put_result) == 1 and put_result[0][0] is True
+        with connector._local_buffers_lock:
+            assert "req@s0_s1" in connector._local_buffers
+    finally:
+        connector._closed = True
+
+
 def test_mooncake_get_counts_zmq_timeout_separately(mocker: MockerFixture):
     import vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_connector as mooncake_module
 

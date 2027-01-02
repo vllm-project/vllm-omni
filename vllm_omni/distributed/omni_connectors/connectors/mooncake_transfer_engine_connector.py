@@ -203,10 +203,16 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
         logger.info(f"Allocating RDMA Memory Pool: {self.pool_size / 1024**2:.2f} MB on {self.pool_device}")
         try:
             if self.pool_device == "cpu":
-                self.pool = torch.empty(self.pool_size, dtype=torch.uint8).pin_memory()
+                from vllm_omni.platforms import current_omni_platform
+
+                self.pool = torch.empty(self.pool_size, dtype=torch.uint8, device="cpu")
+                self._pool_pinned = current_omni_platform.supports_rdma_pinned_host_memory()
+                if self._pool_pinned:
+                    self.pool = self.pool.pin_memory()
                 self.base_ptr = self.pool.data_ptr()
             else:
                 self.pool = torch.empty(self.pool_size, dtype=torch.uint8, device=self.pool_device)
+                self._pool_pinned = False
                 self.base_ptr = self.pool.data_ptr()
 
             # Register the entire pool
@@ -475,7 +481,8 @@ class MooncakeTransferEngineConnector(OmniConnectorBase):
                         # View as flat uint8
                         src_view = data.view(torch.uint8).flatten()
                         if src_view.device != dst_tensor.device:
-                            dst_tensor.copy_(src_view, non_blocking=True)
+                            non_blocking = self.pool.device.type != "cpu" or self._pool_pinned
+                            dst_tensor.copy_(src_view, non_blocking=non_blocking)
                             # Ensure copy is complete before exposing buffer to RDMA
                             # Must sync on SOURCE device for D2H copies, or DST for H2D
                             if src_view.is_cuda:

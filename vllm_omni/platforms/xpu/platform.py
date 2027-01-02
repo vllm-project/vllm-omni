@@ -84,6 +84,12 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
     def supports_torch_inductor(cls) -> bool:
         return True
 
+    @classmethod
+    def supports_rdma_pinned_host_memory(cls) -> bool:
+        """PyTorch pins XPU host memory as Level Zero host USM, which an RDMA NIC
+        refuses to register (mlx5: ``ibv_reg_mr`` returns EINVAL)."""
+        return False
+
     # Backend names served by the Intel XPU kernels in vllm_omni/platforms/xpu/attention (deepklox on
     # Xe3P; the SAGE_ATTN class falls back to auto-round-lib elsewhere).
     _ATTN_BACKEND_IMPLS = {

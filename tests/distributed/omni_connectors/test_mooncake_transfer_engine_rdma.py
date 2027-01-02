@@ -5,6 +5,7 @@
 Integration tests for MooncakeTransferEngineConnector.
 
 These tests require Mooncake TransferEngine and an RDMA environment.
+No CI pipeline runs this file; it is a manual suite for hosts with an RDMA NIC.
 Set RDMA_DEVICE_NAME to force a specific device for single-node testing.
 """
 
@@ -24,6 +25,7 @@ from vllm_omni.distributed.omni_connectors.connectors.mooncake_transfer_engine_c
     MooncakeTransferEngineConnector,
     TransferEngine,
 )
+from vllm_omni.platforms import current_omni_platform
 
 # All tests in this file require Mooncake TransferEngine and an RDMA environment.
 pytestmark = [
@@ -192,7 +194,7 @@ def _md5(tensor: torch.Tensor) -> str:
 # ---------------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 class TestBasicConnector:
     """Verify connector initialization, put, cleanup, and health check."""
 
@@ -201,7 +203,7 @@ class TestBasicConnector:
         with MooncakeTransferEngineConnector(_connector_config(port, pool_size=1024 * 1024)) as c:
             assert c.rpc_port != 0
             assert c.pool_size == 1024 * 1024
-            assert c.pool.is_pinned()
+            assert c.pool.is_pinned() is not current_omni_platform.is_xpu()
             health = c.health()
             assert health["status"] == "healthy"
 
@@ -252,7 +254,7 @@ class TestBasicConnector:
 # ---------------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 class TestEndToEnd:
     """E2E RDMA transfer: tensor, bytes, object, zero-copy, large payload, mixed types."""
 
@@ -274,6 +276,25 @@ class TestEndToEnd:
             assert isinstance(buf, ManagedBuffer)
             recon = buf.as_tensor(dtype=orig.dtype, shape=orig.shape)
             assert torch.equal(recon, orig)
+            buf.release()
+        finally:
+            p.close()
+            c.close()
+
+    def test_xpu_tensor_e2e(self):
+        if not current_omni_platform.is_xpu():
+            pytest.skip("Requires XPU device")
+        p, c = self._pair()
+        try:
+            orig = torch.randn(1024, 1024, dtype=torch.float32, device="xpu")
+            ok, _, meta = p.put("s0", "s1", "xpu_t1", orig)
+            assert ok
+            result = c.get("s0", "s1", "xpu_t1", meta)
+            assert result is not None
+            buf, _ = result
+            assert isinstance(buf, ManagedBuffer)
+            recon = buf.as_tensor(dtype=orig.dtype, shape=orig.shape)
+            assert torch.equal(recon, orig.cpu())
             buf.release()
         finally:
             p.close()
@@ -445,7 +466,7 @@ class TestEndToEnd:
 # ---------------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 class TestLifecycle:
     """Close, context manager, double-close safety."""
 
@@ -521,7 +542,7 @@ class TestGPUPool:
 # ---------------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
 class TestStressCorrectness:
     """
     Slow but high-value regression tests: concurrent put+get with data
