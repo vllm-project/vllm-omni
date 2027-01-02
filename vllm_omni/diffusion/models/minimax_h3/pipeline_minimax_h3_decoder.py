@@ -89,6 +89,8 @@ class MiniMaxH3DecoderPipeline(
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "") -> None:
         del prefix
+        if (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_dormant_vision_mmap", False):
+            raise ValueError("MiniMax H3 vision mmap requires single-stage deployment")
         super().__init__()
         additional_config = od_config.additional_config or {}
         offline_cfg = additional_config.get("offline_quantization")

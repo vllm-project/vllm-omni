@@ -2080,9 +2080,10 @@ def test_load_model_clears_cache_backend_for_unsupported_pipeline(monkeypatch, e
         enforce_eager=True,
         streaming_output=False,
         diffusion_attention_schedule=None,
+        safetensors_load_strategy=None,
     )
 
-    monkeypatch.setattr(model_runner_module, "LoadConfig", lambda: object())
+    monkeypatch.setattr(model_runner_module, "LoadConfig", lambda **kwargs: object())
     monkeypatch.setattr(model_runner_module, "DiffusersPipelineLoader", _DummyLoader)
     memory_profiler = Mock(side_effect=pytest.fail)
     monkeypatch.setattr(model_runner_module, "DeviceMemoryProfiler", memory_profiler)

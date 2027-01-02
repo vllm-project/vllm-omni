@@ -568,6 +568,7 @@ class TestSupportedPipelines:
             diffusion_use_graph=False,
             parallel_config=SimpleNamespace(use_hsdp=False, data_parallel_size=1),
             diffusion_attention_schedule=None,
+            safetensors_load_strategy=None,
         )
         runner.device = torch.device("cpu")
         runner.pipeline = None

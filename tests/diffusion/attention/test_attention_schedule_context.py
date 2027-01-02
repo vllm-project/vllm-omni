@@ -346,7 +346,7 @@ def _load_model(
         diffusion_attention_schedule=schedule,
     )
     cache = _StartupCacheBackend() if cache_backend not in (None, "none") else None
-    monkeypatch.setattr(model_runner_module, "LoadConfig", lambda: object())
+    monkeypatch.setattr(model_runner_module, "LoadConfig", lambda **kwargs: object())
     monkeypatch.setattr(model_runner_module, "DiffusersPipelineLoader", _Loader)
     monkeypatch.setattr(model_runner_module, "DeviceMemoryProfiler", _StartupMemoryProfiler)
     monkeypatch.setattr(model_runner_module, "enable_offload_backend", lambda od_config, pipe, device: (pipe, None))

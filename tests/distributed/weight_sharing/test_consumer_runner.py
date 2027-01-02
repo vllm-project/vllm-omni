@@ -87,6 +87,7 @@ def consumer_load(weight_sharing, contracts, monkeypatch):
         weight_sharing=group,
         dtype="float32",
         diffusion_attention_schedule=None,
+        safetensors_load_strategy=None,
     )
     loader.quant_config = None
     loader.parallel_config = SimpleNamespace(use_hsdp=False)

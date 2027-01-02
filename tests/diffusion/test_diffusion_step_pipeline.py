@@ -1840,6 +1840,7 @@ class TestRunner:
             parallel_config=SimpleNamespace(data_parallel_size=1, cfg_parallel_size=1, use_hsdp=False),
             streaming_output=False,
             diffusion_attention_schedule=None,
+            safetensors_load_strategy=None,
         )
         runner.device = torch.device("cpu")
         runner.pipeline = None
