@@ -5393,8 +5393,15 @@ async def benchmark(
     ]
     if duplex_session_metrics:
         result["duplex_session_metrics"] = duplex_session_metrics
-        from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
+        from vllm_omni.benchmarks.duplex_session_metrics import (
+            duplex_chunk_metrics,
+            duplex_stream_metrics,
+            print_duplex_chunk_metrics,
+        )
 
+        chunk_latency = duplex_chunk_metrics(duplex_session_metrics)
+        result.update(chunk_latency)
+        print_duplex_chunk_metrics(chunk_latency)
         result.update(duplex_stream_metrics(duplex_session_metrics))
     if duplex_eval_summary is not None:
         update_delivery_rtf_coverage(result, input_requests, outputs)
