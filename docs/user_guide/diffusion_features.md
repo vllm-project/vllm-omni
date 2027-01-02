@@ -268,6 +268,8 @@ The following tables show which models support each feature:
 | **Praxis-1**                 |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **Invoker-Render 1.0**       | ❌ | ❌ | ❓ (Ulysses only) | ❌ | ✅* (TP4) | ❓ | ❓ | ❓ | ❓ | ✅* (FP8) | ✅* (one request) |
 | **Wan2.2-S2V**               |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |  ✅ (encode/decode)   |       ❌        |        ❌         |
+| **SoulX-FlashHead Lite**     |     ❌     | ✅ (one GPU, one request) | ✅ (Ulysses only) |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        | ✅ (chunked output) |
+| **SoulX-FlashHead Pro** | ❌ | Untested | Untested | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ (chunked output) |
 | **Wan2.1-VACE**              |     ❌     |     ✅      |           ✅           |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❌        |        ❌         |
 | **LTX-2**                    |     ❌     |     ✅      | ✅ (Ulysses only) |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❌        |        ❌         |
 | **LTX-2.3**                  |     ❌     |     ✅      | ✅ (Ulysses only) |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❌        |        ❌         |

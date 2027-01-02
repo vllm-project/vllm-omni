@@ -66,6 +66,8 @@ th {
 | `SanaWmPipeline` | SANA-WM | `BBBBruce/SANA-WM_bidirectional-stage1-diffusers` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/NVIDIA/SANA-WM.md) |
 | `HyNomasModularPipeline` | Hy-Nomas distilled (Diffusers-format weights, reference runtime adapter) | `tencent/Hy-Nomas-Diffusers` | ✅︎ (H200 tested) | ✅︎ (MI325X BF16) | | | [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md), [AMD](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas-AMD.md) |
 | `Wan22S2VPipeline` | Wan2.2-S2V | `Wan-AI/Wan2.2-S2V-14B` | ✅︎ | ✅︎ | ✅︎ | ✅︎ | — |
+| `WanModelAudioProject` | SoulX-FlashHead Lite (portrait + audio to video) | `Soul-AILab/SoulX-FlashHead-1_3B` | ✅︎ | | | | [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Soul-AILab/SoulX-FlashHead-Lite-H20.md) |
+| `FlashHeadProPipeline` | SoulX-FlashHead Pro (portrait + audio to video) | `Soul-AILab/SoulX-FlashHead-1_3B` | ✅︎ | | | | [Incremental audio](https://github.com/vllm-project/vllm-omni/blob/main/examples/offline_inference/speech_to_video/README.md#incremental-flashhead-audio) |
 | `KyutaiAuraPipeline` | Kyutai AURA-1.3B (speech-driven talking-head video) | `kyutai/AURA-1.3B` | ✅︎ | | | | [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Kyutai/AURA-1.3B.md) |
 | `Wan22VACEPipeline` | Wan2.1-VACE | `Wan-AI/Wan2.1-VACE-1.3B-diffusers`, `Wan-AI/Wan2.1-VACE-14B-diffusers` | ✅︎ | ✅︎ | ✅︎ | ✅︎ | — |
 | `Wan22VACEPipeline` | Wan2.2-VACE | `Pyros13/Wan2.2-VACE-Fun-A14B-Diffusers` | ✅︎ | | | ✅︎ | — |

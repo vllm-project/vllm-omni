@@ -82,6 +82,18 @@ FLUX3_MAX_INPUT_IMAGES = 10
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "WanModelAudioProject": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        final_output_type="video",
+        default_attention_backends=((None, "TORCH_SDPA"),),
+    ),
+    "FlashHeadProPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        final_output_type="video",
+        default_attention_backends=((None, "TORCH_SDPA"),),
+    ),
     "MatrixGame4Pipeline": DiffusionModelMetadata(supports_multimodal_inputs=True, final_output_type="video"),
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
