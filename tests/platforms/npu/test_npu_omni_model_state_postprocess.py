@@ -59,18 +59,22 @@ def test_armed_stage_routes_through_make_omni_output():
     # intermediate buffer and calls make_omni_output with span info.
     import types
 
+    params = types.SimpleNamespace(temperature=0.65, repetition_penalty=1.05)
     state = _state(8)
     state.model = types.SimpleNamespace(
         make_omni_output=lambda out, **kwargs: OmniOutput(
             text_hidden_states="packed",
-            multimodal_outputs={"spans": len(kwargs["request_token_spans"])},
+            multimodal_outputs={
+                "spans": len(kwargs["request_token_spans"]),
+                "sampling_params": kwargs["request_sampling_params"],
+            },
         )
     )
-    state.intermediate_buffer = types.SimpleNamespace(gather=lambda ib: ["buf"])
-    state._request_token_spans = lambda ib: [(0, 8)]
+    state.intermediate_buffer = types.SimpleNamespace(gather=lambda ib: [{"sampling_params": params}, "buf"])
+    state._request_token_spans = lambda ib: [(0, 8), (8, 16)]
     payload = object()  # not an OmniOutput
     out = NPUOmniModelState.postprocess_model_output(state, payload, None, None)
-    assert out == ("packed", {"spans": 1})
+    assert out == ("packed", {"spans": 2, "sampling_params": [params, None]})
 
 
 def test_omni_output_payload_unwraps_without_make_omni_output():

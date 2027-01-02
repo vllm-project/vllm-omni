@@ -271,6 +271,123 @@ def test_gate_passes_to_frame_loop(monkeypatch):
     assert ns._kstep_ran_last is True
 
 
+def test_kstep_forwards_request_sampling_params_from_prefill_through_decode(monkeypatch):
+    import random
+
+    import torch
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+    from vllm_omni.platforms import current_omni_platform
+    from vllm_omni.platforms.npu.models.omni_model_state import NPUOmniModelState
+    from vllm_omni.worker import talker_multiframe as multiframe
+
+    seen: dict[str, object] = {}
+
+    def fake_run(**kwargs):
+        seen["extra"] = kwargs["model_kwargs_extra"]
+        return "frame-loop-output"
+
+    monkeypatch.setattr(multiframe, "run", fake_run)
+
+    params = types.SimpleNamespace(
+        temperature=0.65,
+        top_k=-1,
+        top_p=1.0,
+        repetition_penalty=1.05,
+        min_tokens=0,
+        seed=7,
+        stop_token_ids=[1],
+    )
+    infos = [{"req_id": "r0", "sampling_params": params}, {"req_id": "r1"}]
+
+    model = MiniCPMO45OmniTTSForConditionalGeneration.__new__(MiniCPMO45OmniTTSForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model._k_step_frames = 8
+    model._num_audio_tokens = 6562
+    model._codec_eos_id = 6561
+    model._codec_seed = 42
+    model._codec_temperature = 0.8
+    model._codec_top_k = 20
+    model._codec_top_p = 0.7
+    model._codec_repetition_penalty = 1.0
+    model._codec_min_tokens = 50
+    model._codec_max_tokens = 2048
+    model._request_audio_states = {
+        "r0": {"step": 0, "codes": torch.tensor([10, 11], dtype=torch.long)},
+        "r1": {"step": 0, "codes": torch.tensor([10, 11], dtype=torch.long)},
+    }
+    model._request_codec_history = {}
+    model._request_host_codec_states = {}
+    model._host_sample_empty_delta = torch.empty((0, 1), dtype=torch.long)
+    model.head_code = torch.nn.ModuleList([torch.nn.Linear(4, 6562)])
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+
+    model_state = object.__new__(NPUOmniModelState)
+    model_state._npu_kstep_frames = 8
+    model_state.model = model
+    model_state.intermediate_buffer = types.SimpleNamespace(gather=lambda _ib: infos)
+    model_state._request_token_spans = lambda _ib: [(0, 1), (1, 2)]
+
+    NPUOmniModelState.postprocess_model_output(model_state, torch.zeros(2, 4), None, None)
+
+    r0_host_after_prefill = model._request_host_codec_states["r0"]
+    assert r0_host_after_prefill["params"] == ((6561,), 6561, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    expected_r0_rng = random.Random(7)
+    expected_r0_rng.random()
+    assert r0_host_after_prefill["generator"].getstate() == expected_r0_rng.getstate()
+
+    r1_host_after_prefill = model._request_host_codec_states["r1"]
+    assert r1_host_after_prefill["params"] == ((6561,), 6561, (), 0.8, 20, 0.7, 0.0, 1.0, 0.0, 0.0, False)
+    expected_r1_rng = random.Random(42)
+    expected_r1_rng.random()
+    assert r1_host_after_prefill["generator"].getstate() == expected_r1_rng.getstate()
+
+    spans = [(0, 8), (8, 16)]
+    ns, input_batch, model_inputs = _make_runner(spans, infos)
+    assert _run(ns, input_batch, model_inputs) == "frame-loop-output"
+
+    extra = seen["extra"]
+    assert isinstance(extra, dict)
+    assert extra["request_sampling_params"] == [params, None]
+
+    model.make_omni_output(
+        torch.zeros(2, 4),
+        model_intermediate_buffer=extra["model_intermediate_buffer"],
+        request_token_spans=[(0, 1), (1, 2)],
+        request_sampling_params=extra["request_sampling_params"],
+    )
+    assert model._request_audio_states["r0"]["min_tokens"] == 0
+    assert model._request_host_codec_states["r0"]["params"] == (
+        (6561,),
+        6561,
+        (),
+        0.65,
+        -1,
+        1.0,
+        0.0,
+        1.05,
+        0.0,
+        0.0,
+        False,
+    )
+    assert model._request_host_codec_states["r1"]["params"] == (
+        (6561,),
+        6561,
+        (),
+        0.8,
+        20,
+        0.7,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        False,
+    )
+
+
 def test_declined_step_disarms_kstep_state():
     # A width-1 decode step falls back to the plain forward and must not
     # leave per-step K-step state (drafts/postprocess arm) behind.
