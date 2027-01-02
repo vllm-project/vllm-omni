@@ -116,7 +116,7 @@ edges:
 Important fields:
 
 | Parameter | Recommended Value | Notes |
-|---|---|---|
+| --- | --- | --- |
 | `host` | `"auto"` | Advertises a routable local host IP for ZMQ metadata exchange. |
 | `zmq_port` | `50051` | Base ZMQ port. The runtime applies stage/rank offsets. |
 | `rpc_port` | `"auto"` | Lets TransferEngine choose an available RPC port. |
@@ -193,10 +193,34 @@ Sender-side `KV transfer OK` only means that the sender registered the payload
 and metadata. The actual P2P data transfer happens on the receiver side during
 `[YR GET]`.
 
+## Unread and Stale Buffer Reclamation
+
+When the orchestrator releases a request, the native MRv2 data plane calls
+`cleanup_prefix()` with `{request_id}_{stage_id}_` to reclaim unread chunks for
+that external request ID and source stage before the 300 s TTL sweep.
+
+Any connector-managed `get()` call — including full metadata returned by
+`put()` that carries `source_host` and `source_port` — claims the chunk via
+`QUERY_INFO` under the sender buffer lock before `batch_transfer_sync_read()`,
+so concurrent `cleanup_prefix()` calls and replacement `put()` calls cannot
+reclaim or overwrite source memory while a receiver is performing its P2P read.
+Legacy out-of-band metadata that omits `source_port` has no sender handshake
+endpoint and must only be paired with `cleanup_prefix()` when no consumer can
+still read the chunk. Explicit receiver cleanup (`CLEANUP_KEY`) releases claimed entries once the
+read finishes. If `get()` fails after claiming via `QUERY_INFO` (for example,
+receiver pool OOM, metadata mismatch, or a failed `batch_transfer_sync_read()`
+call), the receiver sends `RELEASE_CLAIM` so the sender restores unread
+tracking for live retries and subsequent `cleanup_prefix()` calls — or releases
+the buffer immediately if `cleanup_prefix()` already arrived while the read was
+in flight. Periodic TTL expiration remains a fallback that reclaims entries
+older than 300 s since `put()`, including claimed ones. For a borrowed
+`ManagedBuffer`, retiring the publication leaves the caller responsible for
+releasing the underlying memory.
+
 ## Troubleshooting
 
 | Symptom | Likely Cause | Action |
-|---|---|---|
+| --- | --- | --- |
 | `IPv4 device IP not found` | NPU HCCN IPv4 is missing. | Run `hccn_tool -i <id> -ip -g` and configure IPv4 for every participating NPU. |
 | `P2PCommInitRootInfo failed`, `ra init failed`, `RA_QP_STATUS_TIMEOUT` | Ascend P2P/RDMA/QP setup failed. | First verify device IPv4, link health, and device-to-device ping. Then test a minimal Yuanrong TE pair outside vLLM. |
 | `fftsplus sdma error`, `context is abort` | Runtime SDMA/FFTS failure, often after an invalid or failed P2P transfer. | Use `memory_pool_device: "npu"` for Ascend TE, reduce `memory_pool_size` if OOM occurs, and isolate the failing NPU pair with a Yuanrong TE demo. |
