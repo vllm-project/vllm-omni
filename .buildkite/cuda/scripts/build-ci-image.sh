@@ -12,7 +12,9 @@ set -euo pipefail
 ECR_NAMESPACE="public.ecr.aws/q9t5s3a7"
 REGISTRY="${ECR_NAMESPACE}/vllm-ci-test-repo"
 REGION="us-east-1"
-DOCKERFILE="docker/Dockerfile.ci"
+DOCKERFILE="${DOCKERFILE:-docker/Dockerfile.ci}"
+IMAGE_TAG_SUFFIX="${IMAGE_TAG_SUFFIX:-}"
+CACHE_TAG_PREFIX="${CACHE_TAG_PREFIX:-deps-cache}"
 BUILDER_NAME="vllm-omni-builder"
 
 # Ensure that the env vars are actually set, otherwise exit early
@@ -30,10 +32,10 @@ aws ecr-public get-login-password --region "$REGION" \
 # This is because dependencies don't change often, so most PRs will have the same hash.
 #
 # The Dockerfile is also included to avoid churn in the cached image based on the vLLM version.
-DEP_FILES=(pyproject.toml setup.py requirements/*.txt docker/Dockerfile.ci
+DEP_FILES=(pyproject.toml setup.py requirements/*.txt "$DOCKERFILE"
     tools/build_gradio_pillow13.py tools/prepare_ci_telemetry.py tools/gradio_pillow13/*)
 CACHE_KEY=$(cat "${DEP_FILES[@]}" | sha256sum | cut -c1-16)
-CACHE_TAG="deps-cache-${CACHE_KEY}"
+CACHE_TAG="${CACHE_TAG_PREFIX}-${CACHE_KEY}"
 echo "Cache key: ${CACHE_TAG}"
 
 # Set up buildx with docker-container driver; we need to do this
@@ -43,7 +45,8 @@ docker buildx inspect $BUILDER_NAME >/dev/null 2>&1 \
 || docker buildx create --name $BUILDER_NAME --driver docker-container
 docker buildx use $BUILDER_NAME
 
-echo "Building image tag: ${REGISTRY}:${BUILDKITE_COMMIT}"
+IMAGE_TAG="${BUILDKITE_COMMIT}${IMAGE_TAG_SUFFIX}"
+echo "Building image tag: ${REGISTRY}:${IMAGE_TAG}"
 
 # Build + push the image to the registry, using the hash from the dependencies.
 # Note that the caching here is layerwise, so we're just making sure we always
@@ -52,4 +55,4 @@ docker buildx build --push --progress=plain \
     --cache-from "type=registry,ref=${REGISTRY}:${CACHE_TAG}" \
     --cache-to "type=registry,ref=${REGISTRY}:${CACHE_TAG},mode=max,compression=zstd" \
     --file "$DOCKERFILE" \
-    -t "${REGISTRY}:${BUILDKITE_COMMIT}" .
+    -t "${REGISTRY}:${IMAGE_TAG}" .

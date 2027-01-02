@@ -39,6 +39,7 @@ BOOTSTRAP_STEPS_FILENAME = "bootstrap-upload-steps.yml"
 BOOTSTRAP_IMAGE_BUILD_KEYS = frozenset(
     {
         "image-build",
+        "image-build-cpu",
         "image-build-a2",
         "image-build-a3",
         "image-build-a5",

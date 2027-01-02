@@ -685,6 +685,9 @@ source_file_dependencies:
 
   simple_common:
     - tests/assets/
+    - docker/Dockerfile.ci.cpu
+    - docker/Dockerfile.ci.cpu.dockerignore
+    - requirements/cpu.txt
     - .buildkite/common/ci_mirror_hardwares.yml
     - vllm_omni/__init__.py
     - vllm_omni/env_override.py

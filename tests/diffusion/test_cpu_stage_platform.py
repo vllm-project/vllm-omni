@@ -34,6 +34,7 @@ def test_cpu_platform_device_ops_are_noops():
     assert platform.get_current_memory_usage() == 0.0
     platform.reset_peak_memory_stats()
     assert platform.max_memory_reserved() == 0
+    assert platform.max_memory_allocated() == 0
     assert platform.supports_torch_inductor() is False
     assert platform.get_omni_ar_worker_cls() == "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
     assert platform.get_omni_generation_worker_cls() == "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker"

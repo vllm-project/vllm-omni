@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.worker.worker_base import WorkerWrapperBase
 
@@ -1091,7 +1091,8 @@ def test_shared_device_disables_extensible_kv_without_mutating_shared_stage_conf
     Disabling extensible KV for a shared-GPU replica must not mutate sibling replicas
     on dedicated GPUs or the stage plan config."""
     monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
-    shared_cfg = VllmConfig(cache_config=CacheConfig(enable_extensible_kv_cache=True))
+    shared_cfg = VllmConfig()
+    shared_cfg.cache_config.enable_extensible_kv_cache = True
     rep0_shared = _llm_replica(0, 0, "0", vllm_config=shared_cfg)
     rep1_dedicated = _llm_replica(0, 1, "1", vllm_config=shared_cfg)
     stage1_peer = _extensible_replica(1, "0")

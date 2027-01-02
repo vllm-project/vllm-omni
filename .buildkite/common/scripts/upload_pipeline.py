@@ -1233,6 +1233,23 @@ def _resolve_comment_jobs(
     return [(selector, doc, path, job) for job in match.get("steps", [match])]
 
 
+def _cuda_job_image(job: dict[str, Any]) -> str | None:
+    """Extract the container image ref from an expanded CUDA/CPU job step."""
+    for plugin in job.get("plugins") or ():
+        if not isinstance(plugin, dict):
+            continue
+        for name, cfg in plugin.items():
+            if not isinstance(cfg, dict):
+                continue
+            if name.startswith("docker#") and isinstance(cfg.get("image"), str):
+                return cfg["image"]
+            if name == "kubernetes":
+                containers = cfg.get("podSpec", {}).get("containers") or ()
+                if containers and isinstance(containers[0], dict) and isinstance(containers[0].get("image"), str):
+                    return containers[0]["image"]
+    return None
+
+
 def _render_comment_job(
     bootstrap_path: Path, selector: str, doc: dict[str, Any], path: Path, step: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1264,6 +1281,10 @@ def _render_comment_job(
             for step in image_steps
             if "{IMAGE_REGISTRY}/{IMAGE_NAME}:{VLLM_IMAGE_TAG}".format_map(step["env"]) == job.get("image")
         ]
+    elif platform == "cuda":
+        job_image = _cuda_job_image(job)
+        want_key = "image-build-cpu" if job_image and job_image.endswith("-cpu") else "image-build"
+        image_steps = [step for step in image_steps if step.get("key") == want_key]
     if len(image_steps) != 1:
         raise ValueError(f"could not identify a unique CI image build for step {selector!r}")
     (image,) = image_steps
