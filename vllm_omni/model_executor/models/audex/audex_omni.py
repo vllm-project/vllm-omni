@@ -24,8 +24,9 @@ microbatches over clips so peak memory is bounded regardless of audio length
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable
+from itertools import accumulate
+from typing import Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -35,6 +36,7 @@ from vllm.model_executor.models.interfaces import (
     HasInnerState,
     IsHybrid,
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMambaPrefixCaching,
     SupportsMultiModal,
     SupportsPP,
@@ -46,9 +48,17 @@ from vllm.model_executor.models.utils import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.v1.worker.encoder_cudagraph_defs import (
+    EncoderCudaGraphCaptureInputs,
+    EncoderCudaGraphConfig,
+    EncoderCudaGraphReplayBuffers,
+    EncoderItemSpec,
+)
 
 from vllm_omni.model_executor.models.audex.audex_omni_processing import (
     AUDIO_ENCODER_MICRO_BATCH,
+    MAX_AUDIO_TOKENS,
+    SOUND_EMBEDDING_SIZE,
     SOUND_TOKEN,
     AudexDummyInputsBuilder,
     AudexMultiModalProcessor,
@@ -124,6 +134,7 @@ class NemotronDenseAudexForConditionalGeneration(
     nn.Module,
     SupportsMultiModal,
     SupportsPP,
+    SupportsEncoderCudaGraph,
 ):
     _LM_ARCHITECTURE = "NemotronDenseForCausalLM"
 
@@ -150,8 +161,9 @@ class NemotronDenseAudexForConditionalGeneration(
                 prefix=maybe_prefix(prefix, "language_model"),
                 architectures=[self._LM_ARCHITECTURE],
             )
-        llm_dtype = self.language_model.config.dtype
-        assert isinstance(llm_dtype, torch.dtype)
+        # The checkpoint config declares float32; follow the runtime dtype so
+        # the audio tower and projector run in the same dtype as the LM.
+        llm_dtype = vllm_config.model_config.dtype
         self.llm_dtype = llm_dtype
 
         with self._mark_tower_model(vllm_config, "audio"):
@@ -193,21 +205,26 @@ class NemotronDenseAudexForConditionalGeneration(
             out_chunks.append(self.audio_projector(hidden))
         return torch.cat(out_chunks, dim=0)
 
-    def _process_audio_input(self, audio_input) -> tuple[torch.Tensor, ...]:
-        input_features = audio_input["input_features"]
-        audio_num_clips = audio_input["audio_num_clips"]
+    @staticmethod
+    def _flatten_clips(input_features: torch.Tensor) -> torch.Tensor:
         if input_features.ndim == 4:
             input_features = input_features.flatten(0, 1)
+        return input_features
+
+    @staticmethod
+    def _num_clips_per_item(audio_num_clips: object, total_clips: int) -> list[int]:
+        if audio_num_clips is None:
+            return [total_clips]
+        if isinstance(audio_num_clips, torch.Tensor):
+            return audio_num_clips.flatten().tolist()
+        return [int(x) for x in audio_num_clips]
+
+    def _process_audio_input(self, audio_input) -> tuple[torch.Tensor, ...]:
+        input_features = self._flatten_clips(audio_input["input_features"])
 
         projected = self._encode_clips(input_features)
         per_clip = projected.reshape(projected.shape[0], -1, projected.shape[-1])
-
-        if audio_num_clips is None:
-            num_clips_list = [projected.shape[0]]
-        elif isinstance(audio_num_clips, torch.Tensor):
-            num_clips_list = audio_num_clips.flatten().tolist()
-        else:
-            num_clips_list = [int(x) for x in audio_num_clips]
+        num_clips_list = self._num_clips_per_item(audio_input["audio_num_clips"], projected.shape[0])
 
         grouped: list[torch.Tensor] = []
         offset = 0
@@ -222,6 +239,91 @@ class NemotronDenseAudexForConditionalGeneration(
         if audio_input is None:
             return []
         return self._process_audio_input(audio_input)
+
+    # ------------------------------------------------- encoder CUDA graph
+    # Every clip is a fixed (num_mel_bins, 3000) window that encodes to
+    # SOUND_EMBEDDING_SIZE tokens independently of the other clips, so a
+    # token budget maps to a clip count and padded clips never touch real
+    # ones. Graphs capture audio_tower + audio_projector on
+    # (budget // SOUND_EMBEDDING_SIZE) clips.
+
+    def get_encoder_cudagraph_config(self) -> EncoderCudaGraphConfig:
+        return EncoderCudaGraphConfig(
+            modalities=["audio"],
+            buffer_keys=["input_features"],
+            out_hidden_size=self.config.hidden_size,
+        )
+
+    def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
+        return "audio"
+
+    def get_encoder_cudagraph_budget_range(self, vllm_config: VllmConfig) -> tuple[int, int]:
+        max_tokens = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+            MAX_AUDIO_TOKENS,
+        )
+        # Budgets that are not a whole number of clips only add padding.
+        max_budget = max(max_tokens // SOUND_EMBEDDING_SIZE, 1) * SOUND_EMBEDDING_SIZE
+        return SOUND_EMBEDDING_SIZE, max_budget
+
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]) -> list[EncoderItemSpec]:
+        input_features = self._flatten_clips(mm_kwargs["input_features"])
+        num_clips = self._num_clips_per_item(mm_kwargs.get("audio_num_clips"), input_features.shape[0])
+        return [EncoderItemSpec(input_size=n, output_tokens=n * SOUND_EMBEDDING_SIZE) for n in num_clips]
+
+    def select_encoder_cudagraph_items(self, mm_kwargs: dict[str, Any], indices: list[int]) -> dict[str, Any]:
+        input_features = self._flatten_clips(mm_kwargs["input_features"])
+        num_clips = self._num_clips_per_item(mm_kwargs.get("audio_num_clips"), input_features.shape[0])
+        offsets = [0, *accumulate(num_clips)]
+        selected = [input_features[offsets[i] : offsets[i + 1]] for i in indices]
+        return {
+            "input_features": torch.cat(selected) if selected else input_features[:0],
+            "audio_num_clips": torch.tensor([num_clips[i] for i in indices], dtype=torch.long),
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> EncoderCudaGraphCaptureInputs:
+        # max_batch_size counts audio items, not clips: one item may span
+        # many clips, so the clip capacity comes from the budget alone.
+        audio_config = self.audio_tower.config
+        num_frames = (
+            audio_config.max_source_positions * self.audio_tower.conv1.stride[0] * self.audio_tower.conv2.stride[0]
+        )
+        input_features = torch.zeros(
+            token_budget // SOUND_EMBEDDING_SIZE,
+            audio_config.num_mel_bins,
+            num_frames,
+            device=device,
+            dtype=dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"input_features": input_features})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> EncoderCudaGraphReplayBuffers:
+        return EncoderCudaGraphReplayBuffers(
+            values={"input_features": self._flatten_clips(mm_kwargs["input_features"])}
+        )
+
+    def encoder_cudagraph_forward(self, inputs: dict[str, torch.Tensor], path: str = "default") -> torch.Tensor:
+        hidden = self.audio_tower(input_features=inputs["input_features"], return_dict=True).last_hidden_state
+        return self.audio_projector(hidden).flatten(0, 1)
+
+    def encoder_eager_forward(self, mm_kwargs: dict[str, Any], path: str = "default") -> torch.Tensor:
+        return self._encode_clips(self._flatten_clips(mm_kwargs["input_features"])).flatten(0, 1)
 
     def forward(
         self,
