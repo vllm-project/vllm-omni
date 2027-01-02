@@ -464,9 +464,9 @@ class _TinySCMTransformer(torch.nn.Module):
         check_forward_pattern=False,
     )
 
-    def __init__(self) -> None:
+    def __init__(self, num_blocks: int = 3) -> None:
         super().__init__()
-        self.blocks = torch.nn.ModuleList([_TinySCMBlock() for _ in range(3)])
+        self.blocks = torch.nn.ModuleList([_TinySCMBlock() for _ in range(num_blocks)])
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         for block in self.blocks:
@@ -498,6 +498,53 @@ class _TinyDualBlockListSCMTransformer(torch.nn.Module):
 
 class TestCacheDiTSCMRefresh:
     """Behavioral regression tests for SCM mask/policy cleanup across schedules (#12168)."""
+
+    @torch.no_grad()
+    def test_explicit_mask_replays_magi2_schedule(self, request: pytest.FixtureRequest):
+        transformer = _TinySCMTransformer(num_blocks=6).eval()
+        pipeline = SimpleNamespace(transformer=transformer)
+        mask = [1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0, 0, 1]
+        backend = CacheDiTBackend(
+            DiffusionCacheConfig(
+                Fn_compute_blocks=2,
+                Bn_compute_blocks=2,
+                max_warmup_steps=8,
+                max_continuous_cached_steps=2,
+                residual_diff_threshold=0.08,
+                enable_taylorseer=True,
+                taylorseer_order=2,
+                scm_steps_mask=mask,
+                scm_steps_policy="static",
+            )
+        )
+        backend.enable(pipeline)
+        request.addfinalizer(lambda: backend.disable(pipeline))
+
+        sample = torch.ones(1, 2, 4)
+        for _ in range(2):
+            backend.refresh(pipeline, num_inference_steps=2, verbose=False)
+            ctx = transformer._context_manager.get_context(transformer._context_names[0])
+            assert ctx.cache_config.steps_computation_mask is None
+            assert ctx.get_steps_computation_policy() == "dynamic"
+            transformer(sample)
+            transformer(sample)
+
+            backend.refresh(pipeline, num_inference_steps=16, verbose=False)
+            for _ in range(16):
+                transformer(sample)
+            ctx = transformer._context_manager.get_context(transformer._context_names[0])
+            assert ctx.cached_steps == [8, 10, 11, 13, 14]
+
+            assert ctx.cache_config.steps_computation_mask == mask
+
+    @pytest.mark.parametrize(
+        "mask, policy",
+        [([], None), ("10", None), ([0], None), ([1, 2], None), ([1, 0.0], None), ([1, False], None), ([1, 0], "slow")],
+    )
+    def test_invalid_explicit_mask(self, mask, policy):
+        with pytest.raises(ValueError, match="scm_steps_mask"):
+            config = DiffusionCacheConfig.from_dict({"scm_steps_mask": mask, "scm_steps_mask_policy": policy})
+            CacheDiTConfig.from_diffusion_config(config)
 
     @pytest.mark.parametrize("force_refresh_step_hint", [None, 2], ids=["plain", "with_force_refresh_hint"])
     def test_refresh_unsupported_schedule_clears_stale_scm_mask_and_policy(

@@ -301,7 +301,17 @@ cache_config={
 - Start with `"medium"` policy and adjust based on quality requirements.
 - Use `"fast"` or `"ultra"` for maximum speed when quality can be slightly compromised.
 - `"dynamic"` policy generally provides better quality than `"static"`.
-- SCM mask is automatically regenerated when `num_inference_steps` changes during inference.
+- Named masks are regenerated when `num_inference_steps` changes.
+
+For a fixed schedule, pass `scm_steps_mask` instead of `scm_steps_mask_policy`.
+Use one integer per inference step, starting with `1` to populate the cache.
+Each `1` forces computation. For a `0`, the static policy reuses a populated
+cache and the dynamic policy checks whether reuse is appropriate. The
+backend applies the mask only to schedules of the same length. For other
+lengths, including short warmups, it clears the mask and uses dynamic
+caching. MAGI-2 Base rejects mismatched request lengths at admission.
+For example, `{"scm_steps_mask":[1,1,0,1],"scm_steps_policy":"static"}`
+selects only the third step for reuse.
 
 ---
 
@@ -321,6 +331,7 @@ In `cache_config` passed to `Omni` constructor, it accepts the arguments of `DBC
 | `enable_taylorseer` | bool | False | Enable TaylorSeer acceleration (not suitable for few-step distilled models) |
 | `taylorseer_order` | int | 1 | Taylor expansion order |
 | `scm_steps_mask_policy` | str \| None | None | SCM mask policy (None, "slow", "medium", "fast", "ultra") |
+| `scm_steps_mask` | list[int] \| None | None | Explicit compute (1) and cache (0) entries, mutually exclusive with a named mask policy |
 | `scm_steps_policy` | str | "dynamic" | SCM computation policy ("dynamic" or "static") |
 
 ---

@@ -278,6 +278,17 @@ def _pipeline_arg(od_config: OmniDiffusionConfig, key: str, default: Any = None)
     return default
 
 
+def _sol_dense_steps(od_config: OmniDiffusionConfig, approximate: Callable | None) -> int:
+    from .layers.cuda.approx_attention import sol_attention
+
+    steps = _pipeline_arg(od_config, "magi2_sol_dense_steps", 0)
+    if type(steps) is not int or steps < 0:
+        raise ValueError("magi2_sol_dense_steps must be a non-negative integer")
+    if steps and approximate is not sol_attention:
+        raise ValueError("magi2_sol_dense_steps requires SOL_ATTN for MAGI-2 self-attention")
+    return steps
+
+
 def _base_transformer_config(od_config: OmniDiffusionConfig) -> Magi2Config:
     """Apply per-pipeline settings without changing the shared checkpoint defaults."""
     moe = MAGI2_CONFIG.moe
@@ -432,6 +443,10 @@ def get_magi2_video_pre_process_func(od_config: OmniDiffusionConfig):
             sampling.num_inference_steps = MAGI2_GENERATION_CONFIG.num_inference_steps
         if sampling.num_inference_steps <= 0:
             raise OmniClientError("MAGI-2 inference steps must be positive")
+        if od_config.cache_backend == "cache_dit":
+            mask = getattr(getattr(od_config, "cache_config", None), "scm_steps_mask", None)
+            if mask is not None and len(mask) != sampling.num_inference_steps:
+                raise OmniClientError(f"MAGI-2 scm_steps_mask requires {len(mask)} inference steps")
         return request
 
     return prepare
@@ -609,9 +624,18 @@ class Magi2VideoPipeline(
         approximate = resolve_attention(
             getattr(od_config, "diffusion_attention_config", None), deterministic=self.deterministic, window=window
         )
+        sol_dense_steps = _sol_dense_steps(od_config, approximate)
         config = _base_transformer_config(od_config)
         config.validate()
         self.transformer = build_base_transformer(config, od_config)
+        from .cache_modes import configure_cache_mode
+
+        options = {**(od_config.additional_config or {}), **(od_config.custom_pipeline_args or {})}
+        if options.get("magi2_cache_mode") is not None or options.get("magi2_audio_never_skip"):
+            if od_config.cache_backend != "cache_dit" or not od_config.enforce_eager:
+                raise ValueError("MAGI-2 cache modes require eager Cache-DiT")
+        configure_cache_mode(self.transformer, od_config.cache_config, options)
+        self._audio_never_skip = self.transformer.video_cache_plan is not None
         dense_patterns = _DENSE_WEIGHT_PATTERNS
         if self.transformer.int4_checkpoint is not None:
             self._offload_plan = self.transformer.int4_checkpoint.offload_plan(self._offload_plan)
@@ -626,6 +650,8 @@ class Magi2VideoPipeline(
         self.transformer.eval().requires_grad_(False)
         if approximate is not None:
             logger.warning("MAGI-2 approximate DiT self-attention enabled (%s)", approximate.__name__)
+        if sol_dense_steps:
+            logger.info("MAGI-2 uses dense attention for the first %d steps before Sol-Attn", sol_dense_steps)
         if window:
             logger.warning("MAGI-2 approximate block-local video attention, radius %d tokens", window)
         if rainfusion is not None:
@@ -641,6 +667,7 @@ class Magi2VideoPipeline(
                 if isinstance(module, Magi2AttentionKernel):
                     module.sparse_window = window
                     module.approximate = approximate
+                    module.sol_dense_steps = sol_dense_steps
                     module.rainfusion_config = rainfusion
 
         root = Path(self.checkpoint_root)
@@ -1384,6 +1411,8 @@ class Magi2VideoPipeline(
             region = editing.EditRegion.parse(extra["edit_region"], (width, height))
             width, height = region.model_size
         media = _resolve_media(multimodal, extra, region=region)
+        if getattr(self, "_audio_never_skip", False) and (media.images or media.audios or media.videos or media.edit):
+            raise OmniClientError("MAGI-2 modality caching supports text-to-video requests only")
         if media.edit is not None and getattr(self, "_hsdp_dp", False):
             raise OmniClientError("MAGI-2 latent-mask editing requires a single HSDP data replica")
         fps = _resolve_fps(sampling, extra)

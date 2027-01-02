@@ -66,6 +66,7 @@ from .parallel import (
     get_magi2_ulysses_group,
     shard_sequence,
 )
+from .video_cache import VideoCache, VideoCachePlan
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
@@ -178,6 +179,10 @@ class ForwardContext:
 
     def __init__(self, modality: torch.Tensor, valid: int, split_sizes: list[int], video_rows: int = 0) -> None:
         self.video_rows = video_rows
+        self.step_index = -1
+        self.video_cache: VideoCache | None = None
+        self.capture_kv: tuple[VideoCache, int] | None = None
+        self.replay_kv: tuple[torch.Tensor, torch.Tensor] | None = None
         self.video_grid: tuple[int, int, int] | None = None
         self.image_spans: list[dict[str, object]] = []
         self.ref_video_spans: list[dict[str, object]] = []
@@ -508,6 +513,7 @@ class Magi2AttentionKernel(nn.Module):
         self.layout = layout
         self.sparse_window = 0
         self.approximate: Callable | None = None
+        self.sol_dense_steps = 0
         self.rainfusion_config: RainFusionConfig | None = None
         self.sage_attention = sage_attention
 
@@ -527,7 +533,19 @@ class Magi2AttentionKernel(nn.Module):
         overlap_key = ()
         block = _attention_block
         rainfusion = self.rainfusion_config
-        if rainfusion is not None:
+        capture = attn_metadata.extra.get("magi2_capture_kv")
+        replay = attn_metadata.extra.get("magi2_replay_kv")
+        if replay is not None:
+
+            def replay_attention(q, k, v, sink, length):
+                video_k, video_v = replay
+                out, lse = _attention_block(
+                    q[:length], torch.cat((video_k, k[:length])), torch.cat((video_v, v[:length]))
+                )
+                return _scale_sink(out, lse, sink, q)
+
+            attend = replay_attention
+        elif rainfusion is not None:
             if not _use_npu_kernels(query) or layout.outer.world_size > 1:
                 raise ValueError("MAGI-2 RainFusion requires eager BF16 NPU kernels and pure Ulysses")
             from .layers.npu.attention_ops import rainfusion_with_lse
@@ -547,7 +565,7 @@ class Magi2AttentionKernel(nn.Module):
                 ref_video_spans=attn_metadata.extra.get("magi2_ref_video_spans"),
             )
             attend = partial(attention_with_sinks, block=block)
-        elif self.approximate is not None:
+        elif self.approximate is not None and attn_metadata.extra.get("magi2_step_index", 0) >= self.sol_dense_steps:
             if layout.outer.world_size > 1:
                 raise ValueError("MAGI-2 approximate attention requires pure Ulysses")
             kernel = self.approximate
@@ -594,6 +612,8 @@ class Magi2AttentionKernel(nn.Module):
         if (
             self.sage_attention
             and current_omni_platform.is_musa()
+            and capture is None
+            and replay is None
             and self.rainfusion_config is None
             and self.approximate is None
             and not self.sparse_window
@@ -619,6 +639,15 @@ class Magi2AttentionKernel(nn.Module):
                 )
                 if result is not None:
                     return result[:, : query.shape[1]]
+        if capture is not None:
+            compute = attend
+
+            def capture_attention(q, k, v, sink, length):
+                cache, index = capture
+                cache.capture(index, k, v)
+                return compute(q, k, v, sink, length)
+
+            attend = capture_attention
         return distributed_attention(query, key, value, sinks, valid, layout, attend, block, overlap_key=overlap_key)
 
 
@@ -806,6 +835,9 @@ class Magi2Attention(nn.Module):
                     extra={
                         "magi2_sinks": self.sinks.chunk(self.linear_g.tp_group.world_size)[self.linear_g.tp_group.rank],
                         "magi2_video_rows": ctx.video_rows,
+                        "magi2_step_index": ctx.step_index,
+                        "magi2_capture_kv": ctx.capture_kv,
+                        "magi2_replay_kv": ctx.replay_kv,
                         "magi2_video_grid": ctx.video_grid,
                         "magi2_image_spans": ctx.image_spans,
                         "magi2_ref_video_spans": ctx.ref_video_spans,
@@ -1388,6 +1420,7 @@ class Magi2TransformerLayer(nn.Module):
     def __init__(self, config: Magi2Config, layer_index: int, layout: BaseParallel) -> None:
         super().__init__()
         num_modality = NUM_MODALITY if layer_index in config.multimodal_layers else 1
+        self.layer_index = layer_index
         self.n = config.num_streams
         self.attention = Magi2Attention(config, num_modality, layout)
         self.mlp: nn.Module
@@ -1407,6 +1440,9 @@ class Magi2TransformerLayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor | list, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         if isinstance(hidden_states, list):
             hidden_states = hidden_states.pop()
+        cache = ctx.video_cache
+        if cache is not None:
+            ctx.capture_kv = cache.before_layer(self.layer_index, ctx.step_index)
         rows = hidden_states.shape[0]
         s = hidden_states.view(rows, self.n, -1)
         del hidden_states
@@ -1414,6 +1450,7 @@ class Magi2TransformerLayer(nn.Module):
         pending = [branch]
         del branch
         attention_out = _run_module(self.attention, pending, rope, ctx)
+        ctx.capture_kv = None
         s = Magi2HyperConnection.post(s, attention_out, h_post, h_res)
         del h_post, h_res, attention_out
         h_post, h_res, branch = self.mhc_mlp.pre(s, ctx)
@@ -1421,7 +1458,10 @@ class Magi2TransformerLayer(nn.Module):
         del branch
         mlp_out = _run_module(self.mlp, pending, ctx)
         s = Magi2HyperConnection.post(s, mlp_out, h_post, h_res)
-        return s.reshape(rows, -1)
+        result = s.reshape(rows, -1)
+        if cache is not None and self.layer_index == cache.plan.first - 1:
+            cache.save_suffix(result, ctx.step_index)
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -1575,6 +1615,7 @@ class Magi2Transformer(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config or Magi2Config()
+        self.video_cache_plan: VideoCachePlan | None = None
         self.config.validate()
         group = get_magi2_ulysses_group()
         self.layout = BaseParallel.resolve(group, parallel_config)
@@ -1626,6 +1667,8 @@ class Magi2Transformer(nn.Module):
         end = start + share
         is_text = modality == TEXT
         ctx = ForwardContext(modality[start:end], valid, [share] * group.world_size, video_rows)
+        if self.video_cache_plan is not None:
+            ctx.video_cache = VideoCache(self, self.video_cache_plan, coords, modality, valid, video_rows)
         rope = self.pre_adapter.rope(coords[start:end])
         return ctx, rope, int(is_text[:start].sum()), int(is_text[:end].sum())
 
@@ -1655,6 +1698,7 @@ class Magi2Transformer(nn.Module):
 
         group = self.layout.sp
         ctx, rope, first, last = packed_metadata or self.prepare_metadata(coords, modality, valid, video_rows)
+        ctx.step_index += 1
         x, time_features = (shard_sequence(tensor, ctx.split_sizes, group)[0] for tensor in (x, time_features))
         hidden = self.pre_adapter(x, text[first:last], ctx)
         hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)

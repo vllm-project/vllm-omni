@@ -25,8 +25,9 @@ import ctypes
 import math
 import sys
 import threading
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache
 from typing import TYPE_CHECKING, Any
@@ -50,6 +51,17 @@ _WORKSPACE_LOCK = threading.Lock()
 # each for gate and O (fixed inputs only, excluding allocator rounding).
 _CE_GRAPH_MAX_INPUT_BYTES = 4 * 1024 * 1024
 _CE_QKV_GRAPH_MAX_INPUT_BYTES = 5 * 1024 * 1024
+_EAGER_CE = ContextVar("eager_ce_transfers", default=False)
+
+
+@contextmanager
+def eager_ce_transfers() -> Iterator[None]:
+    """Issue direct copies for transient layouts that would repeatedly rebuild small CE graphs."""
+    token = _EAGER_CE.set(True)
+    try:
+        yield
+    finally:
+        _EAGER_CE.reset(token)
 
 
 @dataclass(slots=True)
@@ -320,7 +332,7 @@ class _CEPlan:
     def run(self, inputs, zero_copy=False):
         # An outer graph already amortizes submission costs. Avoid nested
         # capture and staging in that case; large requests use direct CE.
-        if not self.use_graph or torch.cuda.is_current_stream_capturing():
+        if not self.use_graph or _EAGER_CE.get() or torch.cuda.is_current_stream_capturing():
             return self._run_eager(inputs, copy_out=not zero_copy)
         if self.graph is None:
             if self.coalesce_inputs:

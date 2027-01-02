@@ -5,7 +5,7 @@ meta:
   provider: "SandAI"
   description: "Generate video with synchronized stereo audio from text, a first frame or ordered references. Edit video and audio with masks using MAGI-2 in vLLM-Omni."
   date_added: "2026-12-26"
-  date_updated: "2026-12-29"
+  date_updated: "2026-12-30"
   tasks: [omni]
   related_recipes: []
   default_hardware: b300
@@ -13,14 +13,14 @@ meta:
     h100: fp8
     h200: fp8
     b200: default
-    b300: default
+    b300: lossless
     rtx_pro_6000_8x: nvfp4
     intel_d_series_8x: default
   supported_variants:
     h100: &hopper [default, fp8, mxfp8]
     h200: *hopper
     b200: &blackwell [default, fp8, mxfp8, nvfp4]
-    b300: *blackwell
+    b300: [lossless, performance, lossless_4x, performance_4x]
     rtx_pro_6000_8x: *blackwell
     gb200: &native [default]
     gb300: *native
@@ -100,7 +100,7 @@ model:
 omni:
   port: 8000
   variant_label: "Variant"
-  variant_hint: "Check the recommended variant after changing hardware. All variants use the same BF16 checkpoint. Restart after a precision change."
+  variant_hint: "On B300 choose the GPU count and either Lossless or Performance. Use Text for Cache-DiT. Restart the server whenever its command changes."
   task_label: "Request Mode"
   task_hint: "Submit a request with cURL. To check its status and server time, replace VIDEO_ID in Bench with the id from the response."
   tasks:
@@ -110,6 +110,13 @@ omni:
       model_id: /models/MAGI-2
       endpoint: /v1/videos
       description: "Generate a video from a text prompt alone."
+      hardware_overrides:
+        b300:
+          curl: |
+            curl -sS --noproxy 127.0.0.1 --fail-with-body http://127.0.0.1:8000/v1/videos \
+              --form-string 'prompt=Wind moves the branches in a blue forest. Leaves rustle and a bird calls.' \
+              -F seconds=10 -F size=1280x720 -F fps=25 -F num_inference_steps=16 -F seed=42 \
+              -o t2va.job.json
       curl: |
         curl -sS -X POST http://localhost:8000/v1/videos \
           --noproxy localhost --fail-with-body \
@@ -140,6 +147,9 @@ omni:
           -F 'input_references=@first.jpeg' \
           -F 'extra_params={"first_frame":0}' \
           -o i2va_first.job.json
+      hardware_overrides: &reference_inputs
+        b300:
+          extra_args: ["--cache-backend", "none", "--cache-config", "{}", "--custom-pipeline-args", "{}"]
       benchmark: *job_status
 
     - id: ti2v
@@ -160,6 +170,7 @@ omni:
           -F 'input_references=@first.jpeg' \
           -F 'extra_params={"first_frame":false,"reference_groups":[{"image":0}]}' \
           -o ref_image.job.json
+      hardware_overrides: *reference_inputs
       benchmark: *job_status
 
     - id: ti2v
@@ -180,6 +191,7 @@ omni:
           -F 'input_references=@sound.wav' \
           -F 'extra_params={"first_frame":false,"reference_groups":[{"audio":0}]}' \
           -o ref_audio.job.json
+      hardware_overrides: *reference_inputs
       benchmark: *job_status
 
     - id: ti2v
@@ -200,6 +212,7 @@ omni:
           -F 'input_references=@clip.mp4' \
           -F 'extra_params={"first_frame":false,"reference_groups":[{"video":0}]}' \
           -o ref_video.job.json
+      hardware_overrides: *reference_inputs
       benchmark: *job_status
 
     - id: ti2v
@@ -222,6 +235,7 @@ omni:
           -F 'input_references=@sound.wav' \
           -F 'extra_params={"first_frame":false,"reference_groups":[{"image":0},{"video":0},{"audio":0}]}' \
           -o ref_video_mixed.job.json
+      hardware_overrides: *reference_inputs
       benchmark: *job_status
 
     - id: ti2v
@@ -244,6 +258,7 @@ omni:
           -F 'audio_noise_mask=@keep.json;type=application/json' \
           -F 'extra_params={"edit_feather_px":16}' \
           -o edit_video.job.json
+      hardware_overrides: *reference_inputs
       benchmark: *job_status
 
 dependencies:
@@ -265,10 +280,9 @@ strategy_overrides: {}
 variants:
   default:
     precision: bf16
-    description: "Keep the original BF16 weights. B200 uses FlashInfer CuTe DSL. B300 uses the native implementation."
+    description: "Keep the original BF16 weights. B200 uses FlashInfer CuTe DSL."
     vram_minimum_gb: 1224
     supported_hardware:
-      - b300
       - h100
       - h200
       - b200
@@ -321,10 +335,6 @@ variants:
         extra_env:
           VLLM_WORKER_MULTIPROC_METHOD: "spawn"
         extra_args: ["--moe-backend", "flashinfer_cutedsl", "--init-timeout", "2400", "--stage-init-timeout", "1800"]
-      b300:
-        extra_env:
-          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
-        extra_args: ["--init-timeout", "2400", "--stage-init-timeout", "1800"]
       mi300x: *stream_eight
       rtx_pro_6000_8x: *stream_eight
       gb200: &stream_four
@@ -452,12 +462,115 @@ variants:
           - "--stage-init-timeout"
           - "7200"
 
+  lossless:
+    label: "8× Lossless"
+    precision: bf16
+    description: "Native BF16, dense attention and all 40 layers on eight B300 GPUs. Cache-DiT is off."
+    vram_minimum_gb: 1224
+    supported_hardware: [b300]
+    hardware_overrides:
+      nvidia: *cuda_container
+      b300:
+        extra_env:
+          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+        extra_args: ["--init-timeout", "2400", "--stage-init-timeout", "1800"]
+
+  performance:
+    label: "8× Performance"
+    precision: nvfp4
+    description: "NVFP4 experts and Sol-Attn. Text uses Cache-DiT W8-S5. Select Lossless for reference inputs."
+    vram_minimum_gb: 424
+    supported_hardware: [b300]
+    extra_env: &b300_performance_env
+      VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+      PYTORCH_ALLOC_CONF: "expandable_segments:True,pinned_use_cuda_host_register:True,pinned_num_register_threads:4"
+    extra_args: &b300_performance_args
+      - "--moe-backend"
+      - "flashinfer_cutedsl"
+      - "--diffusion-quantization-config"
+      - '{"moe":"nvfp4_per_token"}'
+      - "--diffusion-attention-config.per_role.self.backend"
+      - "SOL_ATTN"
+      - "--custom-pipeline-args"
+      - '{"magi2_sol_dense_steps":3,"magi2_cache_mode":"recompute"}'
+      - "--cache-backend"
+      - "cache_dit"
+      - "--cache-config"
+      - '{"Fn_compute_blocks":2,"Bn_compute_blocks":2,"max_warmup_steps":8,"max_continuous_cached_steps":2,"residual_diff_threshold":0.08,"enable_taylorseer":true,"taylorseer_order":2,"scm_steps_mask":[1,1,1,1,1,1,1,1,0,1,0,0,1,0,0,1],"scm_steps_policy":"static"}'
+      - "--enable-cache-dit-summary"
+      - "--enable-execution-summary"
+      - "--init-timeout"
+      - "3200"
+      - "--stage-init-timeout"
+      - "2800"
+    hardware_overrides:
+      b300:
+        install:
+          docker: false
+          pip:
+            command: &performance_install |
+              uv pip install -e .
+              uv pip install --no-deps 'git+https://github.com/NVlabs/Sana.git@a95ad62f8ef298a4fab78476f7258751d7c3516e#subdirectory=techniques/sparse_backends'
+            note: "Use a source build with MAGI-2 modality caching, FlashInfer CuTe DSL, Sol-Attn 0.5.0 and Cache-DiT 1.5.11."
+        extra_args: ["--host", "127.0.0.1"]
+
+  lossless_4x:
+    label: "4× Lossless"
+    precision: bf16
+    description: "Native BF16 and dense attention. Keep 30 layers on the GPUs and stream ten from host memory."
+    vram_minimum_gb: 1072
+    supported_hardware: [b300]
+    hardware_overrides:
+      b300:
+        install: {docker: false}
+        extra_env:
+          VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+          VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "1800"
+        extra_args:
+          - "--host"
+          - "127.0.0.1"
+          - "--num-gpus"
+          - "4"
+          - "--ulysses-degree"
+          - "4"
+          - "--text-encoder-tp-size"
+          - "4"
+          - "--vae-patch-parallel-size"
+          - "4"
+          - "--enable-distributed-layerwise-offload"
+          - "--dlo-no-use-allgather"
+          - "--dlo-resident-layers"
+          - "30"
+          - "--custom-pipeline-args"
+          - '{"magi2_dlo_retain_resident":true,"magi2_dlo_striped":true}'
+          - "--init-timeout"
+          - "3200"
+          - "--stage-init-timeout"
+          - "2800"
+
+  performance_4x:
+    label: "4× Performance"
+    precision: nvfp4
+    description: "Requires four-GPU FlashInfer support from PR #13255. Text uses NVFP4 experts, Sol-Attn and Cache-DiT W8-S5."
+    vram_minimum_gb: 424
+    supported_hardware: [b300]
+    extra_env: *b300_performance_env
+    extra_args: *b300_performance_args
+    hardware_overrides:
+      b300:
+        install:
+          docker: false
+          pip:
+            command: *performance_install
+            note: "Use a source build with MAGI-2 modality caching and the four-GPU FlashInfer changes from PR #13255. Install Sol-Attn 0.5.0 and Cache-DiT 1.5.11."
+        extra_args: ["--host", "127.0.0.1", "--num-gpus", "4", "--ulysses-degree", "4", "--text-encoder-tp-size", "4", "--vae-patch-parallel-size", "4"]
+
   fp8:
     precision: fp8
     label: "FP8 W8A8"
     description: "FlashInfer FP8 W8A8 for routed experts. Recommended on eight H100 or H200 GPUs with layer offload."
     vram_minimum_gb: 670
-    supported_hardware: &cuda_eight [h100, h200, b200, b300, rtx_pro_6000_8x]
+    supported_hardware: &cuda_eight [h100, h200, b200, rtx_pro_6000_8x]
     extra_args:
       - "--diffusion-quantization-config"
       - '{"moe":"fp8_per_channel"}'
@@ -496,7 +609,7 @@ variants:
     precision: nvfp4
     description: "FlashInfer NVFP4 W4A4 for routed experts on eight Blackwell GPUs. Compare quality with BF16 before deployment."
     vram_minimum_gb: 424
-    supported_hardware: [b200, b300, rtx_pro_6000_8x]
+    supported_hardware: [b200, rtx_pro_6000_8x]
     extra_args:
       - "--diffusion-quantization-config"
       - '{"moe":"nvfp4_per_token"}'
@@ -542,6 +655,12 @@ hardware_overrides:
   npu: *tiled_vae
 
 hardware_notes:
+  b300:
+    title: "B300 · Choose a GPU count and profile"
+    body: "Lossless uses native BF16. Performance uses NVFP4 experts and Sol-Attn. Choose Text for a ten-second clip with Cache-DiT. Other requests disable caching and require a server restart. Use Lossless for references."
+    link:
+      href: https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving
+      label: "Setup and verification on four or eight GPUs"
   intel_d_series_8x:
     title: "Intel GPU D-series · one VAE decoder"
     body: "BF16 uses 384 GiB of pinned host cache plus staging space. Online MXFP8 uses DeepSymm with Ring 2 and keeps the DiT on the GPUs. Only text requests have been tested."
@@ -582,8 +701,13 @@ notes:
   - title: "B300 · Native BF16"
     when:
       hardware: [b300]
-      variants: [default]
+      variants: [lossless]
     body: "On eight B300 GPUs, MAGI-2 generated a four-second clip in 34.34 s from text and 57.11 s with mixed references."
+  - title: "B300 · Four-GPU Performance requires PR #13255"
+    when:
+      hardware: [b300]
+      variants: [performance_4x]
+    body: "Use the four-GPU FlashInfer implementation before launching. The eight-GPU implementation rejects Ulysses 4."
   - title: "B200 · Dense or Sol-Attn?"
     when:
       hardware: [b200]
@@ -594,7 +718,7 @@ notes:
     body: "Start with FP8 and keep layer offload enabled. In four-second MAGI-2 text runs, Sol-Attn saved about 11 seconds on both GPUs. Choose Dense for a service that also handles mixed references."
   - title: "FlashInfer requirements"
     when:
-      variants: [fp8, mxfp8, nvfp4]
+      variants: [fp8, mxfp8, nvfp4, performance, performance_4x]
     body: "Run the FlashInfer check in Prerequisites before loading the model. Only routed experts are quantized."
   - title: "B200 uses resident FlashInfer BF16"
     when:
@@ -610,8 +734,12 @@ guide: |
 
   ### NVIDIA GPUs
 
-  Use eight GPUs of the same model on one machine. Each GPU name links
-  to the launch command.
+  The table uses eight GPUs of the same model on one machine. On B300,
+  select **Text** and choose **4×** or **8×** in the variant name.
+  **Lossless** uses BF16, dense attention and no caching. **Performance**
+  uses NVFP4 experts, three dense steps, Sol-Attn and Cache-DiT W8-S5.
+  The [four-GPU Performance recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving)
+  also requires [PR #13255](https://github.com/vllm-project/vllm-omni/pull/13255).
 
   | GPU | Variant | MoE backend | Layers kept on each GPU |
   | --- | --- | --- | ---: |
@@ -619,7 +747,7 @@ guide: |
   | [H200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-H200.md#start-a-server) | FP8 W8A8 | FlashInfer | 8 of 40 |
   | [RTX PRO 6000](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-RTX-PRO-6000.md#start-a-server) | NVFP4 | FlashInfer | 8 of 40 |
   | [B200](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B200.md#start-a-server) | BF16 | FlashInfer | 40 of 40 |
-  | [B300](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving) | BF16 | Native | 40 of 40 |
+  | [B300](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-B300.md#online-serving) | 8× Lossless | Native | 40 of 40 |
 
   On H100, H200 and RTX PRO 6000, the server loads 32 of the 40 layers
   from host memory during each denoising step. B200 and B300 keep all 40
@@ -699,7 +827,8 @@ guide: |
 
   ### Check the output
 
-  For a four-second request, expect 102 frames at 25 fps (4.08 seconds).
+  Expect 250 frames for the ten-second B300 text request. Four-second
+  requests produce 102 frames at 25 fps (4.08 seconds).
   The MP4 should contain 1280×720 video and 44.1 kHz stereo audio.
 
   ```console
@@ -727,7 +856,7 @@ guide: |
   ## How long does a four-second video take?
 
   Each pair in the table shows **Dense → Sol-Attn** in seconds.
-  We tested only Dense on B300.
+  The four-second B300 measurements used **8× Lossless**. Set `seconds=4` to reproduce the text request.
 
   | Eight GPUs | Text (s) | First frame (s) | Mixed references (s) |
   | --- | ---: | ---: | ---: |
