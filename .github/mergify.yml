@@ -123,7 +123,7 @@ pull_request_rules:
         - npu
     assign:
       users:
-        - "gcanlin"
+        - "FayeSpica"
 
 - name: label-rocm
   description: Automatically apply rocm label
@@ -171,7 +171,7 @@ pull_request_rules:
         - ModelRunner
     assign:
       users:
-        - "gcanlin" # To check whether need to sync to NPU
+        - "FayeSpica" # To check whether need to sync to NPU
 
 - name: auto-rebase if approved, ready, and 30 commits behind main
   conditions:

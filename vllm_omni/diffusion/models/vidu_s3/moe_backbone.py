@@ -17,10 +17,11 @@ from torch.nn import functional as F
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.gemm import dense_bucket_splits, prepare_quantized_weights, supports_w4a8_int8_expansion
 from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows, grouped_bf16_linear
-from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
+from .kernels.rope import RotaryPhases, apply_avatar_qkv, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
 from .layers import (
@@ -44,10 +45,13 @@ from .utils import (
     heads_to_sequence,
     reduce_scatter_sequence,
     resolve_gpu_device,
+    resolve_moe_backend,
     sequence_counts,
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
+
+current_omni_platform.prepare_diffusion_op_runtime("vidu_s3_pro_rope")
 
 
 class EditingWindow(NamedTuple):
@@ -72,6 +76,8 @@ class ViduS3MoEBackbone(nn.Module):
         sink_frame_num: int | None = None,
         kv_cache_max_frames: int | None = None,
         tp_group: dist.ProcessGroup | None = None,
+        moe_parallel_mode: str = "tp",
+        moe_backend: str | None = None,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -169,6 +175,8 @@ class ViduS3MoEBackbone(nn.Module):
                     quantized=backend == "w4a8",
                     first=i == 0,
                     last=i == depth - 1,
+                    moe_parallel_mode=moe_parallel_mode,
+                    moe_backend=moe_backend,
                     projections=projections.child(f"vidu_blocks.{i}"),
                     tp_group=tp_group,
                 )
@@ -579,6 +587,7 @@ class ViduS3MoEBackbone(nn.Module):
                         caption_pending=caption_pending,
                         reference_kv=None if reference_kv is None else reference_kv[i],
                         reference_pending=reference_pending,
+                        save_kv=save_kv,
                     )
                     if save_kv:
                         pending.append((*history, current) if paged is None else current)
@@ -836,26 +845,61 @@ class MoE(nn.Module):
         tp_group=None,
         *,
         quantized: bool = True,
+        parallel_mode: str = "tp",
+        moe_backend: str | None = None,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
+        fused = resolve_moe_backend(parallel_mode, moe_backend) == "fused"
         self.tp_group = tp_group
         self.router = Router(hidden, experts, top_k, tp_group)
-        if tp_group is not None:
-            size = dist.get_world_size(tp_group)
-            expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
+        self.expert_parallel = parallel_mode == "ep"
+        size = dist.get_world_size(tp_group) if tp_group is not None else 1
+        if fused and (quantized or size != 4):
+            raise ValueError("FusedMoE requires four ranks and BF16 source weights")
+        local_expert_hidden = expert_hidden
+        if self.expert_parallel:
+            if experts % size:
+                raise ValueError("Static EP requires four ranks and evenly divisible experts")
+            experts //= size
+        elif tp_group is not None:
+            local_expert_hidden = _local_ffn_width(expert_hidden, size, quantized)
         self.experts = GroupedMLP(
-            experts, hidden, expert_hidden, quantized=quantized, projections=projections.child("experts")
+            experts, hidden, local_expert_hidden, quantized=quantized, projections=projections.child("experts")
         )
-        if tp_group is not None:
+        self.runner = None
+        if fused:
+            from vllm_omni.diffusion.layers.fused_moe import FusedMoE, LocalExpertWeights
+
+            up, down = self.experts.linear_fc1, self.experts.linear_fc2
+            if up.quant_mode != down.quant_mode:
+                raise ValueError("FusedMoE requires matching FC1 and FC2 precision")
+            self.runner = FusedMoE(
+                prefix=projections.prefix,
+                num_experts=self.router.gate.out_features,
+                top_k=top_k,
+                hidden_size=hidden,
+                intermediate_size=expert_hidden,
+                activation="gelu_no_mul",
+                renormalize=False,
+                reduce_results=False,
+                local_weights=LocalExpertWeights(up, down, tp_group, self.expert_parallel, quant_mode=up.quant_mode),
+            )
+        if self.expert_parallel:
+            self.experts.linear_fc1.ep_merge_axis = 2
+            self.experts.linear_fc2.ep_merge_axis = 1
+        elif tp_group is not None:
             self.experts.linear_fc1.tp_partition = "column"
             self.experts.linear_fc2.tp_partition = "row"
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        routing = dispatch(indices, self.router.gate.out_features)
+        if self.runner is not None:
+            return self.runner.forward_routed(x, weights, indices)
+        native_g16 = self.experts.linear_fc1.weight.dtype == torch.int32
+        routing = dispatch(indices, self.router.gate.out_features, native_g16=native_g16)
         values = self.experts(x, routing)
         output = values.new_empty((x.shape[0], values.shape[1]))
-        shuffle_weighted_sum(values, output, routing.reverse_indices, weights)
+        shuffle_weighted_sum(values, output, routing.reverse_indices, weights, native_g16=native_g16)
         return output
 
     def forward(self, x: Tensor, counts: tuple[int, ...] | None = None) -> Tensor:
@@ -911,6 +955,8 @@ class MoE(nn.Module):
 
 class GroupedBF16Linear(nn.Module):
     """Released expert matrices are stored as [expert, input, output] on each TP rank."""
+
+    quant_mode = None
 
     def __init__(self, experts: int, in_features: int, out_features: int):
         super().__init__()
@@ -1045,6 +1091,7 @@ class MoEAttention(nn.Module):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        save_kv: bool = True,
     ):
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
@@ -1054,10 +1101,20 @@ class MoEAttention(nn.Module):
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
-        qkv = self.x_qkv(video)
-        q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
-        del qkv
-        aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
+        q, k, v, raw_k = apply_avatar_qkv(
+            self.x_qkv(video).unflatten(-1, shape),
+            pos.video,
+            self.q_layernorm.weight,
+            self.k_layernorm.weight,
+            save_kv=save_kv,
+        )
+        aq, ak, av, raw_ak = apply_avatar_qkv(
+            self.a_qkv(audio).unflatten(-1, shape),
+            pos.audio,
+            self.a_q_layernorm.weight,
+            self.a_k_layernorm.weight,
+            save_kv=save_kv,
+        )
         if caption_kv is None:
             cq, ck, cv = (x.contiguous() for x in self.c_qkv(caption).unflatten(-1, shape).unbind(-2))
             cq, ck = self.c_q_layernorm(cq), self.c_k_layernorm(ck)
@@ -1066,18 +1123,8 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
         identity = self.r_embed.weight[0].to(q.dtype)
-        q = (
-            apply_rotary(q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
-            + identity
-        )
-        k = (
-            apply_rotary(raw_k, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
-            + identity
-        )
-        aq = apply_rotary(aq, pos.audio, norm_weight=self.a_q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
-        ak = apply_rotary(
-            raw_ak, pos.audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
-        )
+        q = q + identity
+        k = k + identity
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
             hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
@@ -1140,7 +1187,8 @@ class MoEAttention(nn.Module):
         if self.c_proj is not None and caption_kv is None:
             out = self._attention(cq[None], ck[None], cv[None])
             caption_out = reduce_scatter_sequence(self.c_proj(out[0].flatten(1)), caption_counts, self.tp_group)
-        return video_out, audio_out, ref_out, caption_out, (raw_k, v, raw_ak, av)
+        current = (raw_k, v, raw_ak, av) if save_kv else None
+        return video_out, audio_out, ref_out, caption_out, current
 
     def prefill_editing(self, refs, caption, reference_ropes, reference_segment):
         shape = (self.heads, 3, self.head_dim)
@@ -1266,6 +1314,8 @@ class MoEBlock(ViduS3BackboneBlock):
         last: bool,
         tp_group=None,
         quantized: bool = True,
+        moe_parallel_mode: str = "tp",
+        moe_backend: str | None = None,
         projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
@@ -1298,6 +1348,8 @@ class MoEBlock(ViduS3BackboneBlock):
                 top_k,
                 tp_group,
                 quantized=quantized,
+                parallel_mode=moe_parallel_mode,
+                moe_backend=moe_backend,
                 projections=projections.child("x_mlp"),
             )
         self.c_mlp = (
@@ -1325,6 +1377,7 @@ class MoEBlock(ViduS3BackboneBlock):
         caption_pending: list[AvatarCaptionKV] | None = None,
         reference_kv: AvatarReferenceKV | None = None,
         reference_pending: list[AvatarReferenceKV] | None = None,
+        save_kv: bool = True,
     ):
         xs, xg, xms, xmg = self.x_modulation[step].unbind(0)
         audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
@@ -1344,6 +1397,7 @@ class MoEBlock(ViduS3BackboneBlock):
             caption_pending=caption_pending,
             reference_kv=reference_kv,
             reference_pending=reference_pending,
+            save_kv=save_kv,
         )
         if rx is not None:
             refs = refs + self.norm(rx) * rg
