@@ -324,6 +324,36 @@ def test_schema_post_videos_sync_invalid_requests(client: TestClient, form_extra
             ("initial_codec_chunk_frames", "greater_than_equal", "0"),
             id="initial_codec_chunk_frames_negative",
         ),
+        pytest.param(
+            {"extra_params": {"temperature": 10**400}},
+            ("extra_params.temperature", "finite number"),
+            id="extra_params_temperature_overflow",
+        ),
+        pytest.param(
+            {"extra_params": {"repetition_penalty": 10**400}},
+            ("extra_params.repetition_penalty", "finite number"),
+            id="extra_params_repetition_penalty_overflow",
+        ),
+        pytest.param(
+            {"extra_params": {"top_k": 2**64}},
+            ("extra_params.top_k", "64-bit"),
+            id="extra_params_top_k_above_msgpack_boundary",
+        ),
+        pytest.param(
+            {"extra_params": {"top_k": 2**63}},
+            ("extra_params.top_k", "64-bit"),
+            id="extra_params_top_k_above_signed_int64_boundary",
+        ),
+        pytest.param(
+            {"extra_params": {"top_p": True}},
+            ("extra_params.top_p", "finite number"),
+            id="extra_params_top_p_boolean",
+        ),
+        pytest.param(
+            {"extra_params": {"top_k": True}},
+            ("extra_params.top_k", "integer"),
+            id="extra_params_top_k_boolean",
+        ),
     ],
 )
 def test_schema_speech_invalid_field_values(client: TestClient, overrides: Any, err_message: Any) -> None:
