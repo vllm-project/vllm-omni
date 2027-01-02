@@ -216,13 +216,18 @@ def create_transformers_model(
     dtype: torch.dtype | None = None,
     device: torch.device | None = None,
 ) -> PreTrainedModel:
-    """Create a HuggingFace model using the given auto class and model name."""
+    """Create from HF configuration; unified construction retains meta parameters."""
+    from vllm_omni.diffusion.model_loader.construct import is_building_structure, set_structure_dtype
+
     dtype = dtype or od_config.dtype
     device = device or torch.get_default_device()
     with init_on_device_without_buffers("meta"):
         model = auto_cls.from_config(hf_config)
     recursive_replace_linear(model, od_config)
-    init_parameters(model, dtype=dtype, device=device)
+    if is_building_structure():
+        set_structure_dtype(model, dtype)
+    else:
+        init_parameters(model, dtype=dtype, device=device)
     return model
 
 
@@ -235,11 +240,16 @@ def create_transformers_model_with_vllm_linears(
     prefix: str = "",
     skip_modules: Sequence[str] = (),
 ) -> PreTrainedModel:
-    """Build a Transformers model with vLLM linears."""
+    """Build configuration-based vLLM linears, materializing only outside CONSTRUCT."""
+    from vllm_omni.diffusion.model_loader.construct import is_building_structure, set_structure_dtype
+
     with init_on_device_without_buffers("meta"):
         model = auto_cls.from_config(hf_config, dtype=dtype)
     recursive_replace_linear_with_quantization_config(model, quant_config, prefix=prefix, skip_modules=skip_modules)
-    init_parameters_preserving_vllm_linear(model, dtype=dtype, device=device)
+    if is_building_structure():
+        set_structure_dtype(model, dtype, skip=(LinearBase,))
+    else:
+        init_parameters_preserving_vllm_linear(model, dtype=dtype, device=device)
     return model
 
 

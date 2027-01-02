@@ -63,6 +63,11 @@ merged-LoRA capability via `SupportsMergedLoRA` or an explicit registry entry in
 **Rule:** Runtime code MUST select model implementations through the registry or
 loader contract rather than scattered model-name conditionals.
 
+Direct mmap dispatch checks the installed pipeline against classes in modules
+that are already loaded. It accepts subclasses and preserves adapter priority.
+An unrelated pipeline must not import model families just to look up an adapter.
+See `tests/diffusion/model_loader/test_direct_mmap_dispatch.py`.
+
 ### DIFF-MODEL-INV-003: Model code does not schedule requests
 
 **Rule:** Pipeline code MUST NOT own admission, batching, cancellation, or

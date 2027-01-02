@@ -251,3 +251,12 @@ def test_private_relayout_admits_both_file_sets_before_allocation():
     assert_boundary(topology(None), plan(1), [record], required)
     fixed = layout(tuple(replace(entry, replaced_at_finalize=False) for entry in entries)).demand()
     assert fixed.cold_extra_bytes == 0 and fixed.transient_bytes == size
+
+
+def test_checkpoint_pages_count_overlapping_mappings_once_per_file():
+    records = []
+    for rank in range(2):
+        pages = (((1, 42), rank * 4096, (rank + 2) * 4096), ((2, 42), 0, 4096))
+        demand = HostDemand(0, 0, 0, 0, 0, file_pages=pages)
+        records.append(replace(election(rank), demand=demand))
+    assert_boundary(topology(None, None), plan(2), tuple(records), 4 * 4096)

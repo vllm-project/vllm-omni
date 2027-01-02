@@ -56,12 +56,20 @@ def admit(topology: Topology, share_plan: SharePlan, elections: tuple[ElectionRe
                 observations.append((record.available_bytes, f"rank={rank}:{record.memory_source}"))
             if election.available_bytes is not None:
                 observations.append((election.available_bytes, f"rank={rank}:election"))
-        demand = shared_local + private_local + shard + cold_extra + staging + transient
+        file_pages = sorted(span for rank in members for span in elections[rank].demand.file_pages)
+        mapped = end = 0
+        previous = None
+        for identity, start, stop in file_pages:
+            if identity != previous:
+                previous, end = identity, 0
+            mapped += max(0, stop - max(start, end))
+            end = max(stop, end)
+        demand = shared_local + private_local + shard + cold_extra + staging + transient + mapped
         remaining = external.get(machine, 0)
         hostnames = sorted({topology.records[rank].hostname for rank in members})
         breakdown = (
             f"machine={machine}, hostnames={hostnames}, ranks={members}, demand={demand}, "
-            f"shared_local={shared_local}, private_local={private_local}, shard={shard}, "
+            f"shared_local={shared_local}, private_local={private_local}, checkpoint={mapped}, shard={shard}, "
             f"cold_extra={cold_extra}, staging={staging}, transient={transient}, external_remaining={remaining}"
         )
         fields = dict(
@@ -70,6 +78,7 @@ def admit(topology: Topology, share_plan: SharePlan, elections: tuple[ElectionRe
             ranks=members,
             demand=demand,
             shared_local=shared_local,
+            checkpoint_bytes=mapped,
             private_local=private_local,
             shard=shard,
             cold_extra=cold_extra,
