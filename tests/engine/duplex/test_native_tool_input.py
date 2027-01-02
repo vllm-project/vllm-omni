@@ -614,6 +614,27 @@ async def test_idle_drain_uses_the_shared_continuation_limit(monkeypatch, overri
             assert h.runner.tool_input.timer is None
 
 
+@pytest.mark.asyncio
+async def test_idle_drain_finishes_active_reply_at_continuation_limit(monkeypatch):
+    clock = FakeClock(10.0)
+    async with buffered(monkeypatch, clock=clock) as h:
+        await h.run(append_audio(samples=1280))
+        await deliver(h, nvc_function_token=[12])
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=1920, text="answer"), stage_id=2, segment_finished=False
+        )
+        response_id = h.session.active_response_id
+        assert response_id is not None
+        monkeypatch.setattr(h.runner.plugin, "auto_response_max_continuation_units", 1)
+        h.runner.tool_input.idle_units = 1
+        clock.advance(0.2)
+        await tick(h)
+
+        (done,) = [event for event in h.events if event.type == "response.done"]
+        assert done.response_id == response_id
+        assert done.response["status_details"] == {"type": "incomplete", "reason": "continuation_limit"}
+
+
 def audio_item(*parts, item_id="spoken"):
     return translate_realtime_command(
         {

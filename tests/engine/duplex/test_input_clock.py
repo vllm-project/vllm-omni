@@ -31,7 +31,7 @@ from vllm_omni.engine.duplex.session.input_clock import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.protocol.duplex.errors import REALTIME_ERROR_TYPES_BY_CODE
-from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed
+from vllm_omni.protocol.duplex.events import DuplexEvent, InputProcessed, InputUnitDone
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -1224,3 +1224,28 @@ def test_passive_receipts_never_report_an_unfinished_speaking_unit():
     clock.close("session_closed")
     assert not clock.has_open_units()
     assert events == []
+
+
+@pytest.mark.parametrize("first", ["acceptance", "result", "rejection"])
+def test_passive_receipts_count_a_timed_out_reservation_only_if_accepted(first):
+    now = 0.0
+    events: list[DuplexEvent] = []
+    clock = InputClock(emit=events.extend, plugin=_plugin(), runtime_config=dict, clock=lambda: now, receipts_only=True)
+    tail = clock.new_unit(input_us=0, epoch=0)
+    tail.reserved_input_us = 300_000
+    now += DEFAULT_UNIT_TIMEOUT_S + 1
+    assert clock.expire()
+    assert clock.unit_end_us == 0
+    if first == "rejection":
+        clock.append_finished(tail)
+    else:
+        if first == "result":
+            _progress(clock, stage_id=0, decision="listen")
+        clock.unit_submitted(tail)
+        if first == "acceptance":
+            _progress(clock, stage_id=0, decision="listen")
+    assert events == []
+    clock.unit_submitted(clock.new_unit(input_us=1_000_000, epoch=0))
+    _progress(clock, stage_id=0, decision="listen")
+    expected = 1_000_000 if first == "rejection" else 1_300_000
+    assert [e.audio_end_us for e in events if isinstance(e, InputUnitDone)] == [expected]

@@ -29,6 +29,24 @@ def test_cancel_instead_of_resident_interruption():
     assert MiniCPMO55DuplexPlugin(lambda *args: None).interruption_payload() is None
 
 
+def test_short_silence_stays_buffered_after_the_first_audio_window():
+    buffer = MiniCPMO55DuplexPlugin(lambda *args: None).create_session_state().audio_buffer
+    audio = {"format": "pcm_f32le", "sample_rate_hz": 16000, "is_speech": False}
+    first = buffer.prepare_append(
+        {**audio, "audio": b64encode(bytes(16000 * 4)).decode()}, operation_id="first", chunk_period_ms=1000
+    )
+    assert first is not None
+    first.commit()
+    tail = buffer.prepare_append(
+        {**audio, "audio": b64encode(bytes(4800 * 4)).decode()}, operation_id="tail", chunk_period_ms=1000
+    )
+    assert tail is None
+    assert not buffer.supports_silent_tail_padding
+    assert not buffer.can_pad_silent_tail(chunk_period_ms=1000)
+    assert buffer.prepare_silent_tail(operation_id="pad", chunk_period_ms=1000) is None
+    assert buffer.pending_byte_count == 4800 * 4
+
+
 def test_stop_ids_replace_scheduler_cache():
     plugin = MiniCPMO55DuplexPlugin(lambda *args: None)
     original = SamplingParams(stop_token_ids=[7, 8])

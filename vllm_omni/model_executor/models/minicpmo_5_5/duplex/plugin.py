@@ -90,6 +90,7 @@ def _apply_options(runtime: dict, opts: DuplexOptions) -> dict:
 
 
 class _MiniCPMO55PcmAppendBuffer(MiniCPMO45PcmAppendBuffer):
+    supports_silent_tail_padding = False
     _align_buffered_frames = True
 
     def prepare_commit(self, *, operation_id: str, chunk_period_ms: int):
