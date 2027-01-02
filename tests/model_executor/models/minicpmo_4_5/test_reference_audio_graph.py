@@ -232,6 +232,73 @@ def test_normalized_cuda_reference_frontend_matches_cpu_for_each_utterance(tmp_p
         torch.testing.assert_close(prompt[row].cpu(), cpu_prompt, rtol=2e-4, atol=0.002)
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("frames", "rate", "channels", "subtype"),
+    [
+        (1919, 24000, 1, "PCM_16"),
+        (720001, 24000, 1, "PCM_16"),
+        (1920, 16000, 1, "PCM_16"),
+        (1920, 24000, 2, "PCM_16"),
+        (1920, 24000, 1, "PCM_24"),
+        (1920, 24000, 1, "ULAW"),
+    ],
+)
+def test_normalized_reference_rejects_incompatible_wav(tmp_path, frames, rate, channels, subtype):
+    import numpy as np
+    import soundfile as sf
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import read_normalized_reference
+
+    path = tmp_path / "reference.wav"
+    sf.write(path, np.zeros((frames, channels), dtype=np.int16), rate, subtype=subtype)
+    assert read_normalized_reference("runtime-ref-invalid", str(path)) is None
+
+
+@pytest.mark.cpu
+def test_normalized_reference_rejects_corrupt_or_truncated_wav(tmp_path):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import read_normalized_reference
+    from vllm_omni.utils.pcm_wave import mono_pcm16_header
+
+    path = tmp_path / "damaged.wav"
+    path.write_bytes(b"invalid WAV header")
+    assert read_normalized_reference("runtime-ref-bad", str(path)) is None
+    path.write_bytes(mono_pcm16_header(24000, 1921 * 2) + bytes(1920 * 2))
+    assert read_normalized_reference("runtime-ref-short", str(path)) is None
+
+
+@pytest.mark.cpu
+def test_normalized_reference_scaling_and_grouping(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import (
+        read_normalized_reference,
+        read_normalized_references,
+    )
+
+    first = ("runtime-ref-first", str(tmp_path / "first.wav"))
+    second = ("runtime-ref-second", str(tmp_path / "second.wav"))
+    samples = np.zeros(1920, dtype=np.int16)
+    samples[:5] = [-32768, -1, 0, 1, 32767]
+    sf.write(first[1], samples, 24000, subtype="PCM_16")
+    sf.write(second[1], samples[::-1], 24000, subtype="PCM_16")
+    assert read_normalized_reference("external", first[1]) is None
+    assert read_normalized_references([first, ("external", second[1])]) is None
+
+    expected = torch.from_numpy(samples).float() / 32768
+    torch.testing.assert_close(read_normalized_reference(*first), expected, rtol=0, atol=0)
+    group = read_normalized_references([first, second])
+    assert group is not None
+    torch.testing.assert_close(group, [expected, expected.flip(0)], rtol=0, atol=0)
+
+    sf.write(second[1], np.zeros(720000, dtype=np.int16), 24000, subtype="PCM_16")
+    longest = read_normalized_reference(*second)
+    assert longest is not None and longest.numel() == 720000
+    assert read_normalized_references([first, second]) is None
+
+
+@pytest.mark.cpu
 def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
     from collections import OrderedDict
     from hashlib import sha256
@@ -245,16 +312,16 @@ def test_runtime_pcm_wave_matches_libsndfile_and_cpu_reference(tmp_path):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
 
     backend = Mock(spec=BatchedToken2Wav)
-    backend.speech_window = SimpleNamespace(is_cuda=True)
-    holder = SimpleNamespace(
-        backend=backend,
-        _ref_max_seconds=1.0,
-        _runtime_prompts=OrderedDict(),
-        _runtime_prompt_dir=SimpleNamespace(name=str(tmp_path)),
-    )
+    backend.speech_window = SimpleNamespace(device=torch.device("cuda"))
+    holder = MiniCPMO45Code2Wav.__new__(MiniCPMO45Code2Wav)
+    torch.nn.Module.__init__(holder)
+    holder.backend = backend
+    holder._ref_max_seconds = 1.0
+    holder._runtime_prompts = OrderedDict()
+    holder._runtime_prompt_dir = SimpleNamespace(name=str(tmp_path))
     values = torch.linspace(-1.1, 1.1, 24000, dtype=torch.float32)
     values[:8] = torch.tensor([0, 1, -1, 0.5, -0.5, 1 / 32768, -1 / 32768, 0.5 / 32768])
-    digest, entry = MiniCPMO45Code2Wav._materialize_runtime_prompt(holder, values, 24000)
+    digest, entry = holder._materialize_runtime_prompt(values, 24000)
     assert digest == sha256(values.numpy().tobytes() + b"24000").hexdigest()
     expected = tmp_path / "expected.wav"
     sf.write(expected, values.numpy(), 24000, format="WAV")

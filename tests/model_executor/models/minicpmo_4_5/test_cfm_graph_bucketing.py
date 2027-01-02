@@ -739,7 +739,7 @@ def test_batched_token2wav_prompt_att_sharing_matches_unshared_across_trims(monk
     assert any("CFM prompt attention suffix differs" in rec.message for rec in caplog.records)
 
 
-def test_decode_ragged_batch_shares_prompt_suffix_single_and_mixed_voices(monkeypatch):
+def test_decode_ragged_batch_shares_prompt_suffix_single_and_mixed_voices(monkeypatch, mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import token2wav as btw_mod
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
         _pack_att_cache,
@@ -798,7 +798,29 @@ def test_decode_ragged_batch_shares_prompt_suffix_single_and_mixed_voices(monkey
         att_s = m_next_s[row].flow_cache["estimator_att_cache"]
         assert isinstance(att_s, SharedPromptAttCache)
         assert att_s.prompt.data_ptr() == shared._prompt_att_caches[feat.cache_key].data_ptr()
+        assert m_next_s[row].prompt_att_generation == shared._prompt_att_generations[feat.cache_key]
         torch.testing.assert_close(att_s.materialize(), m_next_u[row].flow_cache["estimator_att_cache"], rtol=0, atol=0)
+
+    hift = mocker.Mock(width_pad_bucket=8, _exact_keys=None, _legit_shapes=set())
+    hift._width_pad_target.return_value = 8
+    hift.replay_from_parts.return_value = None
+    hift.replay.side_effect = shared.hift.inference
+    monkeypatch.setattr(shared, "hift_graph_wrapper", hift)
+    for flags in ([False, False], [False, True]):
+        expected, _ = unshared.decode_ragged_batch(ragged_toks, feat_u_pair, mixed_u, last_chunks=flags)
+        audio, updated = shared.decode_ragged_batch(
+            ragged_toks, feat_s_pair, mixed_s, last_chunks=flags, discard_final=True
+        )
+        hift.replay.assert_called_once()
+        assert hift.replay.call_args.args[0].shape == (2, 1, 8)
+        hift.replay.reset_mock()
+        for row, feat in enumerate(feat_s_pair):
+            torch.testing.assert_close(audio[row], expected[row], rtol=0, atol=0)
+            if flags[row]:
+                assert updated[row] is mixed_s[row]
+            else:
+                assert updated[row] is not mixed_s[row]
+                assert updated[row].prompt_att_generation == shared._prompt_att_generations[feat.cache_key]
 
     # can_merge_state_shapes accepts mixed SharedPromptAttCache and Tensor rows
     monkeypatch.setattr(shared, "_whole_euler_ragged_active", lambda: True)

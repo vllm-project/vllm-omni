@@ -413,3 +413,63 @@ def test_prefill_admission_limit_must_be_positive(limit):
     s.vllm_config.additional_config["minicpmo_duplex_max_prefill_admissions"] = limit
     with pytest.raises(ValueError, match="positive integer"):
         LocalPDRotator.from_vllm_config(s.vllm_config)
+
+
+def test_decode_budget_runs_consecutive_decodes_before_prefill(monkeypatch):
+    s = _mock_rotation_scheduler(decode_next=True)
+    s._pd_rotator = LocalPDRotator(decode_next=True, decode_budget=3)
+    chunk, decode, (new, _) = _setup_running_mixed(s)
+    s.waiting.add_request(new)
+    prepare_schedule_boundary(monkeypatch, s)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(VLLMScheduler, "schedule", _make_book(seen))
+
+    for _ in range(5):
+        s.schedule()
+    assert seen == [
+        [decode.request_id],
+        [decode.request_id],
+        [decode.request_id],
+        [chunk.request_id, new.request_id],
+        [decode.request_id],
+    ]
+
+
+@pytest.mark.parametrize("budget", [0, -1, True, 1.5])
+def test_decode_budget_must_be_positive(budget):
+    s = _rotation_scheduler()
+    s.vllm_config.additional_config["minicpmo_duplex_pd_decode_budget"] = budget
+    with pytest.raises(ValueError, match="positive integer"):
+        LocalPDRotator.from_vllm_config(s.vllm_config)
+
+
+def test_decode_budget_does_not_starve_prefill_after_throttle_or_deferred_admission(monkeypatch):
+    s = _rotation_scheduler()
+    s._pd_rotator = LocalPDRotator(decode_next=False, decode_budget=4)
+    _add_running_decode(s, max_tokens=8)
+    s._pd_rotator.decode_next = False
+    s.add_request(_duplex_request("ready", 8, 2))
+
+    with s._pd_rotator.step(s, throttle_prefills=True):
+        pass
+    assert s._pd_rotator.decode_next is False
+    assert s._pd_rotator._consecutive_decodes == 0
+    assert s.schedule().num_scheduled_tokens == {"ready": 8}
+
+    s2 = _rotation_scheduler()
+    s2._pd_rotator = LocalPDRotator(decode_next=False, decode_budget=4)
+    decode2 = _add_running_decode(s2, max_tokens=8)
+    s2._pd_rotator.decode_next = False
+    s2.add_request(_duplex_request("enc_wait", 8, 2))
+    ready_flag = False
+    monkeypatch.setattr(s2, "_encoder_input_ready_for_admission", lambda req: ready_flag)
+
+    step1 = s2.schedule()
+    assert step1.num_scheduled_tokens == {decode2.request_id: 1}
+    assert s2._pd_rotator.decode_next is False
+    assert s2._pd_rotator._consecutive_decodes == 0
+    s2.update_from_output(step1, _output(decode2))
+
+    ready_flag = True
+    step2 = s2.schedule()
+    assert step2.num_scheduled_tokens == {"enc_wait": 8}

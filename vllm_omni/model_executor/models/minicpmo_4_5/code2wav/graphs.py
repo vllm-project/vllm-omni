@@ -295,8 +295,9 @@ class HiFTGraphWrapper:
             current_stream = _graph_api(self.device).current_stream(self.device)
             warmup_stream = _graph_api(self.device).Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
+            warmup_iters = 1 if (self.device.type == "npu" and self.graph) else 3
             with _graph_api(self.device).stream(warmup_stream), torch.no_grad(), _graph_execution_context(self.device):
-                for _ in range(3):
+                for _ in range(warmup_iters):
                     warmup_outputs = self.graph_fn(static_mel, static_source_cache)
             current_stream.wait_stream(warmup_stream)
             del warmup_outputs
@@ -421,15 +422,30 @@ class HiFTGraphWrapper:
 
         if target_b is None:
             buckets = sorted(self.capture_batch_sizes)
-            if self.device.type == "cuda" and buckets and batch_size <= 2 * buckets[-1]:
+            if buckets and (
+                self.device.type == "npu" or (self.device.type == "cuda" and batch_size <= 2 * buckets[-1])
+            ):
                 split = buckets[-1]
-                remainder = next(b for b in buckets if b >= batch_size - split)
-                first = (split, num_frames, cache_source_len)
-                second = (remainder, num_frames, cache_source_len)
-                if first in self.graph and second in self.graph:
-                    audio1, src1 = self._replay_key(first, speech_feat[:split], cache_source[:split])
-                    audio2, src2 = self._replay_key(second, speech_feat[split:], cache_source[split:])
-                    return torch.cat((audio1, audio2)), torch.cat((src1, src2))
+                full_chunks, rem = divmod(batch_size, split)
+                chunk_sizes = [split] * full_chunks
+                if rem:
+                    chunk_sizes.append(next(b for b in buckets if b >= rem))
+                if all((size, num_frames, cache_source_len) in self.graph for size in chunk_sizes):
+                    speeches = []
+                    sources = []
+                    offset = 0
+                    for size in chunk_sizes:
+                        take = min(size, batch_size - offset)
+                        key = (size, num_frames, cache_source_len)
+                        sp, src = self._replay_key(
+                            key,
+                            speech_feat[offset : offset + take],
+                            cache_source[offset : offset + take],
+                        )
+                        speeches.append(sp)
+                        sources.append(src)
+                        offset += take
+                    return torch.cat(speeches, dim=0), torch.cat(sources, dim=0)
             if 1 in self.capture_batch_sizes and 1 < batch_size <= self.max_serial_batch:
                 speeches = []
                 sources = []
@@ -2216,13 +2232,14 @@ class WholeEulerCFMGraphWrapper:
             current_stream = _graph_api(self.device).current_stream(self.device)
             warmup_stream = _graph_api(self.device).Stream(device=self.device)
             warmup_stream.wait_stream(current_stream)
+            warmup_iters = 1 if (self.device.type == "npu" and self._stats["captures"] > 0) else 3
             try:
                 with (
                     _graph_api(self.device).stream(warmup_stream),
                     torch.no_grad(),
                     _graph_execution_context(self.device),
                 ):
-                    for _ in range(3):
+                    for _ in range(warmup_iters):
                         static_x.copy_(initial_x)
                         self._run_euler_loop(*loop_args, batch_size=graph_batch)
             finally:
@@ -2757,12 +2774,12 @@ class WholeEulerCFMGraphWrapper:
         keys = [(b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in widths for o in grid]
         if tail_frames > 0:
             if (
-                self.device.type == "cuda"
+                self.device.type in {"cuda", "npu"}
                 and torch.version.hip is None
-                and len(widths) == 1
-                and tail_frames < widths[0]
+                and widths
+                and tail_frames < widths[-1]
             ):
-                self._tail_query_width = widths[0] + tail_frames
+                self._tail_query_width = widths[-1] + tail_frames
             tail_widths = sorted(
                 {_capture_query_width(w + tail_frames, widths, self._tail_query_width) for w in widths} - set(widths)
             )
@@ -3024,7 +3041,12 @@ class WholeEulerCFMGraphWrapper:
             mask_cap = _pad_invalid_queries(mask_cap, lengths)
         group_caps = [query_cap] * len(groups)
         row_caps = [query_cap] * batch_size
-        if trim_masked_queries and stream_history and valid_lengths is not None and len(groups) > 1:
+        if (
+            trim_masked_queries
+            and (stream_history or x.device.type == "npu")
+            and valid_lengths is not None
+            and len(groups) > 1
+        ):
             start = 0
             for index, (_, rows) in enumerate(groups):
                 stop = start + rows
@@ -3258,7 +3280,7 @@ class WholeEulerCFMGraphWrapper:
                                 att_src[:, :, :, :, row],
                                 row_segments,
                                 row_lengths[global_row],
-                                query_cap,
+                                cap,
                                 max_copy_bytes=self.segmented_att_copy_max_bytes,
                             )
                         )

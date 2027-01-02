@@ -310,6 +310,21 @@ def test_spoken_sampling_reuses_buffer(model, row):
     assert state.spoken_history.ids.tolist() == [11, 12]
 
 
+def test_spoken_history_survives_npu_batch_between_single_row_fallbacks(model):
+    state = model._minicpmo45_duplex_state_for_row(0)
+    state.options = DuplexOptions(
+        temperature=0.1, top_k=2, top_p=0.5, slot_protocol=False, repetition_penalty=2, repetition_window_size=1
+    )
+    meta = SimpleNamespace(output_token_ids=[[SAMPLER.speak]], generators={0: torch.Generator().manual_seed(42)})
+    scores = torch.full((1, 13), -torch.inf)
+    for low, high, expected in [(0.0, 0.0, 11), (0.0, 8.0, 12), (8.0, 16.0, 11)]:
+        scores[0, [8, 11, 12]] = torch.tensor([low, 9.0, high])
+        assert model._sample_duplex_rows_npu_batch(scores, meta, [0]) == [expected]
+        assert state.generated_tokens == [expected]
+        assert state.spoken_history.ids.tolist() == [expected]
+        meta.output_token_ids[0].append(expected)
+
+
 def test_spoken_history_direct_caller():
     logits = torch.ones(5)
     with pytest.raises(ValueError, match="positive"):

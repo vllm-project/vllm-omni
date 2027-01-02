@@ -83,9 +83,9 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         config = getattr(stage_model, "config", None)
         self._scaled_jpeg = getattr(config, "duplex_scaled_jpeg", False) is True
         self._overlap_camera_decode = self._scaled_jpeg
-        self._pinned_camera_bytes = early_cpu_preprocessing and torch.device(device).type == "cuda"
+        self._pinned_camera_bytes = early_cpu_preprocessing and torch.device(device).type in {"cuda", "npu"}
         if self._pinned_camera_bytes and getattr(self.thinker, "_vision_graphs", None) is not None:
-            self._camera_graphs = UnitGraphs("camera resize", 8)
+            self._camera_graphs = UnitGraphs("camera resize", 24)
         self._cache_ref_audio = no_lora and getattr(config, "duplex_cache_ref_audio", False) is True
 
         if no_lora and getattr(config, "duplex_cache_silent_prefix", False) is True:
@@ -186,7 +186,7 @@ class MiniCPMO55Stage0DuplexRuntime(MiniCPMO45Stage0DuplexRuntime):
         device = torch.device(self.device) if getattr(self, "device", None) is not None else None
         ctx = (
             torch.get_device_module(device.type).device(device)
-            if self._pinned_camera_bytes and device is not None and device.type == "cuda"
+            if self._pinned_camera_bytes and device is not None and device.type in {"cuda", "npu"}
             else nullcontext()
         )
         with ctx:

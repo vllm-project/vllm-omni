@@ -12,6 +12,10 @@ from typing import NoReturn
 DEFAULT_CLIENT_ERROR_TYPE = "BadRequestError"
 
 
+class DiscardedAttempt(GeneratorExit):
+    """Close an internal attempt so generation can retry the same client request."""
+
+
 class OmniClientError(ValueError):
     """
     Request-scoped error that should be surfaced as a 4xx response.

@@ -24,7 +24,10 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
 )
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms.npu.attention import static_shape_decode
-from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+from vllm_omni.platforms.npu.attention.static_shape_backend import (
+    OmniStaticShapeAttentionBackendImpl,
+    new_talker_frame_mask,
+)
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
@@ -56,10 +59,18 @@ class LiveStep(LiveRequest):
     metadata: dict
 
 
-def prepare_request(talker, info, row, *, runner=None):
+def prepare_request(
+    talker,
+    info,
+    row,
+    *,
+    runner=None,
+    allow_full_vocab: bool = False,
+    allow_native_duplex: bool = False,
+):
     if not isinstance(info, dict) or info.get("_omni_is_prefill"):
         return None
-    if info.get("native_duplex"):
+    if info.get("native_duplex") and not allow_native_duplex:
         if (
             runner is None
             or runner.vllm_config.model_config.enforce_eager
@@ -73,14 +84,40 @@ def prepare_request(talker, info, row, *, runner=None):
     if not state or not sampler or not sampler.get("history"):
         logger.info_once("[talker-fused-decode] host sampling history unavailable at step entry")
         return None
+    if (
+        allow_native_duplex
+        and info.get("native_duplex")
+        and sampler.get("condition_seq") != state.get("host_condition_seq")
+    ):
+        return None
     eos = talker._codec_eos_id
+    params = sampler.get("params")
+    if allow_full_vocab:
+        vocab_size = getattr(talker, "_num_audio_tokens", None)
+        params_ok = (
+            isinstance(params, tuple)
+            and len(params) == 11
+            and params[0] == (eos,)
+            and params[1] == eos
+            and params[2] in ((), (eos,))
+            and params[3] >= 0.0
+            and (params[4] <= 0 or (isinstance(vocab_size, int) and params[4] >= vocab_size))
+            and float(params[5]) >= 1.0
+            and params[6] == 0.0
+            and float(params[7]) > 0.0
+            and params[8] == 0.0
+            and params[9] == 0.0
+            and params[10] is False
+        )
+    else:
+        params_ok = params == ((eos,), eos, (), 0.8, 100, 0.8, 0.0, 1.05, 0.0, 0.0, False)
     if (
         state.get("finished")
         or state.get("turn_end_drain")
         or state.get("codec_repetition_detection")
         or sampler.get("finished")
         or sampler["step"] != state["step"]
-        or sampler.get("params") != ((eos,), eos, (), 0.8, 100, 0.8, 0.0, 1.05, 0.0, 0.0, False)
+        or not params_ok
     ):
         logger.info_once(
             "[talker-fused-decode] request gate: model_step=%s sampler_step=%s settings=%s",
@@ -149,12 +186,12 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     )
 
 
-def sampling_inputs(talker, live):
+def sampling_inputs(talker, live, *, width: int = WIDTH):
     history = live.sampler["history"][-HISTORY_WINDOW:]
     history = [-1] * (HISTORY_WINDOW - len(history)) + history
     rng = random.Random(0)
     rng.setstate(live.sampler["generator"].getstate())
-    uniforms = [rng.random() for _ in range(WIDTH)]
+    uniforms = [rng.random() for _ in range(width)]
     window = (
         live.state["step"],
         _codec_int_param(live.state, "min_tokens", talker._codec_min_tokens),
@@ -184,9 +221,7 @@ class TalkerFusedGraph:
         self.window = torch.empty(3, dtype=torch.int32, device=device)
         self.frame_indices = torch.arange(WIDTH, dtype=torch.int32, device=device)
         self.active = torch.ones(1, dtype=torch.bool, device=device)
-        self.bias = torch.empty(
-            (1, talker._tts_config.num_attention_heads, 1, capacity), dtype=live.embeds.dtype, device=device
-        )
+        self.bias = new_talker_frame_mask(live.embeds, 1, talker._tts_config.num_attention_heads, capacity)
         self.lse = torch.empty(1, dtype=live.embeds.dtype, device=device)
         self.sampler = make_device_sampler(self.eos, 0.8, 100, 0.8, 1.05, device)
         self.metadata = []
@@ -319,10 +354,30 @@ def summarize(packed):
     return codes, stops, guard, draws
 
 
-def commit_request(talker, live, packed, codes, finished, draws):
+def ensure_host_sample_state(talker, device: torch.device | None = None) -> torch.Tensor:
+    """Lazily initialize device ID table and codec history dict before mutating request state."""
+    ids = getattr(talker, "_host_sample_device_ids", None)
+    if not isinstance(ids, torch.Tensor) or (device is not None and ids.device != device):
+        vocab_size = getattr(talker, "_num_audio_tokens", None)
+        if not isinstance(vocab_size, int):
+            head = getattr(talker, "head_code", None)
+            vocab_size = (
+                int(head[0].out_features) if head is not None else int(getattr(talker, "_codec_eos_id", 6561)) + 1
+            )
+        target_device = device if device is not None else torch.device("cpu")
+        ids = torch.arange(vocab_size, dtype=torch.long, device=target_device)
+        talker._host_sample_device_ids = ids
+    if not isinstance(getattr(talker, "_request_codec_history", None), dict):
+        talker._request_codec_history = {}
+    return ids
+
+
+def commit_request(talker, live, packed, codes, finished, draws, *, device: torch.device | None = None):
+    ids = ensure_host_sample_state(talker, device)
     state, sampler = live.state, live.sampler
-    for _ in range(draws):
-        sampler["generator"].random()
+    if sampler["params"][3] > 0.0:
+        for _ in range(draws):
+            sampler["generator"].random()
     sampler["step"] += draws
     sampler["finished"] = finished
     sampler["history"].extend(codes)
@@ -335,7 +390,6 @@ def commit_request(talker, live, packed, codes, finished, draws):
     delta = torch.tensor(codes, dtype=torch.long).reshape(-1, 1)
     if codes:
         state["last_code"] = codes[-1]
-        ids = talker._host_sample_device_ids
         state["_kstep_last_code"] = ids.narrow(0, codes[-1], 1)
         talker._request_codec_history.setdefault(live.request_id, []).extend(codes)
         prior_codes = state.get("codes")
@@ -345,14 +399,14 @@ def commit_request(talker, live, packed, codes, finished, draws):
     live.info["audio_state"] = state
     token = packed[draws - 1][0]
     live.info["audio_codes"] = {
-        "current": talker._host_sample_device_ids.narrow(0, token, 1),
+        "current": ids.narrow(0, token, 1),
         "accumulated": state["codes"],
     }
     return delta
 
 
 def commit(talker, live, hidden, packed, codes, stops, draws):
-    delta = commit_request(talker, live, packed, codes, stops[-1], draws)
+    delta = commit_request(talker, live, packed, codes, stops[-1], draws, device=hidden.device)
     row_continue, row_stop, flag_false, flag_true, _ = talker._step_constants(hidden)
     talker.set_batch_stop_logits(torch.stack([row_stop if stop else row_continue for stop in stops]))
     return OmniOutput(

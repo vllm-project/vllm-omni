@@ -30,6 +30,93 @@ from vllm_omni.platforms.npu.worker import prefill_graph
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
+@torch.inference_mode()
+def test_duplex_prefill_qualifies_each_graph_before_reuse(monkeypatch, mismatch):
+    from dataclasses import dataclass
+
+    from vllm_ascend.attention import attention_v1
+
+    from vllm_omni.model_executor.models.minicpmo_5_5.duplex import prefill
+
+    @dataclass
+    class Attention:
+        seq_lens_list: list[int]
+        actual_seq_lengths_q: list[int]
+        num_actual_tokens: int
+        block_tables: torch.Tensor
+        slot_mapping: torch.Tensor
+        attn_mask: torch.Tensor
+        num_prefills = 1
+        num_decodes = num_decode_tokens = 0
+        causal = True
+        pcp_partitioned = False
+        diffusion_causal = None
+        attn_state = attention_v1.AscendAttentionState.ChunkedPrefill
+
+    class GDN(SimpleNamespace):
+        pass
+
+    monkeypatch.setattr(attention_v1, "AscendMetadata", Attention)
+    monkeypatch.setattr(prefill, "GDNAttentionMetadata", GDN)
+    cache = torch.zeros(1, device="npu")
+    graphs = prefill._NPUPrefillGraphs()
+    eager_calls = []
+
+    for size in (16, 32):
+        embeds = torch.ones(size, 4, device="npu")
+        positions = torch.arange(size, device="npu")
+        attn = Attention([size], [size], size, positions, positions, torch.ones(1, device="npu"))
+        chunk = SimpleNamespace(
+            cu_seqlens_host=[0, size], chunk_indices_chunk32_host=None, chunk_indices_chunk64_host=[]
+        )
+        gdn = GDN(
+            num_actual_tokens=size,
+            num_prefills=1,
+            num_prefill_tokens=size,
+            num_decodes=0,
+            num_spec_decodes=0,
+            checkpoint=None,
+            aiter_prefill_metadata=None,
+            write_pos_d=None,
+            prefill_state_indices=torch.zeros(1, dtype=torch.long, device="npu"),
+            non_spec_prefill_metadata=SimpleNamespace(chunk=chunk),
+        )
+        ctx = SimpleNamespace(
+            attn_metadata={"a": attn, "g": gdn},
+            slot_mapping={"a": positions},
+            dp_metadata=None,
+            ubatch_slices=None,
+            additional_kwargs={"capturing": False},
+            is_padding=None,
+        )
+        monkeypatch.setattr(prefill, "_snapshot_gdn_states", lambda meta, ve, idx: (idx, [(cache, cache.clone())]))
+
+        def model(*, input_ids, positions, inputs_embeds):
+            cache.add_(1)
+            if inputs_embeds is embeds:
+                eager_calls.append(size)
+            elif mismatch and size == 32:
+                return inputs_embeds + 4
+            return inputs_embeds + 1
+
+        with prefill.override_forward_context(ctx):
+            for _ in range(2):
+                assert graphs.run(model, embeds, positions) is None
+            cache.zero_()
+            torch.testing.assert_close(graphs.run(model, embeds, positions), embeds + 1)
+            assert cache.item() == 1
+            assert eager_calls == ([16] if size == 16 else [16, 32])
+            if mismatch and size == 32:
+                assert graphs._disabled and not graphs._graphs
+                assert graphs.run(model, embeds, positions) is None
+            else:
+                embeds.add_(2)
+                torch.testing.assert_close(graphs.run(model, embeds, positions), embeds + 1)
+                assert cache.item() == 2
+                assert len(eager_calls) == len(graphs._graphs)
+
+
 @torch.inference_mode()
 def test_npu_precapture_unmasked_real_free_memory_and_replay(monkeypatch):
     from tests.model_executor.models.minicpmo_4_5.test_encoder_npu_graph import _vision_model
@@ -201,18 +288,27 @@ def test_talker_bucket_padding_requires_owned_kv_page(size, bucket, page_size, s
 
 
 @pytest.mark.parametrize("first_finished", [False, True])
-def test_kstep_finished_rows_decline_batch_without_writing(first_finished):
+@pytest.mark.parametrize("a5", [False, True])
+def test_kstep_finished_rows_respect_device_path(monkeypatch, first_finished, a5):
     from tests.model_executor.models.minicpmo_4_5.test_talker_kstep_feedback import _make_talker
+    from vllm_omni.platforms import npu
 
+    monkeypatch.setattr(npu, "is_a5", lambda device: a5)
     model = _make_talker(k_step_frames=2, scripted_samples=[]).to("npu")
+    with torch.no_grad():
+        model.emb_code[0].weight[0].fill_(7)
     model._request_audio_states = {
-        "a": {"finished": first_finished, "_kstep_last_code": torch.tensor([3], device="npu")},
+        "a": {"finished": first_finished, "_kstep_last_code": torch.tensor([43], device="npu")},
         "b": {"finished": True},
     }
     target = torch.ones(4, 4, device="npu")
     infos = [{"req_id": "a"}, {"req_id": "b"}]
-    assert not model.write_kstep_frame_embeddings(target, [(0, 2), (2, 4)], infos, 1)
-    torch.testing.assert_close(target, torch.ones_like(target))
+    assert model.write_kstep_frame_embeddings(target, [(0, 2), (2, 4)], infos, 1) is a5
+    expected = torch.ones_like(target)
+    if a5:
+        expected[1] = 0 if first_finished else 2
+        expected[3] = 0
+    torch.testing.assert_close(target, expected)
 
 
 @pytest.mark.parametrize(
@@ -302,7 +398,112 @@ def _make_fused_batch():
     return runner, descriptor, inputs, batch
 
 
+def test_prepare_request_allow_full_vocab_gate():
+    eos = 1
+    full_vocab_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    talker = SimpleNamespace(
+        _request_audio_states={"r1": {"step": 2, "host_condition_seq": 3}},
+        _request_host_codec_states={
+            "r1": {"step": 2, "history": [10, 20], "params": full_vocab_params, "condition_seq": 3}
+        },
+        _deferred_cleanup_ids=set(),
+        _codec_eos_id=eos,
+    )
+    info = {"req_id": "r1"}
+    assert talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=False) is None
+    live = talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=True)
+    assert live is not None
+    assert live.request_id == "r1"
+
+    bad_pen_params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 0.0, 0.0, 0.0, False)
+    talker._request_host_codec_states["r1"]["params"] = bad_pen_params
+    assert talker_fused_decode.prepare_request(talker, info, 0, allow_full_vocab=True) is None
+    talker._request_host_codec_states["r1"]["params"] = full_vocab_params
+
+    duplex_info = {"req_id": "r1", "native_duplex": True}
+    assert (
+        talker_fused_decode.prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=False)
+        is None
+    )
+    live_duplex = talker_fused_decode.prepare_request(
+        talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True
+    )
+    assert live_duplex is not None and live_duplex.request_id == "r1"
+
+    talker._request_host_codec_states["r1"]["condition_seq"] = 2
+    assert (
+        talker_fused_decode.prepare_request(talker, duplex_info, 0, allow_full_vocab=True, allow_native_duplex=True)
+        is None
+    )
+
+
+def test_commit_batch_rows_one_does_not_alias_persistent_hidden_frames():
+    import random
+
+    eos = 1
+    width = 4
+    params = ((eos,), eos, (), 0.65, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+    state = {"step": 0, "finished": False, "codes": torch.empty(0, dtype=torch.long)}
+    sampler = {"step": 0, "finished": False, "history": [2], "params": params, "generator": random.Random(0)}
+    live = talker_fused_decode.LiveRequest({"req_id": "r0"}, "r0", state, sampler)
+
+    talker = SimpleNamespace(
+        _codec_eos_id=eos,
+        _num_audio_tokens=16,
+        _step_constants=lambda hidden: (
+            torch.tensor([[1.0, 0.0]]),
+            torch.tensor([[0.0, 1.0]]),
+            torch.tensor(False),
+            torch.tensor(True),
+            None,
+        ),
+        set_batch_stop_logits=lambda logits: None,
+        _live_output_meta=lambda infos: {},
+    )
+    hidden_frames = torch.arange(width * 3, dtype=torch.float32).view(width, 1, 3)
+    packed_device = torch.zeros((width, 1, 4), dtype=torch.long)
+    packed_device[:, 0, 0] = torch.tensor([3, 4, 5, 6])
+    packed_device[:, 0, 1] = 1
+    packed = [[[3, 1, 0, 0], [4, 1, 0, 0], [5, 1, 0, 0], [6, 1, 0, 0]]]
+    samples = [talker_fused_decode.summarize(packed[0])]
+
+    out = talker_fused_batch.commit_batch(talker, [live], hidden_frames, packed_device, packed, samples, width=width)
+    snapshot = out.text_hidden_states.clone()
+    hidden_frames.fill_(-99.0)
+    assert torch.equal(out.text_hidden_states, snapshot)
+
+
+def test_a5_fused_batch_bounds_sampling_variants_and_reuses_hits(monkeypatch):
+    monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: True)
+    runner, descriptor, inputs, batch = _make_fused_batch()
+    runner._talker_fused_a5_disabled = False
+    runner._talker_fused_a5_verified = True
+    runner._talker_fused_a5_graphs = {}
+    runner._run_kstep_frames.return_value = "baseline"
+    packed = torch.zeros(talker_fused_batch.WIDTH, batch.num_reqs, 4, dtype=torch.long)
+    graph = Mock(metadata=runner.model_state.attn_metadata, packed=packed)
+    create_graph = Mock(return_value=graph)
+    monkeypatch.setattr(talker_fused_batch, "BatchedTalkerGraph", create_graph)
+    monkeypatch.setattr(talker_fused_batch, "commit_batch", Mock(return_value="fused"))
+    live = SimpleNamespace(sampler={})
+    monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=live))
+
+    def run(temperature):
+        live.sampler["params"] = (0, 0, 0, temperature, 0, 0, 0, 1.05)
+        return talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None)
+
+    limit = talker_fused_batch._A5_FUSED_GRAPH_LIMIT
+    for i in range(limit):
+        assert run(0.5 + i / 100) == "fused"
+    assert run(2.0) == "baseline"
+    assert run(0.5) == "fused"
+    assert len(runner._talker_fused_a5_graphs) == create_graph.call_count == limit
+    assert graph.graph.replay.call_count == limit + 1
+    runner._run_kstep_frames.assert_called_once()
+
+
 def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
+    monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: False)
     runner, descriptor, inputs, batch = _make_fused_batch()
     rows = batch.num_reqs
     packed = torch.zeros(talker_fused_batch.WIDTH, rows, 4, dtype=torch.long)
@@ -328,12 +529,14 @@ def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
 
 @pytest.mark.parametrize("mismatch", ["", "codec", "stops", "kv", "codec,stops,kv"])
 def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
+    monkeypatch.setattr(talker_fused_batch, "is_a5", lambda: False)
     runner, descriptor, inputs, batch = _make_fused_batch()
     rows, width = batch.num_reqs, talker_fused_batch.WIDTH
     slots = inputs["positions"]
     cache = slots.clone()
     graph = talker_fused_batch.BatchedTalkerGraph.__new__(talker_fused_batch.BatchedTalkerGraph)
     graph.runner, graph.rows, graph.capacity = runner, rows, talker_fused_batch.CAPACITY
+    graph.width = width
     graph.graph, graph.qualified = None, False
     graph.metadata = runner.model_state.attn_metadata
     graph.step_slots, graph.kv = slots.view(rows, width).t(), [cache]
@@ -383,6 +586,7 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
 
     assert [name for name, _, _ in capture_calls.mock_calls[:3]] == ["restore_kv", "wait_stream", "record_graph"]
     capture_calls.wait_stream.assert_called_once_with(current)
+    logger.exception.assert_not_called()
     if mismatch:
         assert not graph.qualified
         assert runner._talker_fused_batch_graphs[rows] is None
@@ -418,7 +622,12 @@ def test_fused_batch_reports_only_qualified_graphs(monkeypatch):
     logger.warning_once.assert_called_once()
 
 
-def test_fused_batch_commits_per_request_eos_and_rng():
+@pytest.mark.parametrize("temp", [0.0, 0.65])
+def test_fused_batch_commits_per_request_eos_and_rng(temp):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        MiniCPMO45OmniTTSForConditionalGeneration,
+    )
+
     width = talker_fused_decode.WIDTH
     eos = 255
     requests = []
@@ -426,7 +635,8 @@ def test_fused_batch_commits_per_request_eos_and_rng():
     for row, stop_frame in enumerate((0, 3, width)):
         step = 50 + row
         state = {"step": step, "codes": torch.tensor([row]), "last_code": row, "codec_full_ids": []}
-        sampler = {"step": step, "history": [row], "generator": random.Random(row)}
+        params = ((eos,), eos, (), temp, -1, 1.0, 0.0, 1.05, 0.0, 0.0, False)
+        sampler = {"step": step, "history": [row], "generator": random.Random(row), "params": params}
         requests.append(talker_fused_decode.LiveRequest({}, str(row), state, sampler))
         packed.append(
             [
@@ -437,6 +647,9 @@ def test_fused_batch_commits_per_request_eos_and_rng():
     hidden = torch.arange(width * len(requests) * 2).reshape(width, len(requests), 2).float()
     talker = Mock()
     talker._request_codec_history = {}
+    talker._live_output_meta = MiniCPMO45OmniTTSForConditionalGeneration._live_output_meta
+    requests[0].info["minicpmo_live"] = {"turn_end": True}
+    requests[1].info["minicpmo_live"] = {"turn_end": False}
     talker._host_sample_device_ids = torch.arange(eos + 1)
     talker._step_constants.return_value = (
         torch.tensor([0.0, -torch.inf]),
@@ -459,11 +672,13 @@ def test_fused_batch_commits_per_request_eos_and_rng():
     assert stop_ids == [[1] * width, [0] * 3 + [1] * (width - 3), [0] * width]
     out = output.multimodal_outputs
     assert [flag.item() for flag in out["meta"]["finished"]] == [True, True, False]
+    assert [flag.item() for flag in out["meta"]["minicpmo_live"]] == [True, True, False]
+    assert [flag.item() for flag in out["meta"]["live_turn_end"]] == [True, False, False]
     for row, (emitted, draws) in enumerate(((0, 1), (3, 4), (width, width))):
         live = requests[row]
         codes = [frame[0] for frame in packed[row][:emitted]]
         rng = random.Random(row)
-        for _ in range(draws):
+        for _ in range(draws if temp > 0 else 0):
             rng.random()
         assert live.sampler["generator"].getstate() == rng.getstate()
         assert live.state["step"] == live.sampler["step"] == 50 + row + draws

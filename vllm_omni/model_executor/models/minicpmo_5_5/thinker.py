@@ -61,7 +61,7 @@ class DuplexThinker(MiniCPMO5_5):
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
         self._vision_graphs = None
         if not self._enforce_eager and vllm_config.additional_config.get("minicpmo_duplex_vision_graphs", False):
-            self._vision_graphs = UnitGraphs("duplex vision", 8)
+            self._vision_graphs = UnitGraphs("duplex vision", 24)
 
     def init_audio_module(self, *, vllm_config: VllmConfig, prefix: str = ""):
         audio = self.config.audio_config
@@ -90,7 +90,7 @@ class DuplexThinker(MiniCPMO5_5):
         if (
             getattr(self, "_vision_graphs", None) is not None
             and pixels
-            and pixels[0].is_cuda
+            and (pixels[0].is_cuda or pixels[0].device.type == "npu")
             and data["tgt_sizes"].device.type == "cpu"
             and downsample_mode in (None, "16x")
         ):
@@ -400,7 +400,114 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         return None
 
     def _sample_minicpmo45_native_duplex_rows(self, logits, sampling_metadata, *, row_idxs, token_ids, row_params):
-        return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
+        if logits.device.type != "npu" or not row_idxs:
+            return [self._sample_unit(logits[i], sampling_metadata, i) for i in row_idxs]
+        return self._sample_duplex_rows_npu_batch(logits, sampling_metadata, row_idxs)
+
+    def _fixed_unit_boundary_token(self, row: int, state, options) -> int | None:
+        sampler = self.unit_sampler
+        payload = self._minicpmo45_duplex_payload_for_row(row) or {}
+        if payload.get("force_listen"):
+            return sampler.listen
+        if not state.current_turn_ended:
+            return sampler.speak
+        if (
+            payload.get("is_speech") is False
+            and not state.tools_enabled
+            and not options.allow_proactive_speech
+            and not state.pending_speech_context
+            and not payload.get("open_assistant_turn")
+        ):
+            return sampler.listen
+        return None
+
+    def _record_spoken_token(self, history: SpokenHistory | list[int], options, token: int) -> None:
+        if token not in self.unit_sampler.controls and options.repetition_window_size:
+            history.append(token)
+            if isinstance(history, list):
+                del history[: -options.repetition_window_size]
+
+    def _sample_duplex_rows_npu_batch(self, logits, metadata, row_idxs: list[int]) -> list[int]:
+        sampler = self.unit_sampler
+        vocab = int(logits.shape[-1])
+        results: list[int | None] = [None] * len(row_idxs)
+        decision_entries: list[tuple[int, int, object]] = []
+        text_groups: dict[tuple, list[tuple[int, int, object, object]]] = {}
+        fallback_entries: list[tuple[int, int]] = []
+        slot_ids_cache: tuple[int, ...] | None = None
+
+        for pos, row in enumerate(row_idxs):
+            state = self._minicpmo45_duplex_state_for_row(row)
+            options = state.options
+            generated = metadata.output_token_ids[row]
+            if not generated:
+                fixed = self._fixed_unit_boundary_token(row, state, options)
+                if fixed is not None:
+                    results[pos] = fixed
+                elif options.ls_decision_mode == "binary":
+                    decision_entries.append((pos, row, options))
+                else:
+                    fallback_entries.append((pos, row))
+                continue
+
+            if state.tools_enabled:
+                fallback_entries.append((pos, row))
+                continue
+            if must_end_spoken(generated, sampler.turn_eos, options):
+                results[pos] = sampler.chunk_eos
+                continue
+            k = int(options.top_k)
+            if options.temperature > 0.0 and 0 < k < vocab and not (options.sampling_dtype == "float32" and k == 1):
+                gkey = (
+                    options.temperature,
+                    k,
+                    options.top_p,
+                    options.repetition_penalty,
+                    options.repetition_window_size,
+                    options.length_penalty,
+                    options.sampling_dtype,
+                    bool(options.slot_protocol),
+                )
+                text_groups.setdefault(gkey, []).append((pos, row, state, options))
+            else:
+                fallback_entries.append((pos, row))
+
+        if decision_entries:
+            dec_rows = [row for _, row, _ in decision_entries]
+            dec_opts = [opt for _, _, opt in decision_entries]
+            dec_tokens = sampler.sample_decision_batch(logits, dec_rows, dec_opts)
+            for (pos, row, _), tok in zip(decision_entries, dec_tokens, strict=True):
+                if tok is None:
+                    fallback_entries.append((pos, row))
+                else:
+                    results[pos] = tok
+
+        for entries in text_groups.values():
+            first_opt = entries[0][3]
+            if first_opt.slot_protocol:
+                if slot_ids_cache is None:
+                    slot_ids_cache = astuple(self._duplex_data_plane_helper().slot_ids)
+                slots = slot_ids_cache
+            else:
+                slots = ()
+            grp_rows = [row for _, row, _, _ in entries]
+            grp_hists = [st.generated_tokens for _, _, st, _ in entries]
+            grp_gens = [metadata.generators.get(row) for _, row, _, _ in entries]
+            grp_tokens = sampler.sample_text_batch(logits, grp_rows, first_opt, grp_hists, slots, grp_gens)
+            for (pos, row, st, opt), tok in zip(entries, grp_tokens, strict=True):
+                if tok is None:
+                    fallback_entries.append((pos, row))
+                else:
+                    history = st.generated_tokens
+                    if getattr(st, "spoken_history", None) is not None:
+                        history = SpokenHistory.for_session(st, logits)
+                    self._record_spoken_token(history, opt, tok)
+                    results[pos] = tok
+
+        for pos, row in fallback_entries:
+            results[pos] = self._sample_unit(logits[row], metadata, row)
+
+        return [int(tok) for tok in results]
 
     def _sample_unit(self, logits, metadata, row: int) -> int:
         try:
@@ -424,19 +531,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
         generated = metadata.output_token_ids[row]
         generator = metadata.generators.get(row)
         if not generated:
-            payload = self._minicpmo45_duplex_payload_for_row(row) or {}
-            if payload.get("force_listen"):
-                return sampler.listen
-            if not state.current_turn_ended:
-                return sampler.speak
-            if (
-                payload.get("is_speech") is False
-                and not state.tools_enabled
-                and not options.allow_proactive_speech
-                and not state.pending_speech_context
-                and not payload.get("open_assistant_turn")
-            ):
-                return sampler.listen
+            fixed = self._fixed_unit_boundary_token(row, state, options)
+            if fixed is not None:
+                return fixed
             if not hasattr(state, "decision_history"):
                 state.decision_history = []
             return sampler.decision(logits, options, state.decision_history, generator)
@@ -458,8 +555,5 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
             history = SpokenHistory.for_session(state, logits)
             slots = astuple(self._duplex_data_plane_helper().slot_ids) if options.slot_protocol else ()
             token = sampler.text(logits, options, history, slots, generator, self._sampling_graphs)
-        if token not in sampler.controls and options.repetition_window_size:
-            history.append(token)
-            if isinstance(history, list):
-                del history[: -options.repetition_window_size]
+        self._record_spoken_token(history, options, token)
         return token

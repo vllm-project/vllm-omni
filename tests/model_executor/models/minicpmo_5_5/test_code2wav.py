@@ -239,6 +239,22 @@ def test_shared_prompt_setup_is_private_and_evicted():
     assert backend._setup is None
 
 
+@pytest.mark.parametrize(
+    ("enabled", "tight_memory", "expected"), [(True, False, True), (True, True, False), (False, False, False)]
+)
+def test_batched_turn_secondary_padded_flow(monkeypatch, enabled, tight_memory, expected):
+    from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
+
+    monkeypatch.setenv("VLLM_OMNI_REPLICA_ID", "1")
+    extra = {
+        "code2wav_encoder_padded_flow_continuations": enabled,
+        "secondary_vocoder_tight_memory": tight_memory,
+    }
+    config = SimpleNamespace(model="/fake/model", session_mode="turn", stage_connector_config={"extra": extra})
+    model = MiniCPMO55Code2Wav(vllm_config=SimpleNamespace(model_config=config))
+    assert model._chunk_encoder_graph_config["padded_flow_continuations"] is expected
+
+
 def test_batched_turn_stage_uses_original_hift(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
     from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
@@ -265,9 +281,16 @@ def test_batched_turn_stage_uses_original_hift(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "variable,block,silence_prefix", [(False, 25, True), (True, 25, True), (False, 13, True), (False, 13, False)]
+    "variable,block,silence_prefix",
+    [(False, 25, True), (True, 25, True), (False, 13, True), (False, 13, False), (True, 13, True)],
 )
-def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block, silence_prefix):
+@pytest.mark.parametrize(("is_npu", "reps"), [(True, 1), (False, 3)])
+def test_causal_warmup_covers_partial_chunks_and_discards_prompt(
+    monkeypatch, variable, block, silence_prefix, is_npu, reps
+):
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: is_npu))
     turns: list[list[tuple[int, bool]]] = []
 
     class Decoder(_Decoder):
@@ -284,13 +307,19 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block
     backend.silence_prefix = silence_prefix
     backend._stream_block_frames = block
     backend._warmup("ref", variable_chunks=variable)
+    split_count = reps * (25 if variable else 1)
+    primary_variable = variable and not (is_npu and block == 13)
+    primary_count = reps * (25 if primary_variable else 1)
+    assert len(turns) == primary_count + (split_count if block == 13 else 0)
     if block == 13:
         expected_first = 16 if silence_prefix else 13
-        assert turns[3:] == [[(expected_first, False), (15, False)]] * 3
-        turns = turns[:3]
+        for i, turn in enumerate(turns[primary_count:]):
+            assert turn[:2] == [(expected_first, False), (15, False)]
+            assert turn[2:] == ([(28, False), (28, False), (3 + i // reps, True)] if variable else [])
+        turns = turns[:primary_count]
     assert backend.decoder.cache == {} and backend._setup is None
-    assert {t[0][0] for t in turns} == (set(range(10, 29)) if variable else {28})
-    assert {t[-1][0] for t in turns} == (set(range(3, 28)) if variable else {3})
+    assert {t[0][0] for t in turns} == (set(range(10, 29)) if primary_variable else {28})
+    assert {t[-1][0] for t in turns} == (set(range(3, 28)) if primary_variable else {3})
     for turn in turns:
         assert turn[1:-1] == [(28, False)] * 3
         assert not turn[0][1] and turn[-1][1]

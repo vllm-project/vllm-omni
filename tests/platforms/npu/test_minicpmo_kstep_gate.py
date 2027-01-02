@@ -54,6 +54,8 @@ def _run(ns, input_batch, model_inputs, run_model=None):
         (2, True, True, True, "fused"),
         (8, True, True, True, "fused"),
         (1, True, True, True, "single"),
+        (1, True, True, False, "single"),
+        (1, True, False, True, "per-frame"),
         (9, True, True, True, "per-frame"),
         (4, False, True, True, "per-frame"),
         (4, True, False, True, "per-frame"),
@@ -64,7 +66,7 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
 ):
     monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
     if a5:
-        expected = "per-frame"
+        expected = "fused" if (static_graph and fused_batch_decode is not False) else "per-frame"
     descriptor = BatchDescriptor(num_tokens=rows * 16, num_reqs=rows)
     graph = Mock(spec=UpdatableGraph, tasks=[] if static_graph else [object()], provider_sizes={})
     spans = [(i * 16, (i + 1) * 16) for i in range(rows)]
@@ -91,22 +93,20 @@ def test_full_graph_dispatches_fused_batch_when_enabled(
     assert runner._run_kstep_frames.call_count == int(expected == "per-frame")
 
 
-@pytest.mark.parametrize("a5", [False, True])
-def test_compact_decode_requires_tnd_pse_shift(monkeypatch, a5):
+def test_compact_decode_requires_tnd_pse_shift(monkeypatch):
     from vllm_omni.platforms.npu.models import minicpmo_talker_batched_decode
     from vllm_omni.worker import talker_multiframe
 
     runner, batch, inputs = _make_runner([(0, 16), (16, 32)], [{}, {}])
     prepare = Mock()
     run = Mock()
-    monkeypatch.setattr(minicpmo_runner, "is_a5", lambda: a5)
     monkeypatch.setattr(minicpmo_talker_batched_decode, "prepare", prepare)
     monkeypatch.setattr(talker_multiframe, "run", run)
 
     replay = Mock()
     _run(runner, batch, inputs, run_model=replay)
-    assert prepare.call_count == int(not a5)
-    assert run.call_args.kwargs["frame_forward"] is (None if a5 else prepare.return_value)
+    assert prepare.call_count == 1
+    assert run.call_args.kwargs["frame_forward"] is prepare.return_value
     assert run.call_args.kwargs["run_model"] is replay
 
 

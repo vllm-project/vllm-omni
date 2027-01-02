@@ -196,9 +196,12 @@ class NPUOmniV2RunnerMixin:
     kv_cache_config: KVCacheConfig
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
+        from vllm_omni.platforms.npu.mamba_compat import apply_fast_gdn_state_index_patch
+
         _default_ascend_decode_graph_flag()
         _install_pcp_partition_stub()
         _install_v2_moe_comm_context()
+        apply_fast_gdn_state_index_patch()
         super().__init__(*args, **kwargs)
 
     def prepare_inputs(
@@ -269,6 +272,150 @@ class NPUOmniV2RunnerMixin:
         """V1 aux-output streams are not used by this runner."""
 
 
+def _install_sliced_prompt_logprobs(worker: Any) -> None:
+    """Compute prompt logits only for rows at or after ``prompt_logprob_start``.
+
+    Upstream ``PromptLogprobsWorker.compute_prompt_logprobs`` evaluates
+    ``logits_fn`` across every scheduled token in the batch before slicing to
+    ``[prompt_logprob_start, end_idx)``. When requests only score a short suffix
+    (e.g. one-pass greedy verbatim verification), gathering only the scored
+    rows avoids ~7-8x redundant LM-head GEMM, TP all-gather, and top-k work.
+    """
+    if worker is None or getattr(worker, "_omni_sliced_prompt_logprobs", False):
+        return
+    if not all(
+        hasattr(worker, attr)
+        for attr in (
+            "uses_prompt_logprobs",
+            "num_prompt_logprobs",
+            "prompt_logprob_start",
+            "in_progress_prompt_logprobs",
+            "logprobs_mode",
+            "compute_prompt_logprobs",
+        )
+    ):
+        return
+    try:
+        from vllm.v1.outputs import LogprobsTensors
+        from vllm.v1.worker.gpu.sample.prompt_logprob import (
+            compute_prompt_logprobs_with_chunking,
+            get_prompt_logprobs_token_ids,
+        )
+    except ImportError:
+        return
+
+    import torch
+
+    original = worker.compute_prompt_logprobs
+
+    def compute_sliced(
+        logits_fn: Callable[[Any], Any],
+        hidden_states: Any,
+        input_batch: Any,
+        all_token_ids: Any,
+        num_computed_tokens: Any,
+        prompt_lens: np.ndarray,
+    ) -> dict[str, Any]:
+        idx_mapping_np = input_batch.idx_mapping_np
+        needs = worker.uses_prompt_logprobs[idx_mapping_np]
+        if not np.any(needs):
+            return {}
+        num_plp = worker.num_prompt_logprobs[idx_mapping_np]
+        plp_start = worker.prompt_logprob_start[idx_mapping_np]
+        batch_prompt_lens = prompt_lens[idx_mapping_np]
+        computed_prefill = input_batch.num_computed_prefill_tokens_np
+        includes_prompt = computed_prefill < batch_prompt_lens
+        resumed_after_prompt = batch_prompt_lens < input_batch.prefill_len_np
+        needs = needs & includes_prompt & ~resumed_after_prompt
+        if not np.any(needs):
+            return {}
+
+        pos_after_step = computed_prefill + input_batch.num_scheduled_tokens
+        is_prompt_chunked = pos_after_step < batch_prompt_lens
+        query_start_loc_np = input_batch.query_start_loc_np
+
+        spans: list[tuple[str, int, int, bool, int]] = []
+        slices: list[np.ndarray] = []
+        kept_nums: list[int] = []
+        total_kept = 0
+        for i, req_id in enumerate(input_batch.req_ids):
+            if not needs[i]:
+                continue
+            req_chunked = bool(is_prompt_chunked[i])
+            req_num = int(num_plp[i])
+            start_idx = int(query_start_loc_np[i])
+            end_idx = int(query_start_loc_np[i + 1])
+            if not req_chunked:
+                end_idx -= 1
+            start_idx += max(int(plp_start[i]) - int(computed_prefill[i]), 0)
+            count = max(0, end_idx - start_idx)
+            spans.append((req_id, total_kept, total_kept + count, req_chunked, req_num))
+            if count > 0:
+                slices.append(np.arange(start_idx, end_idx, dtype=np.int64))
+                kept_nums.append(req_num)
+                total_kept += count
+
+        has_all_vocab = -1 in kept_nums
+        has_topk = any(n >= 0 for n in kept_nums)
+        if total_kept >= int(input_batch.num_tokens) or (has_all_vocab and has_topk):
+            return original(
+                logits_fn,
+                hidden_states,
+                input_batch,
+                all_token_ids,
+                num_computed_tokens,
+                prompt_lens,
+            )
+
+        prompt_token_ids = prompt_logprobs = prompt_ranks = None
+        if total_kept > 0:
+            max_num = -1 if has_all_vocab else max(kept_nums)
+            plp_token_ids = get_prompt_logprobs_token_ids(
+                input_batch.num_tokens,
+                input_batch.query_start_loc,
+                input_batch.idx_mapping,
+                num_computed_tokens,
+                all_token_ids,
+            )
+            kept = torch.from_numpy(np.concatenate(slices)).to(hidden_states.device)
+            prompt_token_ids, prompt_logprobs, prompt_ranks = compute_prompt_logprobs_with_chunking(
+                plp_token_ids[kept],
+                hidden_states[kept],
+                logits_fn,
+                max_num,
+                worker.logprobs_mode,
+            )
+
+        prompt_logprobs_dict: dict[str, Any] = {}
+        for req_id, lo, hi, req_chunked, req_num in spans:
+            if hi > lo and prompt_token_ids is not None and prompt_logprobs is not None and prompt_ranks is not None:
+                width = prompt_logprobs.shape[1] if req_num == -1 else req_num + 1
+                logprobs: Any = LogprobsTensors(
+                    logprob_token_ids=prompt_token_ids[lo:hi, :width],
+                    logprobs=prompt_logprobs[lo:hi, :width],
+                    selected_token_ranks=prompt_ranks[lo:hi],
+                )
+            else:
+                logprobs = None
+
+            if req_chunked:
+                if logprobs is not None:
+                    worker.in_progress_prompt_logprobs[req_id].append(logprobs)
+                continue
+            in_progress = worker.in_progress_prompt_logprobs.pop(req_id, None)
+            if in_progress:
+                if logprobs is not None:
+                    in_progress.append(logprobs)
+                logprobs = LogprobsTensors.cat(in_progress)
+            if logprobs is None:
+                continue
+            prompt_logprobs_dict[req_id] = logprobs
+        return prompt_logprobs_dict
+
+    worker.compute_prompt_logprobs = compute_sliced
+    worker._omni_sliced_prompt_logprobs = True
+
+
 class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunner):
     """NPU autoregressive models with Ascend attention metadata."""
 
@@ -327,6 +474,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         else:
             super().initialize_kv_cache(kv_cache_config, *args, **kwargs)
         is_profiling = bool(kwargs.get("is_profiling", args[0] if args else False))
+        _install_sliced_prompt_logprobs(getattr(self, "prompt_logprobs_worker", None))
         self._init_omni_prefix_cache(is_profiling=is_profiling)
         if self.omni_prefix_cache is not None:
             logger.info("NPU MRv2 stage-output prefix cache initialized.")

@@ -68,8 +68,94 @@ def test_only_npu_platform_installs_mamba_compat(monkeypatch):
     from vllm_omni.platforms.npu.platform import NPUOmniPlatform
 
     calls = []
-    monkeypatch.setattr(mamba_compat, "_install_ascend_mamba_prefill_end_compat", lambda: calls.append("npu"))
+    monkeypatch.setattr(mamba_compat, "_install_ascend_mamba_prefill_end_compat", lambda: calls.append("prefill_end"))
+    monkeypatch.setattr(mamba_compat, "apply_fast_gdn_state_index_patch", lambda: calls.append("fast_state_io"))
     OmniPlatform.prepare_stage_engine()
     assert calls == []
     NPUOmniPlatform.prepare_stage_engine()
-    assert calls == ["npu"]
+    assert calls == ["prefill_end", "fast_state_io"]
+
+
+def test_fast_gdn_state_index_patch_ignores_missing_vllm_ascend(monkeypatch):
+    from vllm_omni.platforms.npu import mamba_compat
+
+    original_import = builtins.__import__
+
+    def import_module(name, *args, **kwargs):
+        if name.startswith("vllm_ascend"):
+            raise ImportError("no vllm_ascend")
+        return original_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(builtins, "__import__", import_module)
+        assert mamba_compat.apply_fast_gdn_state_index_patch() is False
+
+
+def test_fast_gdn_state_index_patch_installs_idempotently_and_delegates_cpu(monkeypatch):
+    import sys
+    import types
+
+    import torch
+
+    from vllm_omni.platforms.npu import mamba_compat
+
+    called: list[str] = []
+
+    def orig_gather(state, indices, has_init, *, output_dtype=None):
+        called.append("orig_gather")
+        return state.index_select(0, indices)
+
+    def orig_scatter(state, indices, source):
+        called.append("orig_scatter")
+        state.index_copy_(0, indices, source)
+
+    state_index = types.ModuleType("vllm_ascend.ops.triton.mamba.state_index")
+    vars(state_index).update(
+        gather_ssm_states=orig_gather,
+        scatter_ssm_states_=orig_scatter,
+        _validate_gather_inputs=lambda *args, **kwargs: None,
+        _validate_scatter_inputs=lambda *args, **kwargs: None,
+    )
+
+    gdn_mod = types.ModuleType("vllm_ascend.attention.gdn")
+    vars(gdn_mod).update(gather_ssm_states=orig_gather, scatter_ssm_states_=orig_scatter)
+
+    fake_modules = {
+        "vllm_ascend": types.ModuleType("vllm_ascend"),
+        "vllm_ascend.ops": types.ModuleType("vllm_ascend.ops"),
+        "vllm_ascend.ops.triton": types.ModuleType("vllm_ascend.ops.triton"),
+        "vllm_ascend.ops.triton.mamba": types.ModuleType("vllm_ascend.ops.triton.mamba"),
+        "vllm_ascend.ops.triton.mamba.state_index": state_index,
+        "vllm_ascend.attention": types.ModuleType("vllm_ascend.attention"),
+        "vllm_ascend.attention.gdn": gdn_mod,
+    }
+    vars(fake_modules["vllm_ascend.ops.triton.mamba"])["state_index"] = state_index
+    vars(fake_modules["vllm_ascend.attention"])["gdn"] = gdn_mod
+    for name, mod in fake_modules.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    fake_triton_utils = types.SimpleNamespace(
+        HAS_TRITON=True,
+        triton=types.SimpleNamespace(
+            jit=lambda fn: fn, next_power_of_2=lambda n: n, cdiv=lambda a, b: (a + b - 1) // b
+        ),
+        tl=types.SimpleNamespace(int64=int, constexpr=int),
+    )
+    monkeypatch.setitem(sys.modules, "vllm.triton_utils", fake_triton_utils)
+
+    assert mamba_compat.apply_fast_gdn_state_index_patch() is True
+    assert state_index._omni_fast_state_io_installed is True
+    installed_gather = state_index.gather_ssm_states
+    installed_scatter = state_index.scatter_ssm_states_
+    assert gdn_mod.gather_ssm_states is installed_gather
+    assert gdn_mod.scatter_ssm_states_ is installed_scatter
+    assert mamba_compat.apply_fast_gdn_state_index_patch() is True
+    assert state_index.gather_ssm_states is installed_gather
+
+    state = torch.arange(12, dtype=torch.float32).view(3, 4)
+    idx = torch.tensor([2, 0], dtype=torch.long)
+    out = installed_gather(state, idx, torch.tensor([True, True]))
+    assert torch.equal(out, state.index_select(0, idx))
+    installed_scatter(state, torch.tensor([1]), torch.full((1, 4), 9.0))
+    assert torch.equal(state[1], torch.full((4,), 9.0))
+    assert called == ["orig_gather", "orig_scatter"]

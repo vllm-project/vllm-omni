@@ -57,6 +57,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema
 
+from vllm_omni.model_executor.models.common.nucleus_ras_sampling import sample_with_uniform
 from vllm_omni.model_executor.models.mimo_audio.config_mimo_audio import MiMoAudioConfig
 from vllm_omni.model_executor.models.model_local_kv import (
     ModelLocalKVScope,
@@ -112,15 +113,6 @@ class MiMoSampler:
         return torch.argmax(scores, dim=-1)
 
 
-def _sample_with_uniform(scores: torch.Tensor, uniform: torch.Tensor) -> torch.Tensor:
-    """Draw from filtered logits; a negative uniform selects the greedy path."""
-    cdf = scores.softmax(dim=-1).cumsum(dim=-1)
-    # Normalize the last entry to one so rounding cannot select past the vocab.
-    cdf = cdf / cdf[:, -1:]
-    sampled = (cdf <= uniform.unsqueeze(-1)).sum(dim=-1)
-    return torch.where(uniform < 0, scores.argmax(dim=-1), sampled)
-
-
 class MiMoLocalSampler(MiMoSampler):
     """Match the graph sampler without changing global-token sampling."""
 
@@ -137,7 +129,7 @@ class MiMoLocalSampler(MiMoSampler):
             for t in removed_tokens:
                 scores[:, t] = float("-inf")
         if uniform is not None:
-            return _sample_with_uniform(self.process(scores), uniform)
+            return sample_with_uniform(self.process(scores), uniform)
         return super().sample(scores)
 
 
@@ -184,7 +176,7 @@ class MiMoLocalSamplerTensor:
 
         scores = self.process(scores)
         if uniform is not None:
-            return _sample_with_uniform(scores, uniform)
+            return sample_with_uniform(scores, uniform)
         return torch.argmax(scores, dim=-1)
 
 

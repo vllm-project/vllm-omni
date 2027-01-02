@@ -12,6 +12,15 @@ from collections.abc import Sequence
 import torch
 
 
+def sample_with_uniform(scores: torch.Tensor, uniform: torch.Tensor) -> torch.Tensor:
+    """Draw from filtered logits; a negative uniform selects the greedy path."""
+    cdf = scores.float().softmax(dim=-1).cumsum(dim=-1)
+    cdf = cdf / cdf[..., -1:]
+    uniform = uniform.clamp_max(1.0 - torch.finfo(uniform.dtype).eps / 2)
+    sampled = (cdf <= uniform.unsqueeze(-1)).sum(dim=-1).clamp_max(scores.shape[-1] - 1)
+    return torch.where(uniform < 0, scores.argmax(dim=-1), sampled)
+
+
 def multinomial_sample(
     probs: torch.Tensor,
     generator: torch.Generator | None = None,

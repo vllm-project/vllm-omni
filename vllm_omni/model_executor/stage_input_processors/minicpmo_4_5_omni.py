@@ -1317,6 +1317,20 @@ def llm2tts(
         for idx_t in range(search_start, len(full_token_ids)):
             if full_token_ids[idx_t] == tts_bos_id:
                 tts_bos_idx = idx_t + 1
+        if (
+            tts_bos_idx is None
+            and not is_native_duplex_handoff
+            and tts_bos_id is not None
+            and len(llm_output_ids) == 1
+            and llm_output_ids[0] in tts_end_ids
+        ):
+            for idx_t in range(prompt_token_ids_len - 1, -1, -1):
+                tok = prompt_token_ids[idx_t]
+                if tok in tts_end_ids:
+                    break
+                if tok == tts_bos_id:
+                    tts_bos_idx = idx_t + 1
+                    break
         if tts_bos_idx is None and not is_native_duplex_handoff and llm_output_ids:
             # Audio routing is a model-stage concern, not an OpenAI serving
             # default. Plain chat templates do not include <|tts_bos|>; in

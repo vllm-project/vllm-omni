@@ -27,6 +27,7 @@ class ClientRequestState:
         self.first_chunk_submitted: asyncio.Future[None] | None = None
         # Request-scoped idempotency guard for Prometheus failure counters.
         self.failure_recorded = False
+        self.attempt_discarded = False
         self.failure_reason: str | None = None
         # Wall-clock time at which the user's request arrived in the engine
         # entrypoint. Set in async_omni.generate() before the orchestrator

@@ -12,7 +12,10 @@ from vllm.logger import init_logger
 from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from vllm_omni.platforms.npu.attention import static_shape_decode
-from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
+from vllm_omni.platforms.npu.attention.static_shape_backend import (
+    OmniStaticShapeAttentionBackendImpl,
+    new_talker_frame_mask,
+)
 from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
@@ -35,6 +38,8 @@ class CompactGraph:
         rows,
         capacity,
         wide_rows,
+        *,
+        use_wide_projections: bool = True,
     ):
         self.embed = torch.empty_like(embeds[:rows])
         self.positions = torch.empty_like(positions[:rows])
@@ -43,7 +48,7 @@ class CompactGraph:
         self.first_length = torch.empty_like(self.lengths)
         self.blocks = first.block_tables.new_empty((rows, capacity // runner.vllm_config.cache_config.block_size))
         heads = model._tts_config.num_attention_heads
-        self.bias = torch.empty((rows, heads, 1, capacity), dtype=embeds.dtype, device=embeds.device)
+        self.bias = new_talker_frame_mask(embeds, rows, heads, capacity)
         self.lse = torch.empty(1, dtype=embeds.dtype, device=embeds.device)
         static = copy(first)
         static.attn_state = AscendAttentionState.DecodeOnly
@@ -69,9 +74,9 @@ class CompactGraph:
         self.rows = rows
         self.capacity = capacity
         self.desc = BatchDescriptor(num_tokens=rows)
-        self.graph = None
+        self.graph: torch.npu.NPUGraph | None = None
         self.wide_projections: list[tuple[torch.nn.Module, torch.Tensor]] = []
-        if rows > 4:
+        if use_wide_projections and rows > 4:
             if runner.vllm_config.parallel_config.tensor_parallel_size != 1:
                 raise ValueError("Talker hybrid replay needs TP=1")
             layers = tuple(model.tts_model.layers)
@@ -129,7 +134,7 @@ class CompactGraph:
             self.blocks[active_rows:].copy_(self.blocks[:1])
 
     def bind(self, first, embeds, positions, width, frame, active_rows):
-        if self.rows > 8:
+        if self.wide_projections and self.rows > 8:
             torch.add(self.projection_lane_bases, frame, out=self.projection_lanes)
         end = active_rows * width
         self.embed[:active_rows].copy_(embeds[frame:end:width])

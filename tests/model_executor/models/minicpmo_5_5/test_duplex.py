@@ -1038,6 +1038,7 @@ def test_duplex_deployment_shares_graphs_and_speech_settings(
 ):
     from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
 
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     monkeypatch.delenv("VLLM_OMNI_MINICPMO_5_5_SESSION_MODE", raising=False)
     path = get_deploy_config_path(deploy_name)
     deploy = load_deploy_config(path)
@@ -1148,3 +1149,89 @@ def test_preprocess_frames_binds_cuda_device_for_pinned_bytes(monkeypatch):
     monkeypatch.setattr(stage0_mod, "prepare_frame", lambda frame, **kw: {"ok": True})
     assert worker._preprocess_frames([Image.new("RGB", (64, 64))]) == [{"ok": True}]
     assert bound == [torch.device("cuda:1")]
+
+
+def test_sample_decision_batch_matches_single_row_and_flags_nonfinite():
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    logits = torch.tensor(
+        [
+            [2.0, 0.5, 0.0, 0.0],
+            [0.1, 1.5, 0.0, 0.0],
+            [float("nan"), 1.0, 0.0, 0.0],
+            [-1.0, -0.5, 0.0, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    opts = [
+        DuplexOptions(ls_decision_mode="binary", ls_speak_threshold=0.5),
+        DuplexOptions(ls_decision_mode="binary", ls_speak_threshold=0.5),
+        DuplexOptions(ls_decision_mode="binary", ls_speak_threshold=0.5),
+        DuplexOptions(ls_decision_mode="binary", ls_speak_threshold=0.7),
+    ]
+    batched = sampler.sample_decision_batch(logits, [0, 1, 2, 3], opts)
+    assert batched[0] == sampler.decision(logits[0], opts[0], [], None) == sampler.listen
+    assert batched[1] == sampler.decision(logits[1], opts[1], [], None) == sampler.speak
+    assert batched[2] is None
+    assert batched[3] == sampler.decision(logits[3], opts[3], [], None) == sampler.listen
+
+
+@pytest.mark.parametrize(("seed", "expected"), [(0, 2), (1, 5)])
+def test_sample_text_batch_bf16_boundary_is_shift_invariant(seed, expected):
+    sampler = UnitSampler(0, 1, 2, 3, (), frozenset())
+    options = DuplexOptions(temperature=1.0, top_k=3, top_p=1.0, sampling_dtype="model")
+    logits = torch.full((2, 10), -torch.inf, dtype=torch.bfloat16)
+    logits[:, [sampler.chunk_eos, 5]] = 0
+    logits[1] += 256
+    generators = [torch.Generator().manual_seed(seed) for _ in range(2)]
+    assert sampler.sample_text_batch(logits, [0, 1], options, [[], []], (), generators) == [expected, expected]
+    assert torch.equal(generators[0].get_state(), generators[1].get_state())
+
+
+def test_sample_text_batch_respects_chunk_eos_penalties_ties_and_generators():
+    sampler = UnitSampler(
+        listen=0, speak=1, chunk_eos=2, turn_eos=3, forbidden=(4,), controls=frozenset({0, 1, 2, 3, 4})
+    )
+    opts = DuplexOptions(temperature=0.7, top_k=3, top_p=0.9, repetition_penalty=1.2, repetition_window_size=4)
+
+    opts_pen = DuplexOptions(
+        temperature=0.05, top_k=3, top_p=0.9, repetition_penalty=2.0, repetition_window_size=4, length_penalty=2.0
+    )
+    logits = torch.linspace(-20.0, -15.0, 10, dtype=torch.float32).repeat(4, 1)
+    logits[0, sampler.chunk_eos] = 20.0
+    logits[0, 5] = 1.0
+    logits[1, 4] = 100.0
+    logits[1, sampler.turn_eos] = 5.0
+    logits[1, 7] = 5.0
+    logits[1, 6] = 3.5
+    logits[1, 8] = 0.0
+    logits[2, 5:10] = 5.0
+    logits[3, 5] = float("nan")
+
+    gens = [torch.Generator().manual_seed(10 + i) for i in range(4)]
+    out = sampler.sample_text_batch(logits, [0, 1, 2, 3], opts_pen, [[], [7, 8], [5], []], (), gens)
+    assert out[0] == sampler.chunk_eos
+    assert out[1] == 6
+    assert out[2] is None
+    assert out[3] is None
+
+    g_greedy = torch.Generator().manual_seed(7)
+    before_state = g_greedy.get_state().clone()
+    assert sampler.sample_text_batch(
+        logits[:1], [0], DuplexOptions(temperature=0.7, top_k=1, sampling_dtype="float32"), [[]], (), [g_greedy]
+    ) == [None]
+    assert torch.equal(g_greedy.get_state(), before_state)
+
+    bf_logits = torch.linspace(-20.0, -10.0, 10, dtype=torch.bfloat16).unsqueeze(0)
+    bf_logits[0, 6] = 12.0
+    bf_opts = DuplexOptions(temperature=0.5, top_k=3, top_p=0.5, sampling_dtype="model")
+    assert sampler.sample_text_batch(bf_logits, [0], bf_opts, [[]], (), [torch.Generator().manual_seed(1)]) == [6]
+
+    torch.manual_seed(0)
+    row_logits = torch.randn(1, 16, dtype=torch.float32)
+    row_logits[0, sampler.chunk_eos] = -10.0
+    dup_logits = row_logits.repeat(2, 1)
+    g1 = torch.Generator().manual_seed(99)
+    g2 = torch.Generator().manual_seed(99)
+    pair = sampler.sample_text_batch(dup_logits, [0, 1], opts, [[5, 6], [5, 6]], (), [g1, g2])
+    assert pair[0] == pair[1] and pair[0] is not None
+    assert torch.equal(g1.get_state(), g2.get_state())

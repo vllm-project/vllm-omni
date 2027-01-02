@@ -407,7 +407,8 @@ def prewarm(
         for q_len in q_lens:
             get_pse_buffer(max_rows, num_heads, capacity, dtype, device, q_len)
             _get_arange(num_heads, capacity, device, q_len)
-    _get_scalars(dtype, device)
+    if dtype != torch.bool:
+        _get_scalars(dtype, device)
 
 
 def emit_mask_refresh(
@@ -428,8 +429,11 @@ def emit_mask_refresh(
     ``_get_arange`` turns that back into one comparison per row.
     """
     ar = _get_arange(num_heads, capacity, pse.device, q_len)
-    neg, zero = _get_scalars(pse.dtype, pse.device)
     lens = (seq_lens_device - (q_len - 1)).clamp(min=_MIN_SEQ_LEN).to(torch.int32).view(-1, 1, 1, 1)
+    if pse.dtype == torch.bool:
+        torch.ge(ar, lens, out=pse)
+        return
+    neg, zero = _get_scalars(pse.dtype, pse.device)
     torch.where(ar >= lens, neg, zero, out=pse)
 
 

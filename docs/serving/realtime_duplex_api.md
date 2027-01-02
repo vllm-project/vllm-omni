@@ -797,15 +797,19 @@ set `additional_config.tts_silence_prefix` to `false` on that stage.
 
 On Ascend, a deployment with an NPU-capable StepAudio2 decoder can enable
 `additional_config.code2wav_enable_npu_graph` on stage 2 to replay the
-causal Flow model for non-final chunks. This option defaults to `false`.
-When enabled, the decoder also prepares frozen HiFT convolution weights
-and moves the analysis window to the NPU once at setup. HiFT still runs
-in eager mode with its original precision and block size.
+causal Flow model. This option defaults to `false`.
+When enabled, the decoder prepares frozen HiFT convolution weights and
+moves the analysis window to the NPU once at setup. On Ascend A3/910B2,
+graph replay covers non-final Flow chunks while final chunks and HiFT
+stay in eager mode with original precision and block size. On Ascend
+A5/950DT, graph replay also covers final Flow chunks and causal HiFT
+synthesis (with `block_frames=50` and optional FP16 convolutions via
+`additional_config.tts_hift_fp16`).
 `additional_config.code2wav_max_npu_graphs` limits the number of captured
 shapes per worker (default 8). Set it to 0 to disable capture. Each graph
 retains device buffers for the input and history. Unseen shapes beyond the
-limit and final chunks use eager execution. If capture fails, restart the
-worker with graph replay disabled.
+limit use eager execution. If capture fails, restart the worker with
+graph replay disabled.
 
 The standard duplex profile enables FP16 Flow. Set stage 2
 `additional_config.tts_flow_fp16` to `false` for an FP32 comparison.
@@ -814,10 +818,31 @@ speech quality. Compare outputs on your own prompts before deployment.
 
 #### Ascend duplex recipes
 
+On two Ascend 950DT devices, pass the dedicated deployment file
+`--deploy-config vllm_omni/deploy/minicpmo_5_5_950dt.yaml` with
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=duplex` (default) for realtime speech or
+`VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn` for turn-based speech.
+Both use a TP1 Thinker on device 0. Device 1 runs the Talker and two
+Code2Wav workers for duplex or three for turn. The duplex profile admits
+up to 16 sessions.
+
+The first capture for each prefill layout compares the replay output with
+an eager forward. A mismatch disables further replay. The comparison uses
+absolute and relative tolerances of 0.15 and 0.05. Allow time for these
+checks during warm-up when measuring a new batch layout.
+
+For reproducible sampling, keep the request seed and decoding settings
+fixed when comparing batch sizes. The Thinker computes the probability of
+ending a speech chunk before filtering the remaining tokens. It uses the
+same softmax as single-request decoding so that adding a constant to all
+BF16 logits leaves the boundary decision unchanged. A tie at the top-k
+cutoff sends the affected row to the single-request sampler.
+
 Use the [two-card 910B2 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md)
 or the [single-card 950DT recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md)
 for audio-only duplex. Both opt into NPU Flow replay, use ten FP16 Flow
-steps and retain FP32 HiFT. The default deployment stays unchanged.
+steps and retain FP32 HiFT. The default `vllm_omni/deploy/minicpmo_5_5.yaml`
+deployment stays unchanged.
 
 The tests used Python 3.12, PyTorch 2.13.0, torch-npu 2.13.0.post1+dev20261216,
 vLLM 0.36.0 with the [MiniCPM-o 5.5 implementation](https://github.com/vllm-project/vllm/pull/76852)
@@ -859,7 +884,9 @@ For `turn`, install `s3tokenizer==0.3.0`. On CUDA, also make
 `nvidia-cuda-mps-control` available on the executable path.
 On Ascend A3, the NPU settings in the same YAML disable CUDA MPS and
 use an eager TP2 Thinker across devices 0 and 1, with the Talker on
-device 0 and one Code2Wav worker on device 1.
+device 0 and one Code2Wav worker on device 1. On two Ascend 950DT
+devices, pass `--deploy-config vllm_omni/deploy/minicpmo_5_5_950dt.yaml`
+with `VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn`.
 
 ```bash
 VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=turn \

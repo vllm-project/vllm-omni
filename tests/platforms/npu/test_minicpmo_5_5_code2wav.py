@@ -28,10 +28,13 @@ class _Flow:
         return value + n_timesteps, {"history": value, "tail": cache["tail"] + int(last_chunk)}
 
 
-def test_causal_flow_replay_keeps_independent_histories():
+@pytest.mark.parametrize("a5", [False, True])
+def test_causal_flow_replay_keeps_independent_histories(monkeypatch, a5):
     pytest.importorskip("vllm_ascend")
+    from vllm_omni.platforms.npu.models import minicpmo_5_5_code2wav
     from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
 
+    monkeypatch.setattr(minicpmo_5_5_code2wav, "is_a5", lambda device=None: a5)
     hift = torch.nn.Module()
     hift.conv_pre = torch.nn.utils.parametrizations.weight_norm(torch.nn.Conv1d(4, 4, 3)).to("npu")
     hift.stft_window = torch.hann_window(16)
@@ -44,7 +47,7 @@ def test_causal_flow_replay_keeps_independent_histories():
     )
     eager = decoder.flow
     weight = hift.conv_pre.weight.detach().clone()
-    runner = enable_causal_flow_graphs(decoder, 1)
+    runner = enable_causal_flow_graphs(decoder, 2 if a5 else 1)
     prepared = decoder.bounded_vocoder.model
     assert not torch.nn.utils.parametrize.is_parametrized(prepared.conv_pre, "weight")
     torch.testing.assert_close(prepared.conv_pre.weight, weight, rtol=0, atol=0)
@@ -53,12 +56,20 @@ def test_causal_flow_replay_keeps_independent_histories():
     token = torch.ones(4, device=decoder.device)
     initial = {"history": token * 3, "tail": token * 5}
     with torch.inference_mode():
-        decoder.flow.inference_chunk(token, token, initial, last_chunk=True)
-        assert runner.stats == {"captures": 0, "hits": 0, "failed": 0}
-        decoder.flow.inference_chunk(token, token, initial)
+        mel_last, saved_last = decoder.flow.inference_chunk(token, token, initial, last_chunk=True)
+        expected_last = eager.inference_chunk(token, token, initial, last_chunk=True)
+        torch.testing.assert_close((mel_last, saved_last), expected_last)
+        if a5:
+            assert runner.stats == {"captures": 1, "hits": 0, "failed": 0}
+            mel_last2, saved_last2 = decoder.flow.inference_chunk(token * 2, token, initial, last_chunk=True)
+            torch.testing.assert_close(
+                (mel_last2, saved_last2), eager.inference_chunk(token * 2, token, initial, last_chunk=True)
+            )
+            assert runner.stats == {"captures": 1, "hits": 1, "failed": 0}
+        else:
+            assert runner.stats == {"captures": 0, "hits": 0, "failed": 0}
         first, saved = decoder.flow.inference_chunk(token, token * 2, initial)
         second, other = decoder.flow.inference_chunk(token * 7, token, initial)
-        assert runner.stats == {"captures": 1, "hits": 2, "failed": 0}
         torch.testing.assert_close(first, token * 16)
         torch.testing.assert_close(second, token * 21)
         torch.testing.assert_close(saved["history"], token * 6)
@@ -66,12 +77,12 @@ def test_causal_flow_replay_keeps_independent_histories():
         for history, expected_mel in [(saved, 18), (other, 23)]:
             mel, _ = decoder.flow.inference_chunk(token, token, history)
             torch.testing.assert_close(mel, token * expected_mel)
-        assert runner.stats == {"captures": 1, "hits": 4, "failed": 0}
+        assert runner.stats == {"captures": 2 if a5 else 1, "hits": 4 if a5 else 3, "failed": 0}
         for final, steps in [(True, 10), (False, 8)]:
             actual = decoder.flow.inference_chunk(token, token, saved, final, steps)
             expected = eager.inference_chunk(token, token, saved, final, steps)
             torch.testing.assert_close(actual, expected)
-        assert runner.stats["hits"] == 4
+        assert runner.stats["hits"] == (5 if a5 else 3)
 
 
 def test_stage_installs_graphs_with_configured_budget(monkeypatch, tmp_path):
@@ -93,7 +104,7 @@ def test_stage_installs_graphs_with_configured_budget(monkeypatch, tmp_path):
     stage._build_backend()
     stage._build_backend()
     prepare.assert_called_once_with()
-    enable.assert_called_once_with(factory.return_value.decoder, 3)
+    enable.assert_called_once_with(factory.return_value.decoder, 3, hift_fp16=False)
 
 
 def test_causal_flow_zero_budget_preserves_eager_decoder():
