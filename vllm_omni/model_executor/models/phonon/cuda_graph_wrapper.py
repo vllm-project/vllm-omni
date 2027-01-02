@@ -73,14 +73,15 @@ class FlowSampleRunner:
         self.state_buffers = state_buffers
         self.buckets = {}
 
-    def _run(self, hidden, noise, slots):
-        if self.postprocess is None:
+    def _run(self, hidden, noise, slots, postprocess=None):
+        fn = self.postprocess if postprocess is None else postprocess
+        if fn is None:
             return self.model.sample(hidden, noise)
-        return self.postprocess(hidden, noise, slots)
+        return fn(hidden, noise, slots)
 
-    def sample(self, hidden, noise, slots=None):
+    def sample(self, hidden, noise, slots=None, postprocess=None):
         if not self.capture:
-            return self._run(hidden, noise, slots)
+            return self._run(hidden, noise, slots, postprocess=postprocess)
         batch = hidden.shape[0]
         if batch not in self.buckets:
             static_hidden = torch.zeros_like(hidden)
@@ -91,11 +92,11 @@ class FlowSampleRunner:
             stream.wait_stream(torch.cuda.current_stream(hidden.device))
             with torch.cuda.stream(stream):
                 for _ in range(3):
-                    self._run(static_hidden, static_noise, static_slots)
+                    self._run(static_hidden, static_noise, static_slots, postprocess=postprocess)
             torch.cuda.current_stream(hidden.device).wait_stream(stream)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
-                output = self._run(static_hidden, static_noise, static_slots)
+                output = self._run(static_hidden, static_noise, static_slots, postprocess=postprocess)
             for buffer, saved in zip(self.state_buffers, saved_state, strict=True):
                 buffer.copy_(saved)
             self.buckets[batch] = static_hidden, static_noise, static_slots, graph, output

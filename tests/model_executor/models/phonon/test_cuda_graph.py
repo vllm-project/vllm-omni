@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 
+import gc
+import weakref
+
 import pytest
 import torch
 
@@ -92,6 +95,58 @@ def test_flow_postprocess_graph_restores_capture_state_and_reuses_slots():
                 assert snapshot is not None and snapshot.item()
                 assert not actual[0].item()
         assert snapshot is not None and snapshot.item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_dropped_phonon_state_frees_real_flow_cudagraph_without_gc():
+    from types import SimpleNamespace
+
+    from vllm_omni.model_executor.models.phonon.model_state import PhononModelState
+
+    class TestFlow(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_linear = torch.nn.Linear(4, 8, bias=False)
+            self.register_buffer("emb_std", torch.arange(1, 5, dtype=torch.float32))
+            self.register_buffer("emb_mean", torch.ones(4))
+
+        def sample(self, hidden, noise):
+            return hidden[:, :4] + noise, hidden[:, -1:]
+
+    model = SimpleNamespace(flow_lm=TestFlow().cuda(), phonon_config={"eos_threshold": 0.5})
+    owner = PhononModelState.__new__(PhononModelState)
+    owner.model = model
+    owner.condition = torch.randn(8, device="cuda")
+    owner.remaining_tail = torch.tensor([7, -1], device="cuda")
+    owner.tail_frames = torch.tensor([3, 1], device="cuda")
+    owner.active = torch.ones(2, dtype=torch.bool, device="cuda")
+    owner.next_embeddings = torch.zeros(2, 8, device="cuda")
+    owner.flow = FlowSampleRunner(
+        model.flow_lm,
+        state_buffers=(owner.remaining_tail, owner.active, owner.next_embeddings),
+    )
+
+    with torch.inference_mode():
+        owner.flow.sample(
+            torch.ones(1, 8, device="cuda"),
+            torch.randn(1, 4, device="cuda"),
+            torch.tensor([1], device="cuda"),
+            owner._flow_postprocess,
+        )
+
+    dropped = weakref.ref(owner)
+    graph = weakref.ref(owner.flow.buckets[1][3])
+    assert graph() is not None
+
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del owner
+        assert dropped() is None
+        assert graph() is None
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
