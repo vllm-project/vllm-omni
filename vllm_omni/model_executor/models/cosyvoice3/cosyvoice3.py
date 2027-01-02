@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections import OrderedDict
+import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
 from math import gcd
 from threading import Lock
 from types import MethodType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import onnxruntime
@@ -73,6 +73,10 @@ from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
 from vllm_omni.transformers_utils.repo_utils import hf_api
 from vllm_omni.utils.speaker_cache import SpeakerEmbeddingCache, get_speaker_cache
 
+if TYPE_CHECKING:
+    from vllm_omni.model_executor.models.cosyvoice3.stage0_reference import ReferenceEncoder
+
+
 logger = init_logger(__name__)
 
 # vLLM stacks these Qwen2 projections; the checkpoint carries one tensor per shard.
@@ -106,8 +110,7 @@ def _validate_speech_token_ids(input_ids: torch.Tensor, num_speech_tokens: int) 
 
 
 # Process-wide cache of per-model mm-processor runtime components (tokenizer,
-# feat_extractor, campplus session/engine). The mm processor is re-created per
-# request (mm_processor_cache_gb: 0), so this avoids rebuilding them every time.
+# feat_extractor, campplus session/engine). Share across processor instances.
 _RUNTIME_COMPONENTS_CACHE: dict[str, dict] = {}
 
 # Processor instances share the cache, so coordinate cold work by cache identity
@@ -153,7 +156,10 @@ def _normalize_request_conditioning(payload: dict) -> dict:
 def _cosyvoice3_trt_enabled() -> bool:
     """COSYVOICE3_TRT env toggle (default on) for the optional TensorRT paths.
 
-    Gates both the talker speaker-embedding (campplus) engine and the code2wav
+    Batched PyTorch CAMPPlus on Stage 0 was faster than per-clip TRT on
+    RTX 4090 with 32 short Seed-TTS references. This switch only controls
+    CAMPPlus when using frontend extraction (including fallback clips).
+    Gates both the frontend speaker-embedding (campplus) engine and the code2wav
     flow-decoder estimator engine. Env-var toggle (cf. mimo_audio's
     ``MIMO_AUDIO_TOKENIZER_CUDA_GRAPH``) because these run outside the stage
     worker, so deploy-yaml ``hf_overrides`` / per-stage ``env`` do not reach
@@ -173,6 +179,36 @@ def _campplus_onnx_providers() -> list[str]:
     if "MUSAExecutionProvider" in onnxruntime.get_available_providers():
         return ["MUSAExecutionProvider", "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
+
+
+def _stage0_enabled(config, model_config) -> bool:
+    return (
+        getattr(config, "cosyvoice3_stage0_reference", True) is True
+        and config.sample_rate == config.target_sr == 24000
+        and getattr(model_config, "use_v2_model_runner", True)
+        and not getattr(model_config, "enforce_eager", False)
+        and current_omni_platform.is_cuda()
+    )
+
+
+def can_batch_reference(config, model_config, waveform, rate) -> bool:
+    # Each S3 log-mel frame spans 240 source samples. Longer clips use the original
+    # segmentation logic. Short clips need enough samples for fbank and reflection.
+    return (
+        _stage0_enabled(config, model_config)
+        and rate == 24000
+        and waveform.ndim == 1
+        and 960 < len(waveform) <= 1024 * 240
+    )
+
+
+@lru_cache(maxsize=4)
+def _reference_tokenizer(model_dir, path, skip_special_tokens, version):
+    if not os.path.isdir(model_dir):
+        model_dir = hf_api().snapshot_download(model_dir)
+    return get_qwen_tokenizer(
+        token_path=os.path.join(model_dir, path), skip_special_tokens=skip_special_tokens, version=version
+    )
 
 
 def _audio_conditioning(proc, audio, model_dir: str, config, mm_kwargs: Mapping[str, object]) -> dict:
@@ -262,7 +298,12 @@ def _audio_conditioning(proc, audio, model_dir: str, config, mm_kwargs: Mapping[
 
 
 _PROMPT_SCRATCH_TOKENS = 1 << 20
-_MRV2_CONDITIONING_ENTRIES = 4096
+
+
+def _release_conditioning(cache: dict, key: int, entry: tuple) -> None:
+    # A later encoding may already have reused the same storage address.
+    if cache.get(key) is entry:
+        del cache[key]
 
 
 def _generated_only_penalty_writes(state) -> None:
@@ -503,12 +544,25 @@ class CosyVoice3MultiModalProcessingInfo(BaseProcessingInfo):
 
 
 class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModalProcessingInfo]):
+    def _get_mm_hashes(self, inputs: ProcessorInputs):
+        # Only audio features and their placeholder ranges are cached. Both
+        # texts are tokenized per request in apply(), including on cache hits.
+        kwargs = dict(inputs.hf_processor_mm_kwargs)
+        kwargs.pop("prompt_text", None)
+        kwargs.pop(self._OMNI_PROMPT_TEXT_KEY, None)
+        return super()._get_mm_hashes(replace(inputs, hf_processor_mm_kwargs=kwargs))
+
     def apply(self, inputs: ProcessorInputs, timing_ctx):
         tokenizer = self.info.get_tokenizer()
         prompt_text = tokenizer.decode(inputs.prompt, skip_special_tokens=False)
         config = self.info.ctx.get_hf_config()
         model_dir = self.info.ctx.model_config.model
-        self._ensure_cached_runtime_components(model_dir, config)
+        if _stage0_enabled(config, self.info.ctx.model_config):
+            self.tokenizer = _reference_tokenizer(
+                model_dir, config.qwen_pretrain_path, config.skip_special_tokens, config.version
+            )
+        else:
+            self._ensure_cached_runtime_components(model_dir, config)
 
         text_token, text_token_len = extract_text_token(
             prompt_text,
@@ -546,9 +600,7 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         if cached_model_dir == model_dir:
             return
 
-        # The mm processor is re-created per request (deploy config sets
-        # ``mm_processor_cache_gb: 0``), so the instance-level guard above never
-        # hits across requests. Without a process-wide cache, every request
+        # Without a process-wide cache, each new processor instance
         # would re-run ``snapshot_download``, rebuild the Qwen tokenizer and
         # create a fresh ONNX campplus session — ~hundreds of ms of pure
         # overhead on the TTFP critical path. Build the heavy components once
@@ -703,57 +755,26 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         mm_kwargs: Mapping[str, object],
         tok_kwargs: Mapping[str, object],
     ) -> BatchFeature:
-        """
-        apply-> cached_apply_hf_processor -> apply_hf_processor_mm ->
-        _call_hf_processor.
-        _call_hf_processor takes input prompt and mm_data and returns
-        token ids and tensors
-        """
+        """Return audio fields only. apply() already built the full text prompt."""
+        audio = mm_data.get("audio")
+        audios = mm_data.get("audios")
+        if audio is None and audios is None:
+            # All audio items may already be cached.
+            return BatchFeature({})
+
         config = self.info.ctx.get_hf_config()
+        if audio is None:
+            audio = audios[0], config.target_sr
+
+        if not mm_kwargs.get("voice_name") and can_batch_reference(config, self.info.ctx.model_config, *audio):
+            wave = torch.tensor(audio[0], dtype=torch.float32)
+            return BatchFeature({"reference_waveform": wave.unsqueeze(0)})
+
         model_dir = self.info.ctx.model_config.model
         self._ensure_cached_runtime_components(model_dir, config)
-
-        audio = mm_data.get("audio", None)
-
-        if audio is None:
-            audio = mm_data.get("audios")
-            if audio is not None:
-                audio = audio[0], config.target_sr
-
-        text_token, text_token_len = extract_text_token(prompt, self.tokenizer, config.allowed_special)
-        if audio is None:
-            # Text-only path for profiling/cache
-            return BatchFeature({"input_ids": text_token, "input_len": [text_token_len]})
-
-        prompt_text = mm_kwargs.get("prompt_text")
-
-        if not isinstance(prompt_text, str):
-            raise ValueError(f"prompt text is None : {prompt_text}")
-
-        prompt_text_token, prompt_text_token_len = extract_text_token(
-            prompt_text, self.tokenizer, config.allowed_special
-        )
-
-        input_ids, input_len = concat_text_with_prompt_ids(
-            text_token,
-            text_token_len,
-            prompt_text_token,
-            prompt_text_token_len,
-        )
-        logger.debug(
-            "cosyvoice _call_hf_processor: prompt_text_token=%s text_token=%s input_ids=%s "
-            "prompt_text_len=%s text_len=%s input_len=%s",
-            prompt_text_token.tolist(),
-            text_token.tolist(),
-            input_ids.tolist(),
-            int(prompt_text_token_len),
-            int(text_token_len),
-            int(input_len),
-        )
         conditioning = _audio_conditioning(self, audio, model_dir, config, mm_kwargs)
         return BatchFeature(
             {
-                "input_ids": input_ids,
                 "speech_feat": conditioning["speech_feat"],
                 "speech_token": conditioning["speech_token"],
                 "speech_token_len": [conditioning["speech_token_len"]],
@@ -766,10 +787,13 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
+        if "reference_waveform" in hf_inputs:
+            return {"reference_waveform": MultiModalFieldConfig.batched("audio", keep_on_cpu=True)}
+
         return {
             "speech_feat": MultiModalFieldConfig.batched("audio"),
             "speech_token": MultiModalFieldConfig.batched("audio"),
-            "speech_token_len": MultiModalFieldConfig.batched("audio"),
+            "speech_token_len": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
             "embedding": MultiModalFieldConfig.batched("audio"),
         }
 
@@ -784,7 +808,12 @@ class CosyVoice3MultiModalProcessor(OmniMultiModalProcessor[CosyVoice3MultiModal
             # sos + task + audio token ... ideally this needs to be split into
             # two start and end but somehow I couldn't pass two of these
             # wutg target .start() and .end()
-            token_len = out_mm_kwargs["audio"][0]["speech_token_len"].data[0].item()
+            audio = out_mm_kwargs["audio"][item_idx]
+            if "reference_waveform" in audio:
+                # Flow uses two 480-sample mel frames per speech token.
+                token_len = audio["reference_waveform"].data.numel() // 960
+            else:
+                token_len = audio["speech_token_len"].data[0].item()
             return [1] * (1 + 1 + token_len)
 
         return [
@@ -907,6 +936,12 @@ class CosyVoice3Model(
         self.model_dir = model_dir
         self.model = None
         if self.model_stage == "cosyvoice3_talker":
+            self._stage0_reference_enabled = _stage0_enabled(self.config, vllm_config.model_config)
+            self._reference_encoder: ReferenceEncoder | None = None
+            # Encoder entries outlive individual steps. Only prefill rows are
+            # carried from embed_input_ids to make_omni_output for this step.
+            self._encoded_conditioning: dict[int, tuple] = {}
+            self._step_conditioning: list[tuple] = []
             # Code2Wav consumes sampled tokens and prompt conditioning, not
             # hidden states. The processor opts into token-only chunk updates.
             if getattr(vllm_config.model_config, "async_chunk", False):
@@ -946,6 +981,7 @@ class CosyVoice3Model(
             self.enable_update_additional_information = True
 
             self._stream_audio_cache_lock = Lock()
+            self._stream_conditioning_by_req: dict[str, EmbeddingsStruct] = {}
             self._stream_vocoder_cache_by_req: dict[str, dict[str, torch.Tensor]] = {}
         else:
             raise ValueError(f"Model stage not supported {self.model_stage}")
@@ -984,11 +1020,12 @@ class CosyVoice3Model(
         return parent_config.with_hf_config(qwen_hf_config, architectures=["Qwen2Model"])
 
     def on_requests_finished(self, request_ids: set[str]) -> None:
-        """Release per-request vocoder state on completion, cancellation or error."""
+        """Release per-request streaming state on completion, cancellation or error."""
         if hasattr(self, "_stream_vocoder_cache_by_req"):
             with self._stream_audio_cache_lock:
                 for request_id in request_ids:
                     self._stream_vocoder_cache_by_req.pop(request_id, None)
+                    self._stream_conditioning_by_req.pop(request_id, None)
 
     def _stitch_stream_audio(self, req_id: str | None, audio: torch.Tensor, stream_finished: bool) -> torch.Tensor:
         """Pass-through stitching for async_chunk.
@@ -1219,9 +1256,6 @@ class CosyVoice3Model(
         state = getattr(sampler, "penalties_state", None)
         if state is not None:
             state.apply_staged_writes = MethodType(_generated_only_penalty_writes, state)
-        # MRv2 hands make_omni_output no multimodal kwargs; carry each prompt's
-        # conditioning from the encoder call to its batch row instead.
-        self._mrv2_encoded_conditioning = OrderedDict()
         if getattr(self, "_dspark_config", None) is not None:
             if not cosyvoice3_standard_sampling(self.config):
                 from vllm_omni.model_executor.models.cosyvoice3.dspark import (
@@ -1280,37 +1314,74 @@ class CosyVoice3Model(
         else:
             raise RuntimeError(f"compute_logits is only valid for {self.model_stage}.")
 
+    def _build_reference_encoder(self) -> ReferenceEncoder:
+        from .stage0_reference import ReferenceEncoder
+
+        # The worker owns this instance. Do not populate the frontend's
+        # process-wide S3 cache: releasing the profiling encoder must also
+        # release its model weights, not just the graph pools.
+        model, _, _ = CosyVoice3MultiModalProcessor._load_s3_model()
+        path = os.path.join(self.model_dir, self.config.campplus_onxx_path)
+        return ReferenceEncoder(model, path, max_num_seqs=self._max_num_seqs)
+
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self) -> None:
+        """Account for the reference encoder during KV sizing and warmup."""
+        if self.model_stage != "cosyvoice3_talker" or not self._stage0_reference_enabled:
+            return
+        if self._reference_encoder is not None:
+            return
+        try:
+            self._reference_encoder = self._build_reference_encoder()
+        except Exception as exc:
+            # The frontend has already selected the raw-waveform input
+            # contract. Silently falling back here would not produce the
+            # frontend conditioning fields. Fail startup before accepting
+            # requests; the existing config opt-out restores that path.
+            raise RuntimeError(
+                "CosyVoice3 Stage 0 reference encoder startup failed. "
+                "Set hf_overrides.cosyvoice3_stage0_reference=false to use frontend extraction."
+            ) from exc
+
+    def release_auxiliary_graphs(self) -> None:
+        """Drop the temporary profiling encoder before final KV allocation."""
+        if self.model_stage == "cosyvoice3_talker":
+            self._reference_encoder = None
+
+    def _encode_references(self, waves):
+        encoder = self._reference_encoder
+        if encoder is None:
+            raise RuntimeError("CosyVoice3 Stage 0 reference encoder was not initialized at startup")
+        return encoder.run([wave.reshape(-1) for wave in waves])
+
     def embed_multimodal(self, **kwargs: object):
         if self.model_stage == "cosyvoice3_talker":
-            speech_token = kwargs["speech_token"]
-            # vLLM's _execute_mm_encoder batches ALL multimodal items scheduled
-            # in one engine step into a single call, expecting one embedding
-            # tensor per item back. When >=2 requests prefill in the same step
-            # (likely once mm preprocessing is fast, e.g. TensorRT speaker
-            # embedding), speech_token arrives as a list of per-item tensors
-            # (variable length), so embed it per item and return a list of
-            # [T_i, emb] tensors. The single-item path keeps returning a
-            # [1, T, emb] tensor (the caller's extend() iterates dim 0).
+            # vLLM groups consecutive items with the same fields before encoding.
+            if "reference_waveform" in kwargs:
+                speech_token, speech_feat, speaker = self._encode_references(kwargs["reference_waveform"])
+            else:
+                speech_token = kwargs["speech_token"]
+                speech_feat = kwargs.get("speech_feat")
+                speaker = kwargs.get("embedding")
+
             if isinstance(speech_token, (list, tuple)):
                 emb_dim = self.model.speech_embedding.weight.shape[1]
                 embeddings = [self.model.speech_embedding(t).reshape(-1, emb_dim) for t in speech_token]
             else:
                 embeddings = self.model.speech_embedding(speech_token)
-            encoded = getattr(self, "_mrv2_encoded_conditioning", None)
-            if encoded is not None:
-                conditioning = self._split_prompt_conditioning(
-                    speech_token, kwargs.get("speech_feat"), kwargs.get("embedding"), kwargs.get("speech_token_len")
-                )
-                for item, embedding in enumerate(embeddings):
-                    # The encoder cache hands this item's tensor back (whole) to
-                    # embed_input_ids, where its storage identifies the prompt.
-                    # Identical references share one cached tensor, so entries
-                    # stay until a newer encoding reuses the storage.
-                    key = embedding.data_ptr()
-                    encoded[key] = tuple(None if values is None else values[item] for values in conditioning)
-                    encoded.move_to_end(key)
-                while len(encoded) > _MRV2_CONDITIONING_ENTRIES:
-                    encoded.popitem(last=False)
+            encoded = self._encoded_conditioning
+            conditioning = self._split_prompt_conditioning(
+                speech_token, speech_feat, speaker, kwargs.get("speech_token_len")
+            )
+            # Iterating a batched tensor twice creates distinct Python views.
+            # Return the exact objects whose lifetime we track in the encoder cache.
+            if isinstance(embeddings, torch.Tensor):
+                embeddings = list(embeddings)
+            for item, embedding in enumerate(embeddings):
+                key = embedding.data_ptr()
+                entry = tuple(None if values is None else values[item] for values in conditioning)
+                encoded[key] = entry
+                weakref.finalize(embedding, _release_conditioning, encoded, key, entry)
             return embeddings
         else:
             raise RuntimeError(f"embed_multimodal is only valid for {self.model_stage}.")
@@ -1386,9 +1457,9 @@ class CosyVoice3Model(
                 i for i, (start, end) in enumerate(zip(boundaries, boundaries[1:])) if any(mm_mask[start:end])
             ]
             self._conditioning_request_count = len(boundaries) - 1
-            self._mrv2_step_conditioning = []
 
-            text_embeds = self.model.llm.model.embed_tokens(input_ids)
+            text_slots = []
+            text_ids = []
             sos = self.model.speech_embedding.weight[self.model.sos].reshape(1, -1)
             task_id = self.model.speech_embedding.weight[self.model.task_id].reshape(1, -1)
             segments = []
@@ -1407,22 +1478,30 @@ class CosyVoice3Model(
                     raise ValueError("CosyVoice3 prefill is missing its speech embedding")
                 speech = multimodal_embeddings[mm_index]
                 mm_index += 1
-                encoded = getattr(self, "_mrv2_encoded_conditioning", None)
-                if encoded is not None:
-                    key = speech.data_ptr()
-                    conditioning = encoded.get(key)
-                    if conditioning is None:
-                        raise ValueError("CosyVoice3 MRv2 prefill lost its prompt conditioning")
-                    encoded.move_to_end(key)
-                    self._mrv2_step_conditioning.append(conditioning)
                 prefix_len = 2 + speech.shape[0]
                 # The processor marks SOS, TASK_ID and all speech placeholders.
                 # Rearrangement needs the complete prompt block in this call.
                 if request_mask != [True] * prefix_len + [False] * (end - start - prefix_len):
                     raise ValueError("CosyVoice3 requires a complete prefill block within each request boundary")
-                segments.extend((sos, text_embeds[start + prefix_len : end], task_id, speech))
+                conditioning = self._encoded_conditioning.get(speech.data_ptr())
+                if conditioning is None:
+                    raise ValueError("CosyVoice3 prefill lost its prompt conditioning")
+                self._step_conditioning.append(conditioning)
+                segments.append(sos)
+                if start + prefix_len < end:
+                    text_slots.append(len(segments))
+                    text_ids.append(input_ids[start + prefix_len : end])
+                    segments.append(None)  # Filled by the single batched text lookup below.
+                segments.extend((task_id, speech))
             if mm_index != len(multimodal_embeddings):
                 raise ValueError("CosyVoice3 speech embeddings must match prefill requests one to one")
+            # Pack only text IDs, skipping speech placeholders and interleaved decode rows.
+            if text_ids:
+                packed = text_ids[0] if len(text_ids) == 1 else torch.cat(text_ids)
+                text_embeds = self.model.llm.model.embed_tokens(packed)
+                lengths = [ids.numel() for ids in text_ids]
+                for slot, embeds in zip(text_slots, text_embeds.split(lengths), strict=True):
+                    segments[slot] = embeds
             return torch.cat(segments, dim=0)
         elif self.model_stage == "cosyvoice3_code2wav":
             assert input_ids.dim() == 1
@@ -1584,9 +1663,10 @@ class CosyVoice3Model(
         """
         multimodal_outputs = {}
 
-        step_conditioning = getattr(self, "_mrv2_step_conditioning", None)
+        step_conditioning = None
+        if self.model_stage == "cosyvoice3_talker" and self._step_conditioning:
+            step_conditioning, self._step_conditioning = self._step_conditioning, []
         if "speech_token" not in kwargs and step_conditioning:
-            self._mrv2_step_conditioning = None
             speech_token, speech_feat, embedding, speech_token_len = (
                 list(values) for values in zip(*step_conditioning)
             )
@@ -1702,6 +1782,22 @@ class CosyVoice3Model(
                 stream_finished = (
                     bool(meta.stream_finished.item()) if (meta and meta.stream_finished is not None) else False
                 )
+                # Runner slots can be recycled between chunks. Use the runner's
+                # request ID so cancellation via on_requests_finished matches.
+                if req_id is not None and meta.left_context_size is not None:
+                    cache_key = raw.get("req_id") or req_id
+                    with self._stream_audio_cache_lock:
+                        cache = self._stream_conditioning_by_req
+                        if meta.left_context_size == 0:
+                            cache.pop(cache_key, None)
+                            if not stream_finished and embed is not None:
+                                cache[cache_key] = embed
+                        elif embed is None:
+                            embed = cache.get(cache_key)
+                            if embed is None:
+                                raise RuntimeError(f"CosyVoice3 missing first chunk conditioning for {cache_key}")
+                        if stream_finished:
+                            cache.pop(cache_key, None)
                 speech_token = embed.speech_token if embed else None
                 speech_feat = embed.speech_feat if embed else None
                 embedding = embed.embedding if embed else None

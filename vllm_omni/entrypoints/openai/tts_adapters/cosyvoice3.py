@@ -55,7 +55,10 @@ class CosyVoice3Adapter(ARTTSAdapter):
         """
         from vllm.multimodal.parse import MultiModalDataParser
 
-        from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import prefetch_reference_conditioning
+        from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import (
+            can_batch_reference,
+            prefetch_reference_conditioning,
+        )
 
         server = self.ctx.server
         hf_cfg = server.model_config.hf_config
@@ -72,7 +75,8 @@ class CosyVoice3Adapter(ARTTSAdapter):
 
         def prepare() -> np.ndarray:
             audio = resampler.resample(wav, orig_sr=sr)
-            prefetch_reference_conditioning(model_dir, hf_cfg, (audio, target_sr))
+            if not can_batch_reference(hf_cfg, server.model_config, audio, target_sr):
+                prefetch_reference_conditioning(model_dir, hf_cfg, (audio, target_sr))
             return audio
 
         audio = await asyncio.get_running_loop().run_in_executor(self._reference_executor, prepare)

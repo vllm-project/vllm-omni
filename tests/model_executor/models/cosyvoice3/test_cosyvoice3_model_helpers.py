@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+import gc
 from threading import Lock
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -108,12 +108,15 @@ def _make_code2wav_model(
     model._stream_audio_cache_by_req = {}
     model._stream_audio_cache_lock = Lock()
     model._stream_vocoder_cache_by_req = {}
+    model._stream_conditioning_by_req = {}
     return model
 
 
 def _make_talker_model() -> CosyVoice3Model:
     model = object.__new__(CosyVoice3Model)
     nn.Module.__init__(model)
+    model._encoded_conditioning = {}
+    model._step_conditioning = []
     model._pending_rejection_rng = None
     model._sampled_token_feedback = None
     model.model_stage = "cosyvoice3_talker"
@@ -433,6 +436,8 @@ def test_forward_clears_streaming_cache_on_terminal_chunk():
     )
     assert "rid-stream" in model._stream_vocoder_cache_by_req
 
+    runtime_info[0].pop("embed")
+    runtime_info[0]["meta"]["left_context_size"] = 2
     runtime_info[0]["meta"]["stream_finished"] = torch.tensor(True)
     out = model.forward(
         input_ids=torch.tensor([0, 1, 2], dtype=torch.long),
@@ -760,7 +765,13 @@ def test_mixed_ras_applies_processors_before_greedy_and_random_selection():
 
 @pytest.mark.parametrize(
     "order",
-    [("decode", "short", "decode", "long"), ("short", "decode", "long", "decode"), ("long", "short", "decode")],
+    [
+        ("short",),
+        ("short", "long"),
+        ("decode", "short", "decode", "long"),
+        ("short", "decode", "long", "decode"),
+        ("long", "short", "decode"),
+    ],
 )
 def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     model = _make_talker_model()
@@ -769,18 +780,19 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
+    short, long = model.embed_multimodal(speech_token=[torch.tensor([2, 3]), torch.tensor([4, 5, 6])])
     requests = {
         "decode": (torch.tensor([7]), torch.tensor([False]), None, speech.weight[7:8]),
         "short": (
             torch.tensor([1, 1, 1, 1, 21]),
             torch.tensor([True] * 4 + [False]),
-            speech.weight[2:4],
+            short,
             torch.cat((speech.weight[0:1], text.weight[21:22], speech.weight[1:2], speech.weight[2:4])),
         ),
         "long": (
             torch.tensor([1, 1, 1, 1, 1, 30, 31]),
             torch.tensor([True] * 5 + [False] * 2),
-            speech.weight[4:7],
+            long,
             torch.cat((speech.weight[0:1], text.weight[30:32], speech.weight[1:2], speech.weight[4:7])),
         ),
     }
@@ -788,12 +800,17 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
     boundaries = [0]
     for ids, *_ in rows:
         boundaries.append(boundaries[-1] + ids.numel())
+    lookups = []
+    text.register_forward_pre_hook(lambda _, args: lookups.append(args[0]))
     actual = model.embed_input_ids(
         torch.cat([r[0] for r in rows]),
         multimodal_embeddings=[r[2] for r in rows if r[2] is not None],
         is_multimodal=torch.cat([r[1] for r in rows]),
         query_start_loc=boundaries,
     )
+    assert len(lookups) == 1
+    expected_ids = torch.cat([ids[~mask] for ids, mask, audio, _ in rows if audio is not None])
+    torch.testing.assert_close(lookups[0], expected_ids)
     torch.testing.assert_close(actual, torch.cat([r[3] for r in rows]), rtol=0, atol=0)
     conditioning = [torch.full((1, 192), i + 1.0) for i in range(sum(name != "decode" for name in order))]
     aligned = model._align_prompt_conditioning(conditioning)
@@ -809,6 +826,28 @@ def test_embed_input_ids_preserves_interleaved_request_boundaries(order):
         model._align_prompt_conditioning(conditioning[:-1])
 
 
+@torch.inference_mode()
+def test_mrv2_conditioning_follows_encoder_cache_lifetime():
+    model = _make_talker_model()
+    model.model = SimpleNamespace(speech_embedding=nn.Embedding(16, 4))
+    cache = model._encoded_conditioning
+    # Mirror the runner extending its output list from a batched encoder result.
+    outputs = []
+    outputs.extend(model.embed_multimodal(speech_token=torch.tensor([[2, 3], [4, 5]])))
+    first, second = [item.data_ptr() for item in outputs]
+    gc.collect()
+    assert set(cache) == {first, second}
+    del outputs[0]
+    gc.collect()
+    assert set(cache) == {second}
+    # Simulate a new registration at the same address before the old callback.
+    replacement = (None, None, None, None)
+    cache[second] = replacement
+    outputs.clear()
+    gc.collect()
+    assert cache[second] is replacement
+
+
 def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model = _make_talker_model()
     speech = nn.Embedding.from_pretrained(torch.arange(100 * 4, dtype=torch.float32).reshape(100, 4))
@@ -816,7 +855,6 @@ def test_mrv2_conditioning_follows_encoded_prompts_to_batch_rows():
     model.model = SimpleNamespace(
         speech_embedding=speech, sos=0, task_id=1, llm=SimpleNamespace(model=SimpleNamespace(embed_tokens=text))
     )
-    model._mrv2_encoded_conditioning = OrderedDict()
     tokens = [torch.tensor([2, 3]), torch.tensor([4, 5, 6])]
     feats = [torch.full((4, 2), 1.0), torch.full((6, 2), 2.0)]
     speakers = [torch.full((1, 3), 1.0), torch.full((1, 3), 2.0)]
@@ -1007,6 +1045,7 @@ def test_sampling_mode_preserves_or_merges_control_logits(mode):
 def test_cancelled_stream_releases_only_its_vocoder_state():
     model = SimpleNamespace(
         _stream_audio_cache_lock=Lock(),
+        _stream_conditioning_by_req={},
         _stream_vocoder_cache_by_req={"cancelled": {"mel": torch.ones(2)}, "live": {"mel": torch.zeros(2)}},
     )
     CosyVoice3Model.on_requests_finished(model, {"cancelled", "unknown"})

@@ -52,8 +52,8 @@ def _bucket_samples(frames: int) -> int:
     return FRAME_LENGTH + FRAME_SHIFT * (frames - 1)
 
 
-def _frame_bucket(frames: int) -> int | None:
-    return next((bucket for bucket in FRAME_BUCKETS if bucket >= frames), None)
+def _frame_bucket(frames: int, buckets: tuple[int, ...] = FRAME_BUCKETS) -> int | None:
+    return next((bucket for bucket in buckets if bucket >= frames), None)
 
 
 def _max_rows(bucket: int) -> int:
@@ -139,6 +139,8 @@ def _tf32_math():
 
 
 class BatchedCampplus:
+    frame_buckets = FRAME_BUCKETS
+
     def __init__(self, model: CAMPPlus, device: torch.device):
         self.device = torch.device(device)
         self.model = model.to(device=self.device, dtype=torch.float32).eval()
@@ -162,7 +164,7 @@ class BatchedCampplus:
         pool = torch.cuda.graph_pool_handle()
         with torch.inference_mode(), _tf32_math():
             # Largest first, so the smaller graphs reuse the pool's blocks.
-            for frames in sorted(FRAME_BUCKETS, reverse=True):
+            for frames in sorted(self.frame_buckets, reverse=True):
                 for rows in sorted(ROW_BUCKETS, reverse=True):
                     if rows * frames > MAX_FRAME_ROWS:
                         continue
@@ -217,7 +219,7 @@ class BatchedCampplus:
             # The longest clip of a group sets its frame bucket and how many rows fit.
             stop = start + 1
             while stop < len(order):
-                bucket = _frame_bucket(frames[order[stop]])
+                bucket = _frame_bucket(frames[order[stop]], self.frame_buckets)
                 if bucket is None or stop - start + 1 > _max_rows(bucket):
                     break
                 stop += 1
@@ -229,7 +231,7 @@ class BatchedCampplus:
         return out
 
     def _embed_group(self, waves: list[torch.Tensor], frames: list[int]) -> torch.Tensor:
-        bucket = _frame_bucket(max(frames)) or max(frames)
+        bucket = _frame_bucket(max(frames), self.frame_buckets) or max(frames)
         rows = next((r for r in ROW_BUCKETS if r >= len(waves) and r * bucket <= MAX_FRAME_ROWS), len(waves))
         entry = self._graphs.get((rows, bucket))
         if entry is None:
