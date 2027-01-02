@@ -81,6 +81,7 @@ from vllm_omni.engine.stage_init_utils import (
     release_device_locks,
     stage_pipeline_hook,
     stage_runtime_env,
+    validate_diffusion_stage_payload_topology,
 )
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.stage_utils import resolve_stage_physical_devices
@@ -763,6 +764,7 @@ class StageRuntime:
             self._config_path,
             deployment_scope=deployment_scope,
         )
+        validate_diffusion_stage_payload_topology(self._stage_configs, omni_transfer_config)
         stage_plans = self._build_logical_stage_init_plans(
             omni_transfer_config,
             replicas_per_stage,
