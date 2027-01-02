@@ -23,6 +23,16 @@ SAMPLE_RATE = 24000
 SILENCE_CODE = 4218
 CODES_PER_SECOND = 25
 FIRST_FLUSH_MIN = 10
+DEFAULT_MAX_FLOW_GRAPHS = 192
+DEFAULT_MAX_HIFT_GRAPHS = 64
+
+
+def _read_graph_limit(options: dict, keys: tuple[str, ...], default: int) -> int:
+    for key in keys:
+        value = options.get(key)
+        if value is not None:
+            return int(value)
+    return default
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,10 @@ class CausalVocoder:
         warmup_variable_chunks: bool = False,
         stream_block_frames: int = CODES_PER_SECOND,
         first_flush_min: int = FIRST_FLUSH_MIN,
+        max_flow_graphs: int = DEFAULT_MAX_FLOW_GRAPHS,
+        max_hift_graphs: int = DEFAULT_MAX_HIFT_GRAPHS,
+        flow_graph_limit: int | None = None,
+        hift_graph_limit: int | None = None,
     ):
         if not 1 <= flow_steps <= 16:
             raise ValueError("The causal Flow solver supports 1 to 16 steps.")
@@ -66,6 +80,8 @@ class CausalVocoder:
         self._first_flush_min = first_flush_min
         self._stream_block_frames = stream_block_frames
         self._cache_setup = cache_setup
+        self._max_flow_graphs = max_flow_graphs if flow_graph_limit is None else flow_graph_limit
+        self._max_hift_graphs = max_hift_graphs if hift_graph_limit is None else hift_graph_limit
         try:
             from stepaudio2 import Token2wav
         except ImportError as exc:
@@ -82,7 +98,12 @@ class CausalVocoder:
             from .causal_graphs import enable_causal_graphs
 
             with set_default_torch_dtype(torch.float32):
-                enable_causal_graphs(self.decoder, hift_fp16=hift_fp16)
+                enable_causal_graphs(
+                    self.decoder,
+                    hift_fp16=hift_fp16,
+                    max_flow_graphs=self._max_flow_graphs,
+                    max_hift_graphs=self._max_hift_graphs,
+                )
                 reference = model_path.parent / "ref_audio_en.wav"
                 if reference.is_file():
                     self._warmup(str(reference), variable_chunks=warmup_variable_chunks)
@@ -294,6 +315,34 @@ class MiniCPMO55Code2Wav(MiniCPMO45Code2Wav):
                     connector.get("codec_first_chunk_frames", connector.get("codec_chunk_frames", CODES_PER_SECOND))
                 ),
                 first_flush_min=options.get("tts_first_flush_min", FIRST_FLUSH_MIN),
+                max_flow_graphs=_read_graph_limit(
+                    options,
+                    (
+                        "tts_max_flow_graphs",
+                        "tts_flow_max_graphs",
+                        "tts_flow_graph_limit",
+                        "tts_flow_graphs",
+                        "tts_causal_flow_graph_limit",
+                        "tts_causal_flow_max_graphs",
+                        "tts_causal_cuda_graph_max_flow_graphs",
+                        "tts_causal_cuda_graph_flow_limit",
+                    ),
+                    DEFAULT_MAX_FLOW_GRAPHS,
+                ),
+                max_hift_graphs=_read_graph_limit(
+                    options,
+                    (
+                        "tts_max_hift_graphs",
+                        "tts_hift_max_graphs",
+                        "tts_hift_graph_limit",
+                        "tts_hift_graphs",
+                        "tts_causal_hift_graph_limit",
+                        "tts_causal_hift_max_graphs",
+                        "tts_causal_cuda_graph_max_hift_graphs",
+                        "tts_causal_cuda_graph_hift_limit",
+                    ),
+                    DEFAULT_MAX_HIFT_GRAPHS,
+                ),
             )
             if max_graphs > 0:
                 from vllm_omni.platforms.npu.models.minicpmo_5_5_code2wav import enable_causal_flow_graphs
