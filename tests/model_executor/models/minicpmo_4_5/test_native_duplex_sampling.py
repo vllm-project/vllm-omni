@@ -576,6 +576,38 @@ def test_marker_does_not_touch_already_open_turn(seeded_prefix):
     assert model._finalize_minicpmo45_native_duplex_sample(0, LISTEN, TOKEN_IDS) == TOKEN_IDS["tts_bos_token_id"]
 
 
+@pytest.mark.parametrize(
+    ("model_type", "last_token", "extra_payload", "expect_listen_only"),
+    [
+        ("realtime_venus_omni", "turn_eos_token_id", {}, False),
+        ("realtime_venus_omni", None, {}, True),
+        ("realtime_venus_omni", "listen_token_id", {}, True),
+        ("realtime_venus_omni", "turn_eos_token_id", {"force_listen": True}, True),
+        ("realtime_venus_omni", "turn_eos_token_id", {"_native_explicit_reply": True}, True),
+        ("realtime_venus_omni", "turn_eos_token_id", {"open_assistant_turn": True}, True),
+        ("realtime_venus_omni", "turn_eos_token_id", {"type": "text"}, True),
+        ("minicpmo", "turn_eos_token_id", {}, True),
+    ],
+)
+def test_venus_audio_samples_its_own_unit_boundary(model_type, last_token, extra_payload, expect_listen_only):
+    row = _policy_row({"type": "audio", "is_speech": False, **extra_payload})
+    row.row_idx = 1
+    state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=True)
+    state.opened_assistant_turn_segment = (row.request_id, row.seq)
+    model = _policy_model_with_state(state)
+    model.config = SimpleNamespace(model_type=model_type)
+    history = [TOKEN_IDS[last_token]] if last_token else []
+    # A neighbouring row's EOS must not release an idle session.
+    metadata = SimpleNamespace(output_token_ids=[[TOKEN_IDS["turn_eos_token_id"]], history])
+    logits = torch.zeros(2, VOCAB)
+    model.prepare_duplex_sampling(logits, metadata, rows=(row,))
+    if expect_listen_only:
+        assert torch.isfinite(logits[1]).nonzero().flatten().tolist() == [LISTEN]
+    else:
+        assert torch.all(logits[1] == 0)
+    assert torch.all(logits[0] == 0)
+
+
 @pytest.mark.parametrize("initially_ended", [True, False])
 def test_response_create_marker_is_consumed_once_per_unit(initially_ended):
     state = _MiniCPMO45Stage0SessionState(session_id="s0", current_turn_ended=initially_ended)
