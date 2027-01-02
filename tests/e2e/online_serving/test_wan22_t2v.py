@@ -27,6 +27,21 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 MODEL = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 PROMPT = "Two anthropomorphic cats in boxing gear on a spotlighted stage."
 NEGATIVE_PROMPT = "low quality, blurry, watermark, text"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_server_storage(tmp_path_factory):
+    # Generated videos are saved through ``STORAGE_MANAGER``. The default
+    # /tmp/storage may belong to another user on shared hosts, turning every
+    # /v1/videos status poll into a 500. Set this before the module-scoped
+    # ``omni_server`` subprocess starts (autouse fixtures of the same scope
+    # instantiate first); mirrors tests/dfx/reliability/invalid_param_test/conftest.py.
+    directory = tmp_path_factory.mktemp("wan22-t2v-storage")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_OMNI_SERVER_STORAGE__PATH", str(directory))
+        yield directory
+
+
 # The online and offline tests run in separate Buildkite jobs, so either can
 # encounter the cold ROCm load. Keep the test deadline five minutes below the
 # merge job's 40-minute process deadline for cleanup.
