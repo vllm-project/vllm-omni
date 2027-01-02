@@ -14,6 +14,29 @@ from __future__ import annotations
 
 import os
 
+# Bind upstream vllm.platforms before bootstrap_vllm_layer_custom_op_modules()
+# imports vllm modules that cache current_platform / is_pin_memory_available().
+# Keep this free of vllm_omni imports so vllm.utils.torch_utils is not pulled
+# before rotary_embedding registers its custom ops.
+if os.environ.get("VLLM_OMNI_PLATFORM", "").strip().lower() == "cpu":
+    import vllm.platforms as _vllm_platforms
+    from vllm.platforms.cpu import CpuPlatform as _CpuPlatform
+
+    if _vllm_platforms.current_platform.is_unspecified():
+
+        class _HostCpuPlatform(_CpuPlatform):
+            @classmethod
+            def check_and_update_config(cls, vllm_config):
+                try:
+                    super().check_and_update_config(vllm_config)
+                except RuntimeError as exc:
+                    if "triton-cpu" not in str(exc):
+                        raise
+                    if vllm_config.scheduler_config is not None:
+                        vllm_config.scheduler_config.async_scheduling = False
+
+        _vllm_platforms._current_platform = _HostCpuPlatform()
+
 # Before ``pytest_plugins`` and before any other test path imports vLLM, pin op
 # registration order (see :func:`tests.model_executor.helpers.bootstrap_vllm_layer_custom_op_modules`).
 # Subdir ``conftest`` hooks can run after other tests are collected/imported, which is
@@ -21,11 +44,6 @@ import os
 from tests.model_executor.helpers import bootstrap_vllm_layer_custom_op_modules
 
 bootstrap_vllm_layer_custom_op_modules()
-
-if os.environ.get("VLLM_OMNI_PLATFORM", "").strip().lower() == "cpu":
-    from vllm_omni.platforms import ensure_vllm_cpu_platform
-
-    ensure_vllm_cpu_platform()
 
 pytest_plugins = (
     "tests.helpers.fixtures.config",

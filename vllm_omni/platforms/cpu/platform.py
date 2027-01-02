@@ -62,6 +62,11 @@ class CPUOmniPlatform(UnspecifiedOmniPlatform):
         return 0
 
     @classmethod
+    def max_memory_allocated(cls, device: torch.device | int | None = None) -> int:
+        del device
+        return 0
+
+    @classmethod
     def supports_torch_inductor(cls) -> bool:
         return False
 

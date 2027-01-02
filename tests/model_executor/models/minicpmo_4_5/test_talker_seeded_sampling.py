@@ -25,6 +25,8 @@ def _cpu_sampling_backend(monkeypatch):
     # backend discovery from dispatching them to FlashInfer or Triton.
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
     monkeypatch.setattr(topk_topp_sampler, "HAS_TRITON", False)
+    if not hasattr(getattr(torch.ops, "_C", None), "cpu_topk_topp_exact"):
+        monkeypatch.setattr(topk_topp_sampler.current_platform, "is_cpu", lambda: False)
 
 
 def _generators(n: int, seed: int) -> dict[int, torch.Generator]:

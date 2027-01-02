@@ -174,7 +174,19 @@ def ensure_vllm_cpu_platform() -> bool:
 
     if not vllm_platforms.current_platform.is_unspecified():
         return False
-    cpu_platform = CpuPlatform()
+
+    class _HostCpuPlatform(CpuPlatform):
+        @classmethod
+        def check_and_update_config(cls, vllm_config):
+            try:
+                super().check_and_update_config(vllm_config)
+            except RuntimeError as exc:
+                if "triton-cpu" not in str(exc):
+                    raise
+                if vllm_config.scheduler_config is not None:
+                    vllm_config.scheduler_config.async_scheduling = False
+
+    cpu_platform = _HostCpuPlatform()
     vllm_platforms._current_platform = cpu_platform
     if "current_platform" in vllm_platforms.__dict__:
         vllm_platforms.__dict__["current_platform"] = cpu_platform
