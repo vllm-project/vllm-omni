@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Offline inference demo for Fish Speech S2 Pro via vLLM Omni.
 
 Generates speech from text using the fishaudio/s2-pro model.
@@ -16,22 +19,18 @@ Usage:
 
 import asyncio
 import logging
-import math
 import os
 import time
 
-import numpy as np
 import soundfile as sf
 import torch
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 from vllm_omni import AsyncOmni, Omni
-from vllm_omni.model_executor.models.fish_speech.dac_utils import DAC_HOP_LENGTH, DAC_SAMPLE_RATE
 from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
+    build_fish_clone_inputs,
     build_fish_text_only_prompt_ids,
-    estimate_fish_voice_clone_prompt_len_from_normalized,
-    normalize_fish_voice_clone_texts,
 )
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
@@ -66,37 +65,19 @@ def build_prompt(
     if not ref_audio_path or not ref_text:
         raise ValueError("Fish Speech voice cloning requires both --ref-audio and --ref-text")
 
-    normalized_text, normalized_ref_text = normalize_fish_voice_clone_texts(text, ref_text)
     ref_audio_wav, ref_audio_sr = sf.read(ref_audio_path, dtype="float32", always_2d=False)
-    semantic_len = _estimate_fish_ref_code_len(ref_audio_wav, ref_audio_sr)
-    ph_len = estimate_fish_voice_clone_prompt_len_from_normalized(
+    prompt_ids, additional_information = build_fish_clone_inputs(
         tokenizer,
-        normalized_text,
-        normalized_ref_text,
-        semantic_len,
+        text,
+        ref_text,
+        ref_audio_wav,
+        ref_audio_sr,
     )
 
-    additional_information = {
-        "text": normalized_text,
-        "ref_text": normalized_ref_text,
-        "ref_audio_wav": torch.from_numpy(np.asarray(ref_audio_wav, dtype=np.float32)),
-        "ref_audio_sr": int(ref_audio_sr),
-        "fish_structured_voice_clone": True,
-    }
-
     return {
-        "prompt_token_ids": [1] * ph_len,
+        "prompt_token_ids": prompt_ids,
         "additional_information": additional_information,
     }
-
-
-def _estimate_fish_ref_code_len(wav: np.ndarray, sample_rate: int) -> int:
-    """Estimate Fish semantic token length from local reference audio."""
-    n_samples = int(np.asarray(wav).shape[0]) if np.asarray(wav).ndim > 0 else 0
-    if sample_rate <= 0 or n_samples <= 0:
-        raise ValueError("Reference audio must contain samples and a positive sample rate")
-    resampled_len = max(1, math.ceil(n_samples * DAC_SAMPLE_RATE / int(sample_rate)))
-    return max(1, math.ceil(resampled_len / DAC_HOP_LENGTH))
 
 
 def _save_wav(output_dir: str, request_id: str, mm: dict) -> None:

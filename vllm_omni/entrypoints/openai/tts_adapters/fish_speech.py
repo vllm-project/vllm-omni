@@ -2,11 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Fish Speech serving adapter (retires the legacy ``_is_fish_speech`` flag)."""
 
-import math
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import torch
 from vllm.inputs import tokens_input
 from vllm.utils.async_utils import make_async
 
@@ -29,49 +26,18 @@ class FishSpeechAdapter(ARTTSAdapter):
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
-        self._tokenizer = None
+        self._tokenizer: Any = None
         self._build_prompt_async = make_async(self._build_prompt, executor=getattr(ctx.server, "_tts_executor", None))
-
-    @staticmethod
-    def _estimate_ref_code_len(ref_audio: object) -> int | None:
-        from vllm_omni.model_executor.models.fish_speech.dac_utils import DAC_HOP_LENGTH, DAC_SAMPLE_RATE
-
-        if not isinstance(ref_audio, (list, tuple)) or len(ref_audio) != 2:
-            return None
-        wav, sr = ref_audio
-        sr = int(sr)
-        if sr <= 0 or len(wav) <= 0:
-            return None
-        return max(1, math.ceil(max(1, math.ceil(len(wav) * DAC_SAMPLE_RATE / sr)) / DAC_HOP_LENGTH))
 
     def _get_tokenizer(self):
         if self._tokenizer is None:
             from transformers import AutoTokenizer
 
+            assert self.ctx.engine_client is not None
             self._tokenizer = AutoTokenizer.from_pretrained(
                 self.ctx.engine_client.model_config.model, trust_remote_code=True
             )
         return self._tokenizer
-
-    def _estimate_prompt_len(self, text: str, ref_text: str, ref_audio: object) -> int:
-        from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
-            estimate_fish_voice_clone_prompt_len_from_normalized,
-        )
-
-        try:
-            semantic_len = self._estimate_ref_code_len(ref_audio)
-            if semantic_len is None:
-                raise ValueError("Failed to estimate Fish Speech semantic token length")
-            return estimate_fish_voice_clone_prompt_len_from_normalized(
-                self._get_tokenizer(), text, ref_text, semantic_len
-            )
-        except Exception as exc:
-            import logging
-
-            logging.getLogger(__name__).warning(
-                "Failed to estimate Fish Speech prompt length, using fallback 2048: %s", exc
-            )
-            return 2048
 
     def _build_prompt(
         self,
@@ -86,8 +52,9 @@ class FishSpeechAdapter(ARTTSAdapter):
         legacy single-item list representation used across EngineCore IPC.
         """
         from vllm_omni.model_executor.models.fish_speech.prompt_utils import (
+            DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN,
+            build_fish_clone_inputs,
             build_fish_text_only_prompt_ids,
-            normalize_fish_voice_clone_texts,
         )
 
         tokenizer = self._get_tokenizer()
@@ -101,15 +68,14 @@ class FishSpeechAdapter(ARTTSAdapter):
             return prompt
 
         wav_samples, sr = ref_audio_data
-        normalized_text, normalized_ref_text = normalize_fish_voice_clone_texts(request.input, request.ref_text)
-        ph_len = self._estimate_prompt_len(normalized_text, normalized_ref_text, ref_audio_data)
-        info = {
-            "text": normalized_text,
-            "ref_text": normalized_ref_text,
-            "ref_audio_wav": torch.from_numpy(np.asarray(wav_samples, dtype=np.float32)),
-            "ref_audio_sr": int(sr),
-            "fish_structured_voice_clone": True,
-        }
+        prompt_ids, info = build_fish_clone_inputs(
+            tokenizer,
+            request.input,
+            request.ref_text,
+            wav_samples,
+            sr,
+            fallback_prompt_len=DEFAULT_FISH_CLONE_FALLBACK_PROMPT_LEN,
+        )
         server = self.ctx.server
         if request.voice is not None:
             voice_lower = request.voice.lower()
@@ -118,7 +84,7 @@ class FishSpeechAdapter(ARTTSAdapter):
                 info["voice_created_at"] = server._voice_created_at(voice_lower)
         if request.max_new_tokens is not None:
             info["max_new_tokens"] = request.max_new_tokens
-        prompt = tokens_input(prompt_token_ids=[1] * ph_len)
+        prompt = tokens_input(prompt_token_ids=prompt_ids)
         prompt["additional_information"] = info
         return prompt
 
