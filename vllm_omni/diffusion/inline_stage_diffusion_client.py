@@ -394,6 +394,11 @@ class InlineStageDiffusionClient(StageClientBase):
             self._mark_engine_dead()
             raise
 
+    @property
+    def shutdown_deferred(self) -> bool:
+        """Whether ``shutdown()`` returned while the engine's worker thread was still busy."""
+        return self._shutting_down and not self._shutdown_complete
+
     def shutdown(self) -> None:
         with self._shutdown_lock:
             if self._shutdown_complete:
