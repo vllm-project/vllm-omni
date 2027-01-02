@@ -2123,30 +2123,20 @@ class MiniMaxH3DiTModel(nn.Module):
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
 
-        last_block = len(self.blocks) - 1
-        exchange = None
-        if getattr(self, "_use_input_exchange", False):
-            from vllm.distributed.parallel_state import get_tp_group
-
-            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
-
-            from .npu.sp_input_exchange import InputExchange
-
-            exchange = InputExchange.for_request(
-                block_rope,
-                packed_total=block_packed_total,
-                num_requests=num_requests,
-                has_reference=reference_kv_state is not None or reference_isolation is not None,
-                has_control=control_rows is not None,
-                has_vdn=vdn_window is not None,
-            )
-            exchange = InputExchange.agree(
-                exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
-            )
-        handover = {}
-        for block_index, block in enumerate(self.blocks):
-            defer_gate = block_index < last_block and block_index not in hints
-            hidden = block(
+        wave_runner = getattr(self, "_npu_tp2_wave_runner", None)
+        wave_out = None
+        if (
+            wave_runner is not None
+            and not getattr(self, "_use_input_exchange", False)
+            and not hints
+            and not compact_reference
+            and reference_kv_state is None
+            and reference_isolation is None
+            and vdn_window is None
+            and attention_layout is None
+        ):
+            wave_out = wave_runner(
+                self.blocks,
                 hidden,
                 t_emb=t_emb,
                 combined_indices=block_combined,
@@ -2155,23 +2145,59 @@ class MiniMaxH3DiTModel(nn.Module):
                 max_seqlen=block_max_seqlen,
                 packed_total=block_packed_total,
                 num_requests=num_requests,
-                video_layout=block_video_layout,
-                vsa_prefix_segments=(() if compact_reference else vsa_prefix_segments),
-                reference_kv_state=reference_kv_state,
-                reference_kv_compact=compact_reference,
-                reference_isolation=reference_isolation,
-                vdn_window=vdn_window,
-                **handover,
-                **({"input_exchange": exchange} if exchange is not None else {}),
-                **({"defer_gate": True} if defer_gate else {}),
-                **({"attention_layout": attention_layout} if attention_layout is not None else {}),
             )
+        if wave_out is not None:
+            hidden = wave_out
+        else:
+            last_block = len(self.blocks) - 1
+            exchange = None
+            if getattr(self, "_use_input_exchange", False):
+                from vllm.distributed.parallel_state import get_tp_group
+
+                from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+                from .npu.sp_input_exchange import InputExchange
+
+                exchange = InputExchange.for_request(
+                    block_rope,
+                    packed_total=block_packed_total,
+                    num_requests=num_requests,
+                    has_reference=reference_kv_state is not None or reference_isolation is not None,
+                    has_control=control_rows is not None,
+                    has_vdn=vdn_window is not None,
+                )
+                exchange = InputExchange.agree(
+                    exchange, self.blocks, hidden, get_sp_group().ulysses_group, get_tp_group().device_group
+                )
             handover = {}
-            if defer_gate:
-                hidden, pending_gate = hidden
-                handover = {"pending_gate": pending_gate}
-            if block_index in hints:
-                hidden = hidden + hints.pop(block_index) * control_scale
+            for block_index, block in enumerate(self.blocks):
+                defer_gate = block_index < last_block and block_index not in hints
+                hidden = block(
+                    hidden,
+                    t_emb=t_emb,
+                    combined_indices=block_combined,
+                    rope_table=block_rope,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=block_max_seqlen,
+                    packed_total=block_packed_total,
+                    num_requests=num_requests,
+                    video_layout=block_video_layout,
+                    vsa_prefix_segments=(() if compact_reference else vsa_prefix_segments),
+                    reference_kv_state=reference_kv_state,
+                    reference_kv_compact=compact_reference,
+                    reference_isolation=reference_isolation,
+                    vdn_window=vdn_window,
+                    **handover,
+                    **({"input_exchange": exchange} if exchange is not None else {}),
+                    **({"defer_gate": True} if defer_gate else {}),
+                    **({"attention_layout": attention_layout} if attention_layout is not None else {}),
+                )
+                handover = {}
+                if defer_gate:
+                    hidden, pending_gate = hidden
+                    handover = {"pending_gate": pending_gate}
+                if block_index in hints:
+                    hidden = hidden + hints.pop(block_index) * control_scale
         if local_len == seq_len:
             if not single_device_strategy:
                 hidden = self.sp_gather(hidden)

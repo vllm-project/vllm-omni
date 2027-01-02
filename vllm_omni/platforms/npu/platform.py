@@ -325,6 +325,10 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         from vllm_omni.platforms.npu.models.minimax_h3_image import apply_minimax_h3_image_graphs
 
         apply_minimax_h3_image_graphs(model, od_config)
+        if od_config.model_class_name == "MiniMaxH3ImagePipeline":
+            from vllm_omni.platforms.npu.models.minimax_h3_tp2_wave import apply_minimax_h3_tp2_wave
+
+            apply_minimax_h3_tp2_wave(model, od_config)
         if od_config.model_class_name == "ViduS3Pipeline":
             from vllm_omni.platforms.npu.models.vidu_s3 import apply_vidu_s3_patches
 
