@@ -246,3 +246,9 @@ keeps its existing semantics.
   in the cited validation paths.
 - Obtain approval from a technical owner and an independent validation
   reviewer.
+
+The orchestrator consumes `weight_memory` from diffusion output metrics
+before request routing. It replaces each replica's latest rank snapshots,
+updates worker Gauges, and groups PSS by boot ID for hostname totals. Replica
+removal deletes its series and recomputes those totals. Missing PSS produces no
+sample. See [memory metrics](../metrics.md#path-6-diffusion-weight-memory).

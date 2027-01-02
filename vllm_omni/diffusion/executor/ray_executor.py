@@ -51,6 +51,7 @@ from vllm_omni.diffusion.sched.request_scheduler import (
     uses_text_encoder_allgather,
 )
 from vllm_omni.diffusion.utils.future_utils import try_set_exception
+from vllm_omni.diffusion.weight_management.startup import weight_runtime_failed
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
@@ -367,6 +368,7 @@ class RayDiffusionWorkerWrapper:
         exec_all_ranks: bool = False,
         primary_replies_only: bool = False,
     ) -> dict[str, Any]:
+        """Invoke one worker RPC and terminate the actor after a terminal collective failure."""
         if self.worker is None:
             raise RuntimeError("Ray diffusion worker is not initialized")
 
@@ -402,7 +404,14 @@ class RayDiffusionWorkerWrapper:
         except DistributedExecutionError:
             logger.exception("Fatal distributed execution failure on Ray worker %s", self.rank)
             os._exit(1)
-        except SystemExit:
+        except BaseException as exc:
+            if not isinstance(exc, SystemExit) and not weight_runtime_failed():
+                raise
+            if weight_runtime_failed():
+                try:
+                    self.worker.shutdown()
+                except Exception:
+                    logger.exception("Ray diffusion Worker %s local cleanup failed", self.rank)
             # A fatal Worker cleanup must not become a recoverable Ray task
             # error. Graceful exit_actor can wait forever on wait_for_exit in
             # the concurrent monitor group; kill this actor instead.

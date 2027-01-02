@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Engine and orchestrator argument schemas and CLI ownership boundaries."""
 
 import argparse
 import json
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from copy import copy
 from dataclasses import dataclass, field, fields
 from typing import Any, Literal, cast
@@ -446,6 +447,10 @@ class OmniEngineArgs(EngineArgs):
     num_gpus: int | None = None
     model_class_name: str | None = None
     weight_backend: str | None = None
+    diffusion_offload: str | None = None
+    diffusion_offload_policy: Mapping[str, Any] | str | None = None
+    host_registration_limit_gib: float | None = None
+    pin_cpu_memory: bool | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     lora_path: list[str] | None = None
@@ -549,6 +554,19 @@ class OmniEngineArgs(EngineArgs):
     custom_pipeline_args: dict[str, Any] | None = None
     has_sampling_extra_args: bool = False
     sampling_extra_args_keys: tuple[str, ...] = ()
+
+    @classmethod
+    def from_cli_args(cls, args: argparse.Namespace) -> "OmniEngineArgs":
+        """Construct engine arguments from parsed CLI values without mutating args.
+
+        An omitted diffusion rank keeps the inherited AR default. An explicit
+        diffusion rank supplies max_lora_rank to the resulting engine arguments.
+        """
+        values = vars(args).copy()
+        rank = values.pop("diffusion_max_lora_rank", None)
+        if rank is not None:
+            values["max_lora_rank"] = rank
+        return cast("OmniEngineArgs", super().from_cli_args(argparse.Namespace(**values)))
 
     def __post_init__(self) -> None:
         if not self.use_v2_model_runner:
@@ -903,6 +921,10 @@ class OrchestratorArgs:
     num_gpus: int | None = None
     model_class_name: str | None = None
     weight_backend: str | None = None
+    diffusion_offload: str | None = None
+    diffusion_offload_policy: Mapping[str, Any] | str | None = None
+    host_registration_limit_gib: float | None = None
+    pin_cpu_memory: bool | None = None
     hsdp_weight_load_strategy: str | None = None
     diffusion_load_format: str | None = None
     controlnet_model_path: str | None = None
@@ -911,6 +933,7 @@ class OrchestratorArgs:
     lora_backend: str | None = None
     lora_application: str | None = None
     lora_scale: float | None = None
+    max_lora_rank: int | None = None
     enable_moe_lora: bool | None = None
     diffusers_load_kwargs: str = "{}"
     diffusers_call_kwargs: str = "{}"
@@ -1020,6 +1043,11 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "num_gpus",
         "model_class_name",
         "weight_backend",
+        "diffusion_offload",
+        "diffusion_offload_policy",
+        "host_registration_limit_gib",
+        "pin_cpu_memory",
+        "max_lora_rank",
         "hsdp_weight_load_strategy",
         "diffusion_load_format",
         "lora_path",

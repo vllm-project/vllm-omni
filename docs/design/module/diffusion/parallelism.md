@@ -55,3 +55,8 @@ path without distributed initialization.
 
 Test topology validation, single-rank execution, affected parallel modes,
 combined modes, invalid shapes, and orderly teardown.
+
+Unified sequence-parallel hook setup selects canonical DiT paths through the
+component catalog after assembly and before construction is sealed. Legacy
+attribute defaults and recursive discovery retain their existing behavior.
+`tests/diffusion/weight_management/loader/test_query_api.py` covers both modes.

@@ -37,6 +37,7 @@ from vllm_omni.diffusion.model_loader.construct import BufferSource, WeightDecla
 from ..backing import FileStamp
 from ..components import ComponentCatalog
 from ..errors import LifecycleError, PreflightError
+from ..observability import log_event
 from .catalog import _canonical, _contains, _join
 from .checkpoint import (
     _unique_object,
@@ -1020,7 +1021,7 @@ class NativeReader:
                         self._threaded_files.add(file.path)
         identities = {}
         for component, entry in catalog.entries.items():
-            logger.info("meta_materialized component=%s bytes=0", component)
+            log_event(logger, "meta_materialized", component=component, bytes=0)
             relevant = [
                 stream
                 for stream in streams
@@ -1474,10 +1475,11 @@ class NativeReader:
         else:
             result = self._read_sync(file, header, plan)
         if _FOR_META.get():
-            logger.info(
-                "meta_materialized component=%s bytes=%d",
-                component if component is not None else "unknown",
-                result.numel() * result.element_size(),
+            log_event(
+                logger,
+                "meta_materialized",
+                component=component if component is not None else "unknown",
+                bytes=result.numel() * result.element_size(),
             )
         return result
 

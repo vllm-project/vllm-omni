@@ -223,6 +223,14 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Enable VAE tiling for memory optimization.",
     )
+    parser.add_argument("--weight-backend", choices=["legacy", "unified"], help="Diffusion weight implementation.")
+    offload = parser.add_mutually_exclusive_group()
+    offload.add_argument(
+        "--diffusion-offload",
+        choices=["none", "module", "layerwise", "distributed-layerwise"],
+        help="CPU offload preset for the unified weight backend.",
+    )
+    offload.add_argument("--diffusion-offload-policy", help="Unified component policy as JSON.")
     parser.add_argument(
         "--enable-cpu-offload",
         action="store_true",
@@ -622,6 +630,9 @@ def main():
         init_timeout=args.init_timeout,
         stage_init_timeout=args.stage_init_timeout,
     )
+    for key in ("weight_backend", "diffusion_offload", "diffusion_offload_policy"):
+        if (value := getattr(args, key)) is not None:
+            omni_kwargs[key] = value
     if args.deploy_config:
         omni_kwargs["deploy_config"] = args.deploy_config
     if flow_shift is not None:

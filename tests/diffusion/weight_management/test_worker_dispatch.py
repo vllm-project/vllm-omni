@@ -53,6 +53,7 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     runner = _make_runner(od_config)
     factory = FakeRuntimeFactory()
     pools = FakeMemoryPools()
+
     install_runtime(monkeypatch, factory)
 
     runner.load_model(memory_pools=pools)
@@ -75,6 +76,40 @@ def test_runner_unified_load_installs_services_and_rejects_reload_without_close(
     assert factory.offloader is not None and factory.offloader.slot_closed == 1
     runner.close_weight_runtime()
     assert factory.offloader.slot_closed == 1
+
+
+@pytest.mark.parametrize("compiled", [True, False])
+def test_unified_strategy_requires_compiled_forward_bank(monkeypatch, compiled):
+    from unittest.mock import Mock
+
+    from tests.diffusion.weight_management.fakes import FakeLoader, make_startup_context, run_startup
+    from vllm_omni.diffusion.attention.strategy import AttentionOperation
+    from vllm_omni.diffusion.data import AttentionConfig
+
+    ctx = make_startup_context(compile_enabled=True)
+    ctx.od_config.diffusion_attention_config = AttentionConfig(
+        presets={"base": "FLASH_ATTN"}, layout={"default": "base"}
+    )
+    ctx.od_config.enforce_eager = False
+    ctx.od_config.diffusion_compile_dynamic = True
+    ctx.od_config.diffusion_compile_granularity = "regional"
+    op = AttentionOperation("self.0", 0, "self", None, component="0")
+    runner = SimpleNamespace(plan=SimpleNamespace(operations=[op]), compile=Mock(), compiled=compiled)
+    build = FakeLoader.build_structure
+
+    def build_with_strategy(loader):
+        model, catalog = build(loader)
+        model.attention_strategy_components = ("0",)
+        model[0]._attention_strategy_runner = runner
+        return model, catalog
+
+    monkeypatch.setattr(FakeLoader, "build_structure", build_with_strategy)
+    if compiled:
+        run_startup(ctx, FakeRuntimeFactory()).close()
+    else:
+        with pytest.raises(ValueError, match="configured compilation mode"):
+            run_startup(ctx, FakeRuntimeFactory())
+    runner.compile.assert_called_once_with(dynamic=True, granularity="regional")
 
 
 def test_runner_legacy_load_keeps_existing_call_sequence(monkeypatch):

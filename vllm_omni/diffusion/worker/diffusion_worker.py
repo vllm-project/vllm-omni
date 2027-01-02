@@ -96,11 +96,14 @@ from vllm_omni.diffusion.utils.pipeline_utils import validate_custom_pipeline_co
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
 from vllm_omni.diffusion.vae_tile_runtime import GateClosure, VaeTileDrainTimeoutError
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
+from vllm_omni.diffusion.weight_management.components import catalog, using_unified_weights
 from vllm_omni.diffusion.weight_management.startup import (
     clear_process_weight_backend,
+    fail_weight_runtime,
     is_unified,
     parse_weight_backend,
     set_process_weight_backend,
+    weight_runtime_failed,
 )
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner, WorkerMemoryPools
 from vllm_omni.diffusion.worker.utils import (
@@ -130,6 +133,7 @@ if TYPE_CHECKING:
     from vllm.distributed.weight_transfer.base import WeightTransferEngine
 
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
+    from vllm_omni.diffusion.weight_management.observability import WeightMemoryReport
     from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
 
 logger = init_logger(__name__)
@@ -172,7 +176,9 @@ def _coerce_async_output_job(item: Any) -> _AsyncOutputJob:
 
 
 def _cleanup_after_execution_error(exc: Exception) -> None:
-    """Release device tensors retained by a failed execution traceback."""
+    """Reject terminal collectives; otherwise release a failed device traceback."""
+    if weight_runtime_failed():
+        raise SystemExit(f"AllGather runtime cannot be reused: {exc}") from exc
     exc.__traceback__ = None
     try:
         gc.collect()
@@ -470,6 +476,13 @@ def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmCon
     if ir_op_priority_func is not None:
         ir_op_priority = ir_op_priority_func(ir_op_priority, vllm_config=vllm_config)
     return ir_op_priority
+
+
+def _close_lora_manager(worker: DiffusionWorker) -> None:
+    manager = getattr(worker, "lora_manager", None)
+    if manager is not None:
+        manager.close()
+    worker.lora_manager = None
 
 
 class DiffusionWorker:
@@ -916,11 +929,7 @@ class DiffusionWorker:
             assert self.model_runner.pipeline is not None
 
         def detach_shared_model() -> None:
-            # Even without an adapter, the default manager owns the pipeline.
-            # close() unbinds its consumers but retains its pipeline reference.
-            if self.lora_manager is not None:
-                self.lora_manager.close()
-                self.lora_manager = None
+            _close_lora_manager(self)
             detach_diffusion_runner(self.model_runner)
 
         install_runner_session(
@@ -1086,20 +1095,21 @@ class DiffusionWorker:
         pipeline = self.model_runner.pipeline
         if pipeline is None:
             return
-        supports_dynamic_lora = getattr(pipeline, "supports_dynamic_lora", True) is not False
-        if self.lora_manager is not None:
-            if self.lora_manager.pipeline is pipeline and supports_dynamic_lora:
-                return
-            self.lora_manager.close()
-            self.lora_manager = None
-        if not supports_dynamic_lora:
+        if getattr(pipeline, "supports_dynamic_lora", True) is False:
+            _close_lora_manager(self)
+            return
+        overlay_catalog = catalog(pipeline) if using_unified_weights() else None
+        if self.lora_manager is not None and self.lora_manager.pipeline is pipeline:
+            return
+        _close_lora_manager(self)
+        if overlay_catalog is not None and overlay_catalog.dynamic_lora is None:
             return
 
         # A release whose weights cannot be expressed as switchable LoRA layers
         # is fused into the checkpoint while the pipeline loads. There is then
         # no adapter left to register, and handing the same path to the manager
         # would only fail on a format it does not accept.
-        if getattr(pipeline, "lora_is_fused", False):
+        if overlay_catalog is None and getattr(pipeline, "lora_is_fused", False):
             logger.info("LoRA was fused into the checkpoint at load time; skipping the dynamic LoRA manager.")
             return
 
@@ -1107,12 +1117,19 @@ class DiffusionWorker:
             raise ValueError("startup-merge requires the native MiniMax-H3 loader")
 
         lora_path = self.od_config.lora_path
+        if overlay_catalog is not None:
+            assert overlay_catalog.dynamic_lora is not None
+            lora_path = overlay_catalog.dynamic_lora.startup_adapter
         if isinstance(lora_path, list) and len(lora_path) == 1:
             lora_path = lora_path[0]
 
         lora_backend = self.od_config.lora_backend
-        if lora_backend == LoRABackend.PEFT or getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True:
-            lora_scale = self.od_config.lora_scale
+        if (
+            overlay_catalog is not None
+            or lora_backend == LoRABackend.PEFT
+            or getattr(pipeline, "diffusion_lora_fixed_adapter", False) is True
+        ):
+            lora_scale = 1.0 if overlay_catalog is not None and lora_path is None else self.od_config.lora_scale
             if isinstance(lora_scale, list) and len(lora_scale) == 1:
                 lora_scale = lora_scale[0]
             if isinstance(lora_path, list) or isinstance(lora_scale, list):
@@ -1136,8 +1153,12 @@ class DiffusionWorker:
                 lora_scale=lora_scale,
                 max_num_batched_tokens=max_num_batched_tokens,
                 lora_application=self.od_config.lora_application,
+                catalog=overlay_catalog,
             )
         elif lora_backend == LoRABackend.DISTILL:
+            if is_unified(self.od_config):
+                logger.info("Distilled LoRA was fused by the unified Reader during startup.")
+                return
             if hasattr(pipeline, "load_lora_weights"):
                 scales = self.od_config.lora_scale
                 if any(scale > 1.0 for scale in (scales if isinstance(scales, list) else [scales])):
@@ -1481,6 +1502,7 @@ class DiffusionWorker:
         else:
             request = req
 
+        self._require_dynamic_lora(request.sampling_params.lora_request)
         if self.lora_manager is not None:
             try:
                 self.lora_manager.set_request_adapters(
@@ -1516,6 +1538,8 @@ class DiffusionWorker:
         """Batch forward: LoRA activate once, delegate to model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
+        for new_req in scheduler_output.scheduled_new_reqs:
+            self._require_dynamic_lora(new_req.req.sampling_params.lora_request)
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
             try:
@@ -1596,6 +1620,8 @@ class DiffusionWorker:
             )
 
         if self.lora_manager is None:
+            for request_id in scheduler_output.scheduled_request_ids:
+                self._require_dynamic_lora(self._step_lora_state.get(request_id, (None, 1.0))[0])
             return
 
         lora_request: LoRARequest | list[LoRARequest] | None = None
@@ -1621,9 +1647,17 @@ class DiffusionWorker:
     def add_lora(self, lora_request: LoRARequest) -> bool:
         # NOTE (Alex): We have not implemented the API routing
         # for the frontend server yet.
+        self._require_dynamic_lora(lora_request)
         if self.lora_manager is None:
             return False
         return self.lora_manager.add_adapter(lora_request)
+
+    def _require_dynamic_lora(self, request: LoRARequest | list[LoRARequest] | None) -> None:
+        """Reject unified adapter requests when no startup slots were enabled."""
+        if request is not None and self.lora_manager is None and using_unified_weights():
+            raise ValueError(
+                "Enable dynamic LoRA with --diffusion-max-lora-rank at startup before adding or requesting adapters."
+            )
 
     def submit_interaction(
         self,
@@ -1891,6 +1925,17 @@ class DiffusionWorker:
             logger.error(f"Wake-up failed on Rank {self.rank}: {e}", exc_info=True)
             return OmniACK(task_id=task_id, status="ERROR", error_msg=str(e))
 
+    def weight_memory_report(self) -> WeightMemoryReport | None:
+        """Read unified accounting only after startup has entered service."""
+        from vllm_omni.diffusion.weight_management.interfaces import LoadState
+        from vllm_omni.diffusion.weight_management.observability import memory_report
+
+        runner = getattr(self, "model_runner", None)
+        handle = getattr(runner, "weight_runtime", None)
+        if not is_unified(self.od_config) or handle is None or handle.state is not LoadState.IN_SERVICE:
+            return None
+        return memory_report()
+
     def _sleep_allocator(self, tag: str) -> Any:
         if not getattr(self.od_config, "enable_sleep_mode", False):
             return None
@@ -1968,6 +2013,32 @@ class DiffusionWorker:
         clear_process_weight_backend(owner=self)
         if getattr(self, "_shutdown_complete", False):
             return
+        if weight_runtime_failed():
+            self._shutdown_complete = True
+            model_runner = getattr(self, "model_runner", None)
+            try:
+                if model_runner is not None:
+                    model_runner.close_weight_runtime()
+            finally:
+                fail_weight_runtime(
+                    "terminal weight runtime shutdown",
+                    (
+                        model_runner,
+                        getattr(self, "lora_manager", None),
+                        getattr(self, "weight_transfer_engine", None),
+                        getattr(self, "profiler", None),
+                        getattr(self, "_sleep_saved_buffers", None),
+                        getattr(self, "_step_lora_state", None),
+                    ),
+                )
+                self.model_runner = None
+                self.lora_manager = None
+                self.weight_transfer_engine = None
+                self.profiler = None
+                self._sleep_saved_buffers = {}
+                self._step_lora_state = {}
+            return
+
         owns_parallel = getattr(self, "_owns_parallel", True)
         unified_mode = is_unified(getattr(self, "od_config", None))
         lora_error = None
@@ -2094,9 +2165,7 @@ class CustomPipelineWorkerExtension:
         # Clean up old pipeline
         model_runner = cast(DiffusionModelRunner, worker.model_runner)
         if is_unified(worker.od_config):
-            if worker.lora_manager is not None:
-                worker.lora_manager.close()
-                worker.lora_manager = None
+            _close_lora_manager(worker)
             model_runner.close_weight_runtime()
             gc.collect()
             current_omni_platform.empty_cache()
@@ -2407,7 +2476,7 @@ class WorkerProc:
             forward_error = exc
             raise
         finally:
-            if not self._wait_chunk_outputs():
+            if not weight_runtime_failed() and not self._wait_chunk_outputs():
                 # Returning an error while old chunks remain queued would allow
                 # the same request id to be reused before its output retires.
                 # Stop this Worker; the failure monitor tears down the group.
@@ -2590,13 +2659,15 @@ class WorkerProc:
         if collect_rank_status:
             from vllm_omni.distributed.weight_sharing.runtime import CONTROL_METHOD, RANK_RESULTS_KEY
 
-            if method == CONTROL_METHOD:
+            if method in (CONTROL_METHOD, "weight_memory_report"):
                 status[RANK_RESULTS_KEY] = result
             rank_statuses = self._gather_rpc_rank_statuses(status)
             if should_reply:
                 if rank_vote:
                     world_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
                     result = [item["bool_result"] for item in rank_statuses] if len(rank_statuses) == world_size else []
+                elif method == "weight_memory_report":
+                    result = [item[RANK_RESULTS_KEY] for item in rank_statuses]
                 elif method == CONTROL_METHOD:
                     result = {RANK_RESULTS_KEY: [item[RANK_RESULTS_KEY] for item in rank_statuses]}
                 return (
@@ -2763,7 +2834,7 @@ class WorkerProc:
         sharing_registry: ConsumerWorkerRegistry | None = None,
         parent_pid: int | None = None,
     ) -> None:
-        """Worker initialization and execution loops."""
+        """Run one worker and bypass unsafe native finalizers after terminal failure."""
         if sharing_registry is not None and not sharing_registry.register(rank):
             return  # Parent sealed the sharing group before this worker started.
 
@@ -2825,6 +2896,9 @@ class WorkerProc:
                     worker_proc.shutdown()
                 except Exception as exc:
                     logger.warning("Worker %d: Shutdown encountered an error: %s", rank, exc)
+                finally:
+                    if weight_runtime_failed():
+                        os._exit(1)
                 worker_proc.context.term()
             else:
                 # In case of signal interrupting worker_proc initialization
@@ -2919,6 +2993,7 @@ class WorkerWrapperBase:
             The worker class (potentially extended)
         """
         worker_class = self.base_worker_class
+        self._extension_methods: frozenset[str] = frozenset()
 
         # If custom pipeline initialization is requested, use CustomPipelineWorkerExtension.
         if self.uses_custom_pipeline:
@@ -2931,7 +3006,12 @@ class WorkerWrapperBase:
                 worker_extension_cls = resolve_obj_by_qualname(self.worker_extension_cls)
             else:
                 worker_extension_cls = self.worker_extension_cls
-            extended_calls = []
+            extended_calls = [
+                attr
+                for attr in dir(worker_extension_cls)
+                if not attr.startswith("__") and callable(getattr(worker_extension_cls, attr))
+            ]
+            self._extension_methods = frozenset(extended_calls)
 
             if worker_extension_cls not in worker_class.__bases__:
                 # Check for conflicts between worker and extension
@@ -2944,9 +3024,6 @@ class WorkerWrapperBase:
                             f"{attr}, which may conflict with worker extension "
                             f"class {worker_extension_cls}."
                         )
-                    if callable(getattr(worker_extension_cls, attr)):
-                        extended_calls.append(attr)
-
                 # Dynamically inherit the worker extension class
                 class_name = f"{worker_class.__name__}With{worker_extension_cls.__name__}"
                 worker_class = type(class_name, (worker_extension_cls, worker_class), {})
@@ -3031,7 +3108,11 @@ class WorkerWrapperBase:
 
     def execute_method(self, method: str | bytes, *args, **kwargs) -> Any:
         """
-        Execute a method on the worker.
+        Execute a worker method, authorizing extension calls in the weight runtime.
+
+        Extension arguments and results retain their upstream arbitrary types.
+        Custom pipeline reinitialization closes/rebuilds runtime and runs outside
+        the execution scope. Legacy and dummy loads retain direct invocation.
 
         Args:
             method: Method name (str) or serialized callable (bytes)
@@ -3049,6 +3130,14 @@ class WorkerWrapperBase:
             #    query to `self.worker`, the method will be called on the worker
             assert isinstance(method, str), "Method must be str"
             func = getattr(self.worker, method)
+            if method in self._extension_methods and (
+                getattr(func, "__func__", func) is not CustomPipelineWorkerExtension.re_init_pipeline
+            ):
+                handle = getattr(getattr(self.worker, "model_runner", None), "weight_runtime", None)
+                runtime = getattr(handle, "runtime", None)
+                if runtime is not None:
+                    with runtime.execution():
+                        return func(*args, **kwargs)
             return func(*args, **kwargs)
 
         except Exception as e:

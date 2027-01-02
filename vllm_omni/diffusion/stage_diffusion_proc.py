@@ -179,12 +179,13 @@ class StageDiffusionProc:
         request_id: str,
         prompt: Any,
         sampling_params_dict: dict,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         on_request_started: Callable[[OmniRequestOutput], Awaitable[None]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
     ) -> OmniRequestOutput:
         """Build a diffusion request and consume DiffusionEngine.step_streaming() to completion."""
+        assert self._engine is not None
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
 
         request = OmniDiffusionRequest(
@@ -218,11 +219,12 @@ class StageDiffusionProc:
         request_id: str,
         prompt: Any,
         sampling_params_dict: dict,
-        kv_sender_info: dict[str, Any] | None = None,
+        kv_sender_info: dict[int, dict[str, Any]] | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         payload_sender_info: dict[str, Any] | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Process a streaming diffusion request and yield the results from DiffusionEngine.step_streaming()."""
+        assert self._engine is not None
         sampling_params = OmniDiffusionSamplingParams.from_dict(sampling_params_dict)
 
         request = OmniDiffusionRequest(
@@ -274,6 +276,7 @@ class StageDiffusionProc:
             return getattr(self._engine, method)(*args, **(kwargs or {}))
 
         loop = asyncio.get_running_loop()
+        assert self._engine is not None
 
         async def run_executor(method: Callable[..., Any], *method_args: Any) -> Any:
             """Finish a worker-thread RPC before propagating task cancellation."""
@@ -435,6 +438,8 @@ class StageDiffusionProc:
 
         encoder = OmniMsgpackEncoder()
         decoder = OmniMsgpackDecoder()
+        assert self._engine is not None
+        engine = self._engine
 
         tasks: dict[str, asyncio.Task] = {}
         # Expose the live task dict so :attr:`queue_length` (used by the
@@ -451,7 +456,7 @@ class StageDiffusionProc:
             request_id: str,
             prompt: Any,
             sampling_params_dict: dict,
-            kv_sender_info: dict[str, Any] | None = None,
+            kv_sender_info: dict[int, dict[str, Any]] | None = None,
             kv_transfer_params: dict[str, Any] | None = None,
             payload_sender_info: dict[str, Any] | None = None,
         ) -> None:
@@ -568,6 +573,22 @@ class StageDiffusionProc:
         # Preserve ordinary RPC order while recv handles playback and aborts.
         rpc_task = asyncio.create_task(_rpc_worker(), name="diffusion-rpc-worker")
 
+        from vllm_omni.diffusion.weight_management.observability import MemoryReportCollector
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        async def collect_memory() -> None:
+            collector = MemoryReportCollector()
+            while True:
+                reports = await collector.collect(
+                    partial(engine.collective_rpc, "weight_memory_report"), self._executor, logger
+                )
+                if reports is not None:
+                    await response_socket.send(
+                        encoder.encode({"type": "metrics", "metrics": {"weight_memory": reports}})
+                    )
+                await asyncio.sleep(30)
+
+        memory_task = asyncio.create_task(collect_memory()) if is_unified(self._od_config) else None
         try:
             while True:
                 # Await recv and fatal_event concurrently so the loop wakes
@@ -677,10 +698,12 @@ class StageDiffusionProc:
             raise
 
         finally:
-            rpc_task.cancel()
-            for task in tasks.values():
+            cleanup_tasks = [rpc_task, *tasks.values()]
+            if memory_task is not None:
+                cleanup_tasks.append(memory_task)
+            for task in cleanup_tasks:
                 task.cancel()
-            await asyncio.gather(rpc_task, *tasks.values(), return_exceptions=True)
+            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -864,6 +887,11 @@ class StageDiffusionProcManager:
     CoreEngineProcManager while keeping diffusion's custom wire protocol.
     """
 
+    def _configure_executor(self, od_config: OmniDiffusionConfig) -> None:
+        self.distributed_executor_backend = od_config.distributed_executor_backend
+        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+        self.weight_cleanup = DiffusionExecutor.needs_weight_cleanup(od_config)
+
     def __init__(
         self,
         *,
@@ -876,7 +904,7 @@ class StageDiffusionProcManager:
         omni_stage_id: int | None = None,
         omni_replica_id: int = 0,
     ) -> None:
-        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+        self._configure_executor(od_config)
         handshake_address = handshake_address or get_open_zmq_ipc_path()
         addresses = addresses or EngineZmqAddresses(
             inputs=[get_open_zmq_ipc_path()],
@@ -905,7 +933,6 @@ class StageDiffusionProcManager:
             },
         )
         self.proc = proc
-        self.distributed_executor_backend = od_config.distributed_executor_backend
         self.addresses = addresses
         self.manager_stopped = False
         self.failed_proc_name: str | None = None
@@ -938,7 +965,7 @@ class StageDiffusionProcManager:
     ) -> StageDiffusionProcManager:
         """Launch a headless diffusion backend that connects to head-owned sockets."""
         self = cls.__new__(cls)
-        self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
+        self._configure_executor(od_config)
         ctx = get_mp_context()
         proc = ctx.Process(
             target=StageDiffusionProc.run_diffusion_proc,
@@ -956,7 +983,6 @@ class StageDiffusionProcManager:
         )
         proc.start()
         self.proc = proc
-        self.distributed_executor_backend = od_config.distributed_executor_backend
         self.addresses = addresses
         self.manager_stopped = False
         self.failed_proc_name = None

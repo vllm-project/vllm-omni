@@ -1,5 +1,11 @@
 # CPU Offloading
 
+The contracts below apply to the default `legacy` backend. Supported pipelines
+can opt into the separate
+[unified weight management runtime](../../module/diffusion/weight_management.md).
+See the [offload policy reference](../../../user_guide/diffusion/cpu_offload.md#unified-weight-management)
+for configuration and migration.
+
 This document defines the shared architecture for diffusion CPU offloading.
 The offload strategies have separate user and design pages:
 

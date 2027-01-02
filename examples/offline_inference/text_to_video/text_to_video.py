@@ -357,6 +357,14 @@ def parse_args() -> argparse.Namespace:
         default=300,
         help="Timeout for initializing a single stage in seconds (default: 300s).",
     )
+    parser.add_argument("--weight-backend", choices=["legacy", "unified"], help="Diffusion weight implementation.")
+    offload = parser.add_mutually_exclusive_group()
+    offload.add_argument(
+        "--diffusion-offload",
+        choices=["none", "module", "layerwise", "distributed-layerwise"],
+        help="CPU offload preset for the unified weight backend.",
+    )
+    offload.add_argument("--diffusion-offload-policy", help="Unified component policy as JSON.")
     parser.add_argument(
         "--enable-cpu-offload",
         action="store_true",
@@ -615,6 +623,9 @@ def main():
     )
     if args.custom_pipeline_args is not None:
         omni_kwargs["custom_pipeline_args"] = args.custom_pipeline_args
+    for key in ("weight_backend", "diffusion_offload", "diffusion_offload_policy"):
+        if (value := getattr(args, key)) is not None:
+            omni_kwargs[key] = value
     if args.deploy_config:
         omni_kwargs["deploy_config"] = args.deploy_config
     if args.boundary_ratio is not None:

@@ -19,25 +19,30 @@ def clean_prompt_cache_environment(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("setting", "value"),
+    ("setting", "value", "guidance"),
     [
-        ("additional_config", {"minimax_h3_file_backed_offload": True}),
-        ("diffusion_offload_config", {}),
-        ("enable_cpu_offload", True),
-        ("enable_submodule_offload", True),
-        ("enable_prompt_embed_cache", True),
-        ("enable_layerwise_offload", True),
-        ("enable_distributed_layerwise_offload", True),
-        ("dlo_host_registration_limit_gib", 1.0),
-        ("host_weight_runtime_mode", "preferred"),
-        ("host_weight_runtime_root", "/tmp/host-weights"),
+        ("diffusion_offload_config", {}, "requires 'mode'"),
+        ("additional_config", {"minimax_h3_file_backed_offload": True}, "requires --weight-backend legacy"),
+        ("enable_submodule_offload", True, "enable_submodule_offload"),
+        ("dlo_host_registration_limit_gib", 1.0, "--diffusion-host-registration-limit-gib"),
+        ("host_weight_runtime_mode", "preferred", "remove --host-weight-runtime-mode"),
+        ("host_weight_runtime_root", "/tmp/host-weights", "remove --host-weight-runtime-mode"),
     ],
 )
-def test_unified_rejects_legacy_offload_settings(setting, value):
-    field = "minimax_h3_file_backed_offload" if setting == "additional_config" else setting
-    with pytest.raises(ConfigError, match=field) as error:
+def test_unified_rejects_obsolete_legacy_controls_with_migration_guidance(setting, value, guidance):
+    with pytest.raises(ConfigError) as error:
         OmniDiffusionConfig(weight_backend="unified", **{setting: value})
-    assert "--weight-backend legacy" in str(error.value)
+    assert guidance in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "setting", ["enable_cpu_offload", "enable_layerwise_offload", "enable_distributed_layerwise_offload"]
+)
+def test_unified_translates_legacy_enablement(setting):
+    config = OmniDiffusionConfig(weight_backend="unified", **{setting: True})
+    from vllm_omni.diffusion.weight_management.policy import cached_policy
+
+    assert cached_policy(config).origin.kind == "legacy"
 
 
 @pytest.mark.parametrize("projected", [False, True], ids=["direct", "projection"])
@@ -51,16 +56,24 @@ def test_unified_normalizes_registration_limit_before_admission(projected, limit
         config = factory(**options)
         assert config.dlo_host_registration_limit_gib == 0.0
     else:
-        with pytest.raises(ConfigError, match="dlo_host_registration_limit_gib"):
+        with pytest.raises(ConfigError, match="--dlo-host-registration-limit-gib is not used"):
             factory(**options)
 
 
 @pytest.mark.parametrize("setting", ["OMNI_DIFFUSION_PROMPT_EMBED_CACHE", "OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE"])
 @pytest.mark.parametrize("value", ["", "0", "1"])
-def test_unified_rejects_prompt_cache_environment(monkeypatch, setting, value):
+def test_unified_folds_valid_prompt_cache_environment(monkeypatch, setting, value):
     monkeypatch.setenv(setting, value)
-    with pytest.raises(ConfigError, match=setting):
-        OmniDiffusionConfig(weight_backend="unified")
+    valid = value == "1" or (setting == "OMNI_DIFFUSION_PROMPT_EMBED_CACHE" and value == "0")
+    if valid:
+        config = OmniDiffusionConfig(weight_backend="unified")
+        if setting.endswith("_SIZE"):
+            assert config.prompt_embed_cache_size == 1
+        else:
+            assert config.enable_prompt_embed_cache is (value == "1")
+    else:
+        with pytest.raises(ConfigError, match=setting):
+            OmniDiffusionConfig(weight_backend="unified")
 
 
 @pytest.mark.parametrize("value", [None, "legacy", "unified"])
@@ -141,10 +154,6 @@ def test_cli_propagation(value):
     argv = ["serve", "test-model", "--omni"]
     if value is not None:
         argv += ["--weight-backend", value]
-    if value == "unified":
-        with pytest.raises(SystemExit):
-            parser.parse_args(argv)
-        return
     args = parser.parse_args(argv)
     assert args.weight_backend == value
     stage = StageConfigFactory.create_default_diffusion(args.get_explicit_kwargs_dict())[0]
@@ -185,7 +194,7 @@ def test_yaml_propagation_and_cli_precedence(tmp_path, value):
 
 
 def test_unified_rejects_legacy_policy_config_from_kwargs():
-    with pytest.raises(ConfigError, match="diffusion_offload_config"):
+    with pytest.raises(ConfigError, match="requires 'mode'"):
         OmniDiffusionConfig.from_kwargs(weight_backend="unified", diffusion_offload_config={})
 
 
@@ -329,7 +338,7 @@ def test_yaml_rejects_legacy_policy_before_parsing(tmp_path):
     deploy.write_text(
         "pipeline: dreamzero\nstages:\n  - stage_id: 0\n    weight_backend: unified\n    diffusion_offload_config: {}\n"
     )
-    with pytest.raises(ConfigError, match="diffusion_offload_config"):
+    with pytest.raises(ConfigError, match="requires 'mode'"):
         VllmOmniConfig.from_pipeline_config(resolve_pipeline_config("dreamzero"), deploy_config_path=str(deploy))
 
 
@@ -348,8 +357,8 @@ def test_unified_normalizes_boolean_strings(projected):
     accepted = factory(weight_backend="unified", enable_cpu_offload="false", enable_prompt_embed_cache="0")
     assert accepted.enable_cpu_offload is False
     assert accepted.enable_prompt_embed_cache is False
-    with pytest.raises(ConfigError, match="enable_cpu_offload"):
-        factory(weight_backend="unified", enable_cpu_offload="true")
+    translated = factory(weight_backend="unified", enable_cpu_offload="true")
+    assert translated.enable_cpu_offload is True
 
 
 def test_failed_second_worker_in_init_device_preserves_first_worker_groups(worker_environment, monkeypatch):

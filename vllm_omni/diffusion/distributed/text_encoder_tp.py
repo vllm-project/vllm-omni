@@ -122,18 +122,15 @@ def _shard_linear(src: nn.Linear, style: str, group: GroupCoordinator, *, gather
         cls, in_features, out_features = RowShardedLinear, src.in_features // tp_size, src.out_features
         part = slice(tp_rank * in_features, (tp_rank + 1) * in_features)
         weight, bias = src.weight[:, part], src.bias
-    dst = skip_init(
-        cls,
-        in_features,
-        out_features,
-        bias=src.bias is not None,
-        device=src.weight.device,
-        dtype=src.weight.dtype,
-    )
-    with torch.no_grad():
-        dst.weight.copy_(weight)
-        if bias is not None:
-            dst.bias.copy_(bias)
+    options = dict(bias=src.bias is not None, device=src.weight.device, dtype=src.weight.dtype)
+    if src.weight.is_meta:
+        dst = cls(in_features, out_features, **options)
+    else:
+        dst = skip_init(cls, in_features, out_features, **options)
+        with torch.no_grad():
+            dst.weight.copy_(weight)
+            if bias is not None:
+                dst.bias.copy_(bias)
     dst.requires_grad_(src.weight.requires_grad)
     if isinstance(dst, (RowShardedLinear, GatherShardedLinear, WeightGatherLinear)):
         dst.tp_group = group

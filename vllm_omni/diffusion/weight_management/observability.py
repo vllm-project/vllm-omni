@@ -194,6 +194,17 @@ def log_startup_summary(handle: object) -> None:
     )
 
 
+_MemoryRPC = Callable[[], Sequence[WeightMemoryReport | None | list[WeightMemoryReport | None]]]
+
+
+def _rank_reports(
+    rpc: _MemoryRPC,
+) -> Sequence[WeightMemoryReport | None]:
+    """Unwrap the single multiprocess reply or accept individual rank replies."""
+    replies = rpc()
+    return [report for reply in replies for report in (reply if isinstance(reply, list) else (reply,))]
+
+
 class MemoryReportCollector:
     """Throttle worker RPCs and publish only changed snapshots."""
 
@@ -211,7 +222,7 @@ class MemoryReportCollector:
 
     async def collect(
         self,
-        rpc: Callable[[], Sequence[WeightMemoryReport | None]],
+        rpc: _MemoryRPC,
         executor: Executor | None,
         logger: logging.Logger,
     ) -> list[dict[str, object]] | None:
@@ -224,7 +235,7 @@ class MemoryReportCollector:
         self._collecting = True
         self._next_collection = now + 30
         try:
-            future = asyncio.get_running_loop().run_in_executor(executor, rpc)
+            future = asyncio.get_running_loop().run_in_executor(executor, _rank_reports, rpc)
             try:
                 reports = await asyncio.shield(future)
             except asyncio.CancelledError:

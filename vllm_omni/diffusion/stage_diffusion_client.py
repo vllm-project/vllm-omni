@@ -191,6 +191,7 @@ class StageDiffusionClient(StageClientBase):
         # Background thread to detect silent process death (SIGKILL, segfault)
         # where the subprocess cannot send the ZMQ death sentinel.
         # Mirrors MPClient.start_engine_core_monitor() in vLLM.
+        assert self._proc_manager is not None
         proc = self._proc_manager.proc
         self_ref = weakref.ref(self)
 
@@ -559,13 +560,7 @@ class StageDiffusionClient(StageClientBase):
                 result = self._rpc_results.pop(rpc_id, _MISSING_RPC_RESULT)
                 if result is not _MISSING_RPC_RESULT:
                     return result
-                proc = self._proc_manager.proc
-                if self._engine_dead or not proc.is_alive():
-                    self._engine_dead = True
-                    raise EngineDeadError(
-                        f"StageDiffusionProc died while waiting for "
-                        f"collective_rpc '{method}' (exit code {proc.exitcode})"
-                    )
+                self.check_health()
                 if deadline is not None and time.monotonic() > deadline:
                     raise TimeoutError(f"collective_rpc_async '{method}' timed out after {timeout}s")
                 # Block (async) until data arrives on the ZMQ response
@@ -597,6 +592,13 @@ class StageDiffusionClient(StageClientBase):
                 f"Stage-{self.stage_id} diffusion subprocess is not alive (exit code: {proc.exitcode})."
             )
 
+    @property
+    def shutdown_grace_s(self) -> float:
+        manager = self._proc_manager
+        if manager and manager.uses_multiproc and (current_omni_platform.is_npu() or manager.weight_cleanup):
+            return 80.0
+        return 0.0
+
     def shutdown(self) -> None:
         self._shutting_down = True
         shutdown_requested = False
@@ -619,10 +621,10 @@ class StageDiffusionClient(StageClientBase):
                         10.0,
                     )
                     self._proc_manager.shutdown(timeout=10.0)
-            elif current_omni_platform.is_npu() and self._proc_manager.uses_multiproc:
+            elif self.shutdown_grace_s:
                 # Allow the executor's 60s worker grace, its two 5s escalation
                 # windows, and stage finalization before signalling the tree.
-                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=80.0)
+                stopped = shutdown_requested and self._proc_manager.wait_for_shutdown(timeout=self.shutdown_grace_s)
                 if not stopped:
                     self._proc_manager.shutdown(timeout=10.0)
             else:

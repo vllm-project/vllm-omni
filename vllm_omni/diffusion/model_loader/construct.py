@@ -26,7 +26,8 @@ from vllm_omni.diffusion.weight_management.errors import ConstructionError, Life
 from vllm_omni.diffusion.weight_management.interfaces import WeightBackend
 from vllm_omni.diffusion.weight_management.loader.checkpoint import CheckpointMetadata, detect_format, inspect_file
 from vllm_omni.diffusion.weight_management.loader.context import StructureContext, current_context, swap_meta_parameter
-from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable
+from vllm_omni.diffusion.weight_management.loader.rules.types import RuleTable as RuleTable
+from vllm_omni.diffusion.weight_management.loader.rules.types import RuntimeDtype as RuntimeDtype
 from vllm_omni.diffusion.weight_management.loader.trap import call_location
 from vllm_omni.diffusion.weight_management.startup import process_weight_backend
 

@@ -2301,6 +2301,8 @@ def initialize_diffusion_stage(
     metadata: StageMetadata,
     stage_init_timeout: int,
     use_inline: bool = False,
+    *,
+    deployment_id: str | None = None,
 ) -> Any:
     """Build a diffusion stage client.
 
@@ -2310,10 +2312,12 @@ def initialize_diffusion_stage(
         metadata: Extracted stage metadata.
         stage_init_timeout: Timeout in seconds for stage initialization handshake
         use_inline: If True, uses the inline diffusion client instead of subprocess.
+        deployment_id: Runtime identity propagated to diffusion workers.
     """
     from vllm_omni.diffusion.stage_diffusion_client import create_diffusion_client
 
     od_config = build_diffusion_config(model, stage_cfg, metadata)
+    od_config.deployment_id = deployment_id
     # Startup-only carrier: the manager retains ownership and the executor
     # removes this registry before od_config is serialized in request RPCs.
     setattr(od_config, "_sharing_worker_registry", getattr(stage_cfg, "_sharing_worker_registry", None))

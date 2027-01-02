@@ -426,6 +426,14 @@ storage. The planner accounts for rounding, alignment, and staging when
 direct host registration is unavailable. Placement is fixed before hooks
 are installed.
 
+### AllGather unit runtime
+
+Ranks verify the group and collective signature before consuming a ring
+slot. The runtime waits for the device transfer and collective before
+exposing a complete unit. If execution fails after collective submission,
+buffers that may still be in use stay alive until process exit. The worker
+must exit instead of scheduling further collectives on that group.
+
 ## Writing and finalization
 
 The loader derives read order and ownership from the placement plan.
@@ -444,3 +452,18 @@ catalog. A dynamic adapter change invalidates cached projections through
 the weight generation counter. See `tests/diffusion/weight_management/loader/`
 for bounded reads, final manifests, online quantization, HSDP and overlay
 tests.
+
+## Startup and execution
+
+The default backend remains legacy. With unified loading, the worker
+uses one resolved policy for construction, host admission, device
+placement and request execution. Ranks confirm readiness before writes
+and confirm commit before compilation. A failure before handoff closes
+the startup transaction. The model runner owns the committed runtime
+and enters its execution scope for each request or step.
+
+Weight reports distinguish host mappings, physical memory samples and
+device resources. Summing per-process resident bytes can count a shared
+mapping more than once. Use the proportional memory fields when comparing
+workers. See `tests/diffusion/weight_management/test_startup_faults.py`
+and `tests/metrics/test_weight_memory_exporter.py`.

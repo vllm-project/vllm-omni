@@ -51,3 +51,10 @@ per-token arrays unless the caller explicitly requests them.
 
 Test registration, label sets, units, lifecycle resets, and representative
 multi-stage emission.
+
+Unified diffusion memory collection uses metrics-only stage outputs. The
+orchestrator stores the latest replica and rank snapshots and removes them when
+a replica leaves or the engine stops. One locked, immutable collector snapshot
+keeps worker values and machine totals consistent in both ordinary and
+multiprocess API scrapes. [Diffusion weight memory](../metrics.md#path-6-diffusion-weight-memory)
+defines the six Gauge families, fixed label domains, and accounting boundaries.
