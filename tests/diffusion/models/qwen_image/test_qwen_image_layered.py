@@ -18,8 +18,11 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+@pytest.mark.parametrize("num_outputs", [1, 3])
 @pytest.mark.parametrize("output_type", [None, "latent"], ids=["default", "latent"])
-def test_qwen_image_layered_forward_output_type(mocker: MockerFixture, output_type: str | None) -> None:
+def test_qwen_image_layered_forward_output_type(
+    mocker: MockerFixture, output_type: str | None, num_outputs: int
+) -> None:
     pipeline = QwenImageLayeredPipeline.__new__(QwenImageLayeredPipeline)
     nn.Module.__init__(pipeline)
     pipeline.device = torch.device("cpu")
@@ -29,7 +32,9 @@ def test_qwen_image_layered_forward_output_type(mocker: MockerFixture, output_ty
     pipeline.scheduler = FlowMatchEulerDiscreteScheduler()
     pipeline.transformer = SimpleNamespace(in_channels=4, guidance_embeds=False)
     pipeline.text_encoder = SimpleNamespace(dtype=torch.float32)
-    decode = mocker.Mock(return_value=(torch.zeros(2, 4, 1, 16, 16),))
+    decode = mocker.Mock(
+        side_effect=lambda latents, return_dict: (latents.mean((1, 3, 4), True).expand(-1, 4, 1, 16, 16),)
+    )
     pipeline.vae = SimpleNamespace(
         dtype=torch.float32,
         config=SimpleNamespace(z_dim=1, latents_mean=[0.0], latents_std=[1.0]),
@@ -37,9 +42,10 @@ def test_qwen_image_layered_forward_output_type(mocker: MockerFixture, output_ty
     )
     pipeline.image_processor = VaeImageProcessor(vae_scale_factor=16)
 
-    denoised = torch.arange(12, dtype=torch.float32).reshape(1, 3, 4)
+    input_and_layer_values = torch.tensor([[0.0, -1.0, -0.6], [0.0, -0.2, 0.2], [0.0, 0.6, 1.0]])[:num_outputs]
+    denoised = input_and_layer_values.unsqueeze(-1).repeat(1, 1, 4)
     mocker.patch.object(pipeline, "check_cfg_parallel_validity", return_value=True)
-    mocker.patch.object(pipeline, "encode_prompt", return_value=(torch.zeros(1, 2, 4), None))
+    mocker.patch.object(pipeline, "encode_prompt", return_value=(torch.zeros(num_outputs, 2, 4), None))
     mocker.patch.object(pipeline, "diffuse", return_value=denoised)
     request = OmniDiffusionRequest(
         request_id="qwen-image-layered-output",
@@ -55,6 +61,7 @@ def test_qwen_image_layered_forward_output_type(mocker: MockerFixture, output_ty
             height=16,
             width=16,
             layers=2,
+            num_outputs_per_prompt=num_outputs,
             num_inference_steps=1,
             true_cfg_scale=1.0,
             latents=torch.zeros_like(denoised),
@@ -69,6 +76,6 @@ def test_qwen_image_layered_forward_output_type(mocker: MockerFixture, output_ty
         decode.assert_not_called()
     else:
         decode.assert_called_once()
-        (layers,) = result.output
-        assert len(layers) == 2
-        assert all(layer.mode == "RGBA" and layer.size == (16, 16) for layer in layers)
+        pixels = [[layer.getpixel((0, 0))[0] for layer in layers] for layers in result.output]
+        assert pixels == [[0, 51], [102, 153], [204, 255]][:num_outputs]
+        assert all(layer.mode == "RGBA" and layer.size == (16, 16) for layers in result.output for layer in layers)
