@@ -90,6 +90,12 @@ remain aligned across draft rejections. Models using base
 `execute_model()` to `sample_tokens()` so per-step state updates exclude
 rejected draft rows.
 
+Qwen2.5-Omni excludes the closing token from Talker conditioning at a
+stop or length limit. Speculative verification can produce a hidden row
+for that token even though ordinary decoding finishes before its next
+forward pass. The Talker uses text EOS followed by PAD, including when the
+length limit leaves no reply rows.
+
 A request can also opt into its own last-layer hidden states with
 `SamplingParams.extra_args["return_hidden_states"]`, which the engine-core
 side lifts onto `OmniEngineCoreRequest.return_hidden_states`. RL teacher
