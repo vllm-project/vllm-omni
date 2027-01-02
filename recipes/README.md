@@ -191,6 +191,7 @@ the local URL printed in the terminal.
 | [`OpenBMB/MiniCPM-o-5_5-950DT.md`](./OpenBMB/MiniCPM-o-5_5-950DT.md) | Realtime duplex with text and speech output | 1x Ascend 950DT |
 | [`OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md`](./OpenBMB/MiniCPM-o-5_5-RTX-PRO-6000.md) | Realtime duplex with text and speech output | 1x NVIDIA RTX PRO 6000 96GB |
 | [`OpenBMB/VoxCPM2.md`](./OpenBMB/VoxCPM2.md) | Online + offline TTS with native AR pipeline (48 kHz, 30+ languages) | 1x RTX 4090 24GB / 1x Ascend 910B3 64GB |
+| [`OpenBMB/VoxCPM2-MI300X.md`](./OpenBMB/VoxCPM2-MI300X.md) | Offline and online native AR synthesis, voice cloning, and 48 kHz PCM streaming | 1x AMD Instinct MI300X (ROCm 10.0) |
 | [`OpenMOSS/MOSS-TTS.md`](./OpenMOSS/MOSS-TTS.md) | Online + offline multilingual TTS (MOSS-TTS family, 8B) | 1x H100 80GB |
 | [`OpenMOSS/MOSS-TTS-Realtime-RTX5060Ti-16GB.md`](./OpenMOSS/MOSS-TTS-Realtime-RTX5060Ti-16GB.md) | Streaming voice-cloned TTS baseline | 1x RTX 5060 Ti 16GB |
 | [`OpenMOSS/MOSS-TTS-Nano-NPU.md`](./OpenMOSS/MOSS-TTS-Nano-NPU.md) | Online multilingual voice-cloned TTS | 1x Ascend 910B3 64GB |
