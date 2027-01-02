@@ -94,6 +94,7 @@ the local URL printed in the terminal.
 | [`depth-anything/Depth-Anything-3-B300.md`](./depth-anything/Depth-Anything-3-B300.md) | Multi-view depth and camera (intrinsics, extrinsics) estimation for video frames | 1x B300 288GB |
 | [`depth-anything/Video-Depth-Anything-H200.md`](./depth-anything/Video-Depth-Anything-H200.md) | Temporally consistent video depth estimation (relative and metric) | 1x H200 141GB |
 | [`Dexmal/DM1-Flash-H200.md`](./Dexmal/DM1-Flash-H200.md) | PiperX dual-arm action prediction over OpenPI | 1x H200 141GB |
+| [`Dexmal/DM1-Flash-NPU.md`](./Dexmal/DM1-Flash-NPU.md) | PiperX dual-arm action prediction over OpenPI | 1x Ascend 950DT 96GB |
 | [`Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) | Refine a 768p draft to UHD with its AAC soundtrack | 1x B300 |
 | [`Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md) | Regenerate a 768P MiniMax-H3 draft at 2560x1440 (Open-H3-Regenerate-2K) | 2x H200 141GB |
 | [`FastVideo/FastH3.md`](./FastVideo/FastH3.md) | FastH3 four-step Preview V1 T2VA adapter | CUDA with a compatible dense or VSA attention backend |
