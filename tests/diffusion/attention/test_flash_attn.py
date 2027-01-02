@@ -1713,6 +1713,30 @@ def test_npu_noncausal_without_explicit_mask_stays_unmasked(monkeypatch):
     assert captured["attn_mask"] is None
 
 
+@pytest.mark.parametrize(("env_value", "expected"), [(None, False), ("0", False), ("1", True)])
+@pytest.mark.cpu
+def test_npu_fallback_forwards_la_preprocess_switch(monkeypatch, env_value, expected):
+    if env_value is None:
+        monkeypatch.delenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", env_value)
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured.update(kwargs)
+        return torch.zeros_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    q = torch.randn(1, 4, 2, 4)
+
+    _npu_impl(causal=False).forward_fa_npu(q, q, q)
+
+    if expected:
+        assert captured["fused_preprocess"] is True
+    else:
+        assert "fused_preprocess" not in captured
+
+
 # --- Test group D: laser input pre-scaling in _forward_prefix_kv_slice_npu --
 
 
@@ -1782,6 +1806,92 @@ def test_prefix_kv_slice_no_scaling_without_factor(monkeypatch):
     torch.testing.assert_close(captured["query"], q)
     assert captured["scale"] == pytest.approx(0.5)
     torch.testing.assert_close(out, torch.ones(1, 8, 2, 4))
+
+
+@pytest.mark.parametrize(("env_value", "expected"), [(None, False), ("0", False), ("1", True)])
+@pytest.mark.cpu
+def test_prefix_kv_slice_forwards_la_preprocess_switch(monkeypatch, env_value, expected):
+    if env_value is None:
+        monkeypatch.delenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", env_value)
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def fake_attention_forward(query, key, value, **kwargs):
+        captured.update(kwargs)
+        return torch.zeros_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=fake_attention_forward)
+    impl = _npu_impl()
+    q = torch.randn(1, 8, 2, 4)
+    cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+    extra = {
+        "cu_seqlens_q": cu,
+        "cu_seqlens_k": cu,
+        "max_seqlen_q": 5,
+        "max_seqlen_k": 5,
+    }
+
+    impl._forward_prefix_kv_slice_npu(q, q, q, extra)
+
+    if expected:
+        assert captured["fused_preprocess"] is True
+    else:
+        assert "fused_preprocess" not in captured
+
+
+@pytest.mark.parametrize("env_value", [None, "0", "1"])
+@pytest.mark.cpu
+def test_npu_fallback_skips_fused_preprocess_for_strict_old_mindiesd(monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", env_value)
+    captured: dict = {}
+
+    def strict_attention_forward(query, key, value, attn_mask=None, opt_mode=None, op_type=None, layout=None):
+        captured.update(attn_mask=attn_mask, opt_mode=opt_mode, op_type=op_type, layout=layout)
+        return torch.zeros_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=strict_attention_forward)
+    q = torch.randn(1, 4, 2, 4)
+
+    out = _npu_impl(causal=False).forward_fa_npu(q, q, q)
+
+    assert out.shape == q.shape
+    assert "fused_preprocess" not in captured
+
+
+@pytest.mark.parametrize("env_value", [None, "0", "1"])
+@pytest.mark.cpu
+def test_prefix_kv_slice_skips_fused_preprocess_for_strict_old_mindiesd(monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_OMNI_MINDIE_SD_LA_PREPROCESS", env_value)
+    monkeypatch.setenv("MINDIE_SD_FA_TYPE", "ascend_laser_attention")
+    captured: dict = {}
+
+    def strict_attention_forward(query, key, value, attn_mask=None, opt_mode=None, op_type=None, layout=None, scale=None):
+        captured.update(attn_mask=attn_mask, layout=layout, scale=scale)
+        return torch.zeros_like(query)
+
+    _fake_mindiesd(monkeypatch, attention_forward=strict_attention_forward)
+    impl = _npu_impl()
+    q = torch.randn(1, 8, 2, 4)
+    cu = torch.tensor([0, 5, 8], dtype=torch.int32)
+    extra = {
+        "cu_seqlens_q": cu,
+        "cu_seqlens_k": cu,
+        "max_seqlen_q": 5,
+        "max_seqlen_k": 5,
+    }
+
+    out = impl._forward_prefix_kv_slice_npu(q, q, q, extra)
+
+    assert out.shape == q.shape
+    assert "fused_preprocess" not in captured
 
 
 # --- Test group E: NPU piecewise block-causal attention ----------------------
