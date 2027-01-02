@@ -137,3 +137,25 @@ def test_traces_join_append_mappings_by_unit_seq_in_either_order(receipt_first):
             _progress(clock, stage_id=0, decision="listen")
     joined = [(row.audio_end_us, mappings.get((row.session_id, row.unit_seq))) for row in traces]
     assert joined == [(1_000_000, "chunk-1"), (2_000_000, None), (3_000_000, "chunk-3")]
+
+
+def test_a_standalone_vision_receipt_is_traced_like_an_audio_receipt():
+    clock, events = _receipt_clock()
+    rows = []
+    clock.on_receipt_trace = rows.append
+    for input_us, frame_id in [(1_000_000, None), (0, "frame-1"), (1_000_000, None)]:
+        unit = clock.new_unit(input_us=input_us, epoch=0)
+        if frame_id is not None:
+            unit.modality, unit.request_event_id = "vision", frame_id
+        clock.unit_submitted(unit)
+    _progress(clock, stage_id=0)
+    _progress(clock, stage_id=0, decision="listen")
+    _progress(clock, stage_id=0, decision="listen")
+    _progress(clock, stage_id=1)
+    assert [(e.audio_end_us, e.modality, e.request_event_id) for e in events] == [
+        (1_000_000, None, None),
+        (1_000_000, "vision", "frame-1"),
+        (2_000_000, None, None),
+    ]
+    assert rows == [ReceiptTrace("s", 1, 1_000_000), ReceiptTrace("s", 2, 1_000_000), ReceiptTrace("s", 3, 2_000_000)]
+    assert clock.dropped_receipt_traces == 0
