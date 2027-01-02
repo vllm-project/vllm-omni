@@ -318,7 +318,7 @@ class SparkARServingKVCache(AVCache):
             key = host[0][1]
             self._stager = _HostWindowStager(
                 device,
-                max_chunks=max(1, HISTORY_CHUNKS - self.gpu_chunks),
+                max_chunks=max(1, self.history_chunks - self.gpu_chunks),
                 rows=key.shape[1],
                 heads=key.shape[2],
                 head_dim=key.shape[3],

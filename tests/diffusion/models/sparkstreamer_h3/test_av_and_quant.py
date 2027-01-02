@@ -156,7 +156,7 @@ def test_triton_kernel_runs_only_when_asked_for(monkeypatch):
 
     monkeypatch.setattr(rola, "triton_block_sparse_attention", _record_triton)
     monkeypatch.setattr(rola, "sparse_attention", _record_legacy)
-    query = torch.zeros(1, 2, 64, 128, dtype=torch.bfloat16)
+    query = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, shape=(1, 2, 64, 128))
     for provider, expected in (("auto", "legacy"), ("triton", "triton"), ("torch", "legacy")):
         config = rola.SparkARServingRoLaConfig(enabled=True, provider=provider, fallback="error")
         rola.dispatch_sparse_attention(

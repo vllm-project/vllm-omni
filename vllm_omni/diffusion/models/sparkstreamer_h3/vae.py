@@ -143,41 +143,15 @@ def capture_with_resident_blocks(decoder, latent_height: int, latent_width: int,
 def replica_devices(
     media: torch.device, world: int, peak_growth: int, replica_bytes: int, margin: int = 2 << 30
 ) -> list[torch.device]:
-    free_by_index = _free_bytes_by_index()
     chosen = []
     for index in range(min(world, current_omni_platform.get_device_count())):
         device = torch.device(current_omni_platform.device_type, index)
         if device == media:
             continue
-        free = free_by_index.get(index)
-        if free is None:
-            continue
+        free, _ = current_omni_platform.get_device_memory(device)
         if free - peak_growth - replica_bytes > margin:
             chosen.append(device)
     return chosen
-
-
-def _free_bytes_by_index() -> dict[int, int]:
-    try:
-        from vllm.utils.import_utils import import_pynvml
-
-        nvml = import_pynvml()
-        nvml.nvmlInit()
-    except Exception:
-        return {}
-    try:
-        out = {}
-        for index in range(nvml.nvmlDeviceGetCount()):
-            info = nvml.nvmlDeviceGetMemoryInfo(nvml.nvmlDeviceGetHandleByIndex(index))
-            out[index] = int(info.free)
-        return out
-    except Exception:
-        return {}
-    finally:
-        try:
-            nvml.nvmlShutdown()
-        except Exception:
-            pass
 
 
 class GraphTiles:

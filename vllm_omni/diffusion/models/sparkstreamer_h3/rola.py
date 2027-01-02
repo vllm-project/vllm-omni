@@ -324,6 +324,12 @@ def triton_block_sparse_attention(
     return block_sparse_attention_lut(query, key, value, lut, maxk=maxk, block_size=block)
 
 
+def _use_triton(query: torch.Tensor, config: SparkARServingRoLaConfig) -> bool:
+    return (
+        query.is_cuda and query.dtype == torch.bfloat16 and query.shape[-1] in (64, 128) and config.provider == "triton"
+    )
+
+
 def dispatch_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -337,7 +343,7 @@ def dispatch_sparse_attention(
     prefix_rows: int,
     current_key_start: int,
 ) -> torch.Tensor:
-    if query.dtype == torch.bfloat16 and query.shape[-1] in (64, 128) and config.provider == "triton":
+    if _use_triton(query, config):
         return triton_block_sparse_attention(
             query,
             key,
@@ -353,6 +359,11 @@ def dispatch_sparse_attention(
             f"{query.dtype}, head_dim={query.shape[-1]}, provider={config.provider}); "
             "refusing to fall back to dense"
         )
+    if config.provider == "triton" and not query.is_cuda:
+        _provider_calls[f"{config.fallback}_fallback"] += 1
+        if config.fallback == "torch":
+            return _torch_block_sparse(query, key, value, block_map, block_size=config.block_size)
+        return F.scaled_dot_product_attention(query, key, value, dropout_p=0.0)
     return sparse_attention(
         query,
         key,
@@ -443,7 +454,7 @@ class SparkARServingRoLa(nn.Module):
                 key_viewmats=key_viewmats,
                 key_k=key_k,
             )
-        triton_route = query.dtype == torch.bfloat16 and query.shape[-1] in (64, 128) and config.provider == "triton"
+        triton_route = _use_triton(query, config)
         block_map, query_padded, key_padded, key_sizes = build_rola_block_map(
             sparse_query,
             sparse_key,

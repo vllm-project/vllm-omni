@@ -5,12 +5,10 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 from vllm.triton_utils import tl, triton
-
-from vllm_omni.platforms import current_omni_platform
-
-_ALLOCATOR_SET = False
 
 
 @triton.jit(do_not_specialize=["BH", "SQ", "SK", "NQ", "MAXK"])
@@ -66,17 +64,26 @@ def _bsa_fwd_tma(
     o_desc.store([pid_bh, pid_m * BLOCK, 0], acc.to(OUT.dtype.element_ty).reshape(1, BLOCK, D))
 
 
-def _ensure_allocator() -> None:
-    global _ALLOCATOR_SET
-    if not _ALLOCATOR_SET:
-        triton.set_allocator(
-            lambda size, alignment, stream: torch.empty(
-                size,
-                device=torch.device(current_omni_platform.device_type, torch.accelerator.current_device_index()),
-                dtype=torch.int8,
-            )
-        )
-        _ALLOCATOR_SET = True
+@contextlib.contextmanager
+def _tma_allocator(device: torch.device):
+    allocation = triton.runtime._allocation
+    slot = allocation._allocator
+    if slot.get() is not allocation._NULL_ALLOCATOR:
+        yield
+        return
+
+    def allocate(size, alignment, stream):
+        alignment = max(1, alignment)
+        buf = torch.empty(size + alignment - 1, device=device, dtype=torch.uint8)
+        if stream is not None and stream != torch.cuda.current_stream(device).cuda_stream:
+            buf.record_stream(torch.cuda.ExternalStream(stream, device=device))
+        return buf.narrow(0, -buf.data_ptr() % alignment, size)
+
+    token = slot.set(allocate)
+    try:
+        yield
+    finally:
+        slot.reset(token)
 
 
 def block_sparse_attention_tma(
@@ -91,28 +98,28 @@ def block_sparse_attention_tma(
     num_stages: int = 2,
     warp_specialize: bool = False,
 ) -> torch.Tensor:
-    _ensure_allocator()
     bh, sq, d = q_flat.shape
     sk = k_flat.shape[1]
     nq = lut_flat.shape[1]
     out = torch.empty_like(q_flat)
-    _bsa_fwd_tma[(nq, bh)](
-        q_flat,
-        k_flat,
-        v_flat,
-        lut_flat,
-        out,
-        bh,
-        sq,
-        sk,
-        nq,
-        maxk,
-        D=d,
-        BLOCK=block_size,
-        QK_SCALE=d**-0.5 * 1.4426950408889634,
-        STAGES=num_stages,
-        WS=warp_specialize,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
+    with _tma_allocator(q_flat.device):
+        _bsa_fwd_tma[(nq, bh)](
+            q_flat,
+            k_flat,
+            v_flat,
+            lut_flat,
+            out,
+            bh,
+            sq,
+            sk,
+            nq,
+            maxk,
+            D=d,
+            BLOCK=block_size,
+            QK_SCALE=d**-0.5 * 1.4426950408889634,
+            STAGES=num_stages,
+            WS=warp_specialize,
+            num_warps=num_warps,
+            num_stages=num_stages,
+        )
     return out

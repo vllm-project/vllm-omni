@@ -132,16 +132,18 @@ def fused_rope_prope(x, cos, sin, cam, *, rot=96, silu=False, out=None, rope=Tru
 
 
 def can_fuse(query, rotary, matrix) -> bool:
-    if torch.is_grad_enabled() or query.dtype != torch.bfloat16:
+    if torch.is_grad_enabled() or not query.is_cuda or query.dtype != torch.bfloat16:
         return False
-    if query.ndim != 4 or query.shape[-1] != 128:
+    if query.ndim != 4 or query.shape[-1] != 128 or query.stride(-1) != 1:
         return False
     if rotary is None or len(rotary) != 2:
         return False
-    cos = rotary[0]
+    cos, sin = rotary
+    if cos.shape != sin.shape or any(x.device != query.device or not x.is_contiguous() for x in rotary):
+        return False
     if cos.shape[-1] != 96 or cos.shape[0] != query.shape[2]:
         return False
-    if matrix is None or matrix.stride(1) != 16:
+    if matrix is None or matrix.device != query.device or matrix.stride(1) != 16:
         return False
     return True
 

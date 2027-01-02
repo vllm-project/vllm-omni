@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from collections.abc import Callable, Mapping
@@ -572,19 +571,12 @@ class _AdalnProjectionCache:
         self.proj = proj
         self.device = device
         self.resident = resident
-        self.entries: dict[str, tuple[Any, ...]] = {}
+        self.entries: dict[torch.Tensor, tuple[Any, ...]] = {}
         self.hits = 0
         self.misses = 0
         self.bytes = 0
         self._original_forward = proj.forward
         self._host_weight: torch.Tensor | None = None
-
-    @staticmethod
-    def _digest(t_emb: torch.Tensor) -> str:
-        source = t_emb.detach()
-        if source.device.type != "cpu":
-            source = source.cpu()
-        return hashlib.blake2b(source.contiguous().numpy().tobytes(), digest_size=16).hexdigest()
 
     def prepare_resident_parts(self) -> None:
         if self.resident:
@@ -621,14 +613,13 @@ class _AdalnProjectionCache:
             weight.data = self._host_weight
             del device_weight
 
-    def prime(self, pairs: list[tuple[str, torch.Tensor]]) -> None:
-        missing = [(key, t) for key, t in pairs if key not in self.entries]
-        if not missing:
-            return
+    def prime(self, plans: list[torch.Tensor]) -> None:
+        self.entries.clear()
+        self.bytes = 0
         if self.resident:
-            for key, t_emb in missing:
-                self.entries[key] = self._original_forward(t_emb)
-                self.bytes += sum(v.numel() * v.element_size() for v in self.entries[key])
+            for t_emb in plans:
+                self.entries[t_emb] = self._original_forward(t_emb)
+                self.bytes += sum(v.numel() * v.element_size() for v in self.entries[t_emb])
                 self.misses += 1
             return
         linear = self.proj.linear
@@ -640,9 +631,9 @@ class _AdalnProjectionCache:
             bias = getattr(linear, "bias", None)
             if isinstance(bias, torch.Tensor) and bias.device.type == "cpu":
                 bias.data = bias.detach().to(device_weight.device, copy=True)
-            for key, t_emb in missing:
+            for t_emb in plans:
                 value = self._original_forward(t_emb)
-                self.entries[key] = value
+                self.entries[t_emb] = value
                 self.bytes += sum(v.numel() * v.element_size() for v in value)
                 self.misses += 1
         finally:
@@ -650,16 +641,12 @@ class _AdalnProjectionCache:
             del device_weight
 
     def forward(self, t_emb: torch.Tensor) -> tuple[Any, ...]:
-        key = self._digest(t_emb)
-        cached = self.entries.get(key)
+        cached = self.entries.get(t_emb)
         if cached is not None:
             self.hits += 1
             return cached
         self.misses += 1
-        value = self._project(t_emb)
-        self.bytes += sum(v.numel() * v.element_size() for v in value)
-        self.entries[key] = value
-        return value
+        return self._project(t_emb)
 
     def report(self) -> str:
         return f"entries={len(self.entries)} hits={self.hits} misses={self.misses} cached={self.bytes / 2**20:.1f} MiB"
@@ -725,11 +712,10 @@ def prime(transformer: nn.Module, t_embs: list[torch.Tensor]) -> dict[str, int]:
     caches = getattr(transformer, "_adaln_precompute_caches", None) or []
     if not caches or not t_embs:
         return {"primed": 0, "plans": len(t_embs)}
-    pairs = [(_AdalnProjectionCache._digest(t), t) for t in t_embs]
     primed = 0
     for cache in caches:
-        if any(key not in cache.entries for key, _ in pairs):
-            cache.prime(pairs)
+        if len(cache.entries) != len(t_embs) or any(t not in cache.entries for t in t_embs):
+            cache.prime(t_embs)
             primed += 1
     return {"primed": primed, "plans": len(t_embs)}
 
@@ -895,6 +881,7 @@ class SparkARAttention(MiniMaxH3Attention):
 
 
 class SparkARTransformer(MiniMaxH3DiTModel):
+    _packed_projection_leaves = ("weight_codes", "weight_scales", "weight_global_scale")
     _cache_dit_adapter_config = None
 
     def __init__(self, od_config: Any, quant_config: Any = None, *, diffusers_weights: bool | None = None) -> None:
@@ -966,6 +953,11 @@ class SparkARTransformer(MiniMaxH3DiTModel):
             raise ValueError(f"cannot offload {count} of {len(self.blocks)} blocks")
 
         blocks = list(self.blocks)[-count:]
+        for block in blocks:
+            for module in block.modules():
+                if hasattr(module, "weight_codes"):
+                    module._qat_offloaded = True
+                    module.__dict__.pop("_qat_weight_cache", None)
         staged_parts = [[module for name, module in block.named_children() if name != "adaln_proj"] for block in blocks]
         staged_ids = {id(block) for block in blocks} | {id(part) for parts in staged_parts for part in parts}
         self._staged_module_names = tuple(name for name, module in self.named_modules() if id(module) in staged_ids)

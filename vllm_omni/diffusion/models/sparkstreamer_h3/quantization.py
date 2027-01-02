@@ -498,31 +498,28 @@ def quantize_fp8_per_token(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     return out, scale
 
 
-def prepare_fp8_weight(
-    w_codes: torch.Tensor, w_scales: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    values = decode_mxfp8(w_codes, w_scales)
-    row_scale = (values.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / 448.0).to(torch.float32)
-    w_row_fp8 = (values / row_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-    t_scale = (values.abs().amax().clamp(min=1e-12) / 448.0).to(torch.float32)
-    w_t_fp8 = (values / t_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-    return w_row_fp8.t(), row_scale.reshape(1, -1).contiguous(), w_t_fp8.t(), t_scale
-
-
 _FP8_MM_MODE: str | None = None
 
 
-def fp8_linear_cached(
-    x: torch.Tensor,
-    w_cache: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-    *,
-    out_dtype: torch.dtype | None = None,
-) -> torch.Tensor:
-    global _FP8_MM_MODE
-    out_dtype = x.dtype if out_dtype is None else out_dtype
-    w_row_t, w_row_scale, w_t_t, w_t_scale = w_cache
+def prepare_fp8_weight(layer: Module, *, rowwise: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    cache = getattr(layer, "_qat_weight_cache", None)
+    if cache is not None and cache[0] == rowwise and cache[1].device == layer.weight_codes.device:
+        return cache[1], cache[2]
+    values = decode_mxfp8(layer.weight_codes, layer.weight_scales)
+    peak = values.abs().amax(dim=-1, keepdim=True) if rowwise else values.abs().amax()
+    scale = peak.clamp(min=1e-12) / 448.0
+    weight = (values / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous().t()
+    if rowwise:
+        scale = scale.reshape(1, -1).contiguous()
+    if not getattr(layer, "_qat_offloaded", False):
+        layer._qat_weight_cache = (rowwise, weight, scale)
+    return weight, scale
 
+
+def fp8_linear_cached(x: torch.Tensor, layer: Module, *, out_dtype: torch.dtype) -> torch.Tensor:
+    global _FP8_MM_MODE
     if _FP8_MM_MODE in (None, "rowwise"):
+        w_row_t, w_row_scale = prepare_fp8_weight(layer, rowwise=True)
         a_fp8, a_scale = quantize_fp8_per_token(x)
         try:
             out = torch._scaled_mm(a_fp8, w_row_t, scale_a=a_scale, scale_b=w_row_scale, out_dtype=out_dtype)
@@ -532,7 +529,10 @@ def fp8_linear_cached(
             if _FP8_MM_MODE == "rowwise":
                 raise
             _FP8_MM_MODE = "tensor"
+            layer.__dict__.pop("_qat_weight_cache", None)
+            del w_row_t, w_row_scale
 
+    w_t_t, w_t_scale = prepare_fp8_weight(layer, rowwise=False)
     xf = torch.nan_to_num(x.float(), nan=0.0, posinf=448.0, neginf=-448.0)
     a_scale = (xf.abs().amax().clamp(min=1e-12) / 448.0).to(torch.float32)
     a_fp8 = (xf / a_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
@@ -699,12 +699,7 @@ def _select_backend(device: torch.device, gemm_backend: str | None = None) -> st
             "SM100/SM120 and FP8 needs SM89+. Quantized weights cannot run here."
         )
     if choice == "native" and major < 10:
-        if fp8_hopper_supported(device):
-            return "fp8"
-        raise ValueError(
-            f"sparkstreamer_qat_gemm='native' needs block-scaled MMA (SM100/SM120); this card is "
-            f"sm_{major} and has no packed kernel. Quantized weights cannot run here."
-        )
+        raise ValueError(f"sparkstreamer_qat_gemm='native' requires SM100 or newer, got sm_{major}")
     if choice == "fp8" and not fp8_hopper_supported(device):
         raise ValueError(f"sparkstreamer_qat_gemm='fp8' needs an FP8 tensor core (sm_89+); this card is sm_{major}.")
     return choice
@@ -817,6 +812,7 @@ class _QATPackedLinearMethod(LinearMethodBase):
         if k % self.block:
             raise ValueError(f"{type(self).__name__}: K={k} is not a multiple of {self.block}")
         layer.logical_widths = output_partition_sizes
+        layer._packed_weight_shape = (out_per_partition, k)
         layer.input_size_per_partition = k
         layer.output_size_per_partition = out_per_partition
         layer.orig_dtype = params_dtype
@@ -846,9 +842,7 @@ class _QATPackedLinearMethod(LinearMethodBase):
                 "with MXFP8 weights (the deployed format)."
             )
         _announce_backend(f"{type(self).__name__}:{layer._qat_backend}")
-        if layer._qat_backend == "fp8" and isinstance(self, QATMXFP8LinearMethod):
-            layer._qat_weight_cache = prepare_fp8_weight(layer.weight_codes, layer.weight_scales)
-        return None
+        layer.__dict__.pop("_qat_weight_cache", None)
 
     def apply(self, layer: Module, x: torch.Tensor, bias: torch.Tensor | None = None):
         backend = getattr(layer, "_qat_backend", None) or _select_backend(x.device)
@@ -866,11 +860,7 @@ class QATMXFP8LinearMethod(_QATPackedLinearMethod):
 
     def _kernel_apply(self, layer: Module, x: torch.Tensor, backend: str) -> torch.Tensor:
         if backend == "fp8":
-            cache = getattr(layer, "_qat_weight_cache", None)
-            if cache is None:
-                cache = prepare_fp8_weight(layer.weight_codes, layer.weight_scales)
-                layer._qat_weight_cache = cache
-            return fp8_linear_cached(x, cache, out_dtype=x.dtype)
+            return fp8_linear_cached(x, layer, out_dtype=x.dtype)
         codes, scales = quantize_mxfp8(x)
         return mxfp8_gemm(
             codes,
