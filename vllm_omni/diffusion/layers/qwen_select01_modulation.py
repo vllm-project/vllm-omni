@@ -49,7 +49,7 @@ def _layernorm_select01_kernel(
     has_bias: tl.constexpr,
     block_n: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, block_n)
     mask = cols < inner_dim
 
@@ -138,7 +138,7 @@ def _residual_layernorm_select01_kernel(
     has_bias: tl.constexpr,
     block_n: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, block_n)
     mask = cols < inner_dim
 

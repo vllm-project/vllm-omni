@@ -7,6 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers import qwen_select01_modulation
 from vllm_omni.diffusion.layers.qwen_select01_modulation import (
     can_use_qwen_select01_triton,
@@ -14,6 +15,7 @@ from vllm_omni.diffusion.layers.qwen_select01_modulation import (
     fused_residual_layernorm_select01,
     select01_modulation_native,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -257,6 +259,41 @@ def test_qwen_select01_triton_broadcasts_single_index_batch(dtype: torch.dtype, 
     torch.testing.assert_close(actual_norm, ref_norm, atol=atol, rtol=rtol)
     torch.testing.assert_close(actual_residual, ref_residual, atol=atol, rtol=rtol)
     torch.testing.assert_close(actual_gate, ref_gate, atol=0, rtol=0)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_qwen_select01_large_row_offset(with_residual: bool):
+    if not current_omni_platform.is_cuda() or not qwen_select01_modulation.HAS_TRITON:
+        pytest.skip("CUDA Triton required")
+
+    hidden_size = 4096
+    seq_len = (1 << 31) // hidden_size + 1
+    required_bytes = (4 if with_residual else 3) * seq_len * hidden_size * 2
+    if current_omni_platform.mem_get_info()[0] < required_bytes + (1 << 30):
+        pytest.skip("Insufficient memory for Select01 offsets reaching 2**31 elements")
+
+    x = torch.zeros((1, seq_len, hidden_size), dtype=torch.bfloat16, device="cuda")
+    x[:, -1, ::2] = 1
+    mod_params = x.new_zeros((2, 3 * hidden_size))
+    mod_params[1, 2 * hidden_size :] = 3
+    index = x.new_zeros((1, seq_len), dtype=torch.int64)
+    index[:, -1] = 1
+    eps = 1e-6
+    zero_row = x.new_zeros((1, hidden_size))
+
+    if with_residual:
+        out, residual, gate = fused_residual_layernorm_select01(x, x, x, mod_params, index, eps)
+        torch.testing.assert_close(residual[:, 0], zero_row, atol=0, rtol=0)
+        torch.testing.assert_close(residual[:, -1], 2 * x[:, -1])
+    else:
+        out, gate = fused_layernorm_select01(x, mod_params, index, eps)
+
+    torch.testing.assert_close(out[:, 0], zero_row, atol=0, rtol=0)
+    torch.testing.assert_close(gate[:, 0], zero_row, atol=0, rtol=0)
+    torch.testing.assert_close(out[:, -1], 2 * x[:, -1] - 1)
+    torch.testing.assert_close(gate[:, -1], x.new_full((1, hidden_size), 3))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
