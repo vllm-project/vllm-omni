@@ -615,6 +615,31 @@ class TestWorkerProcShutdown:
         assert proc.mq is None
         assert proc.result_mq is None
 
+    @pytest.mark.parametrize("thread_stopped", [True, False])
+    def test_shutdown_releases_shm_ring_only_when_async_thread_stopped(self, mocker, thread_stopped: bool):
+        import threading
+
+        proc = _make_worker_proc(step_execution=False)
+        proc.worker = MagicMock()
+        proc.mq = MagicMock()
+        release_ring = mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.release_shm_ring")
+
+        if thread_stopped:
+            thread = threading.Thread(target=proc._async_output_queue.get)
+            proc._async_output_thread = thread
+            thread.start()
+        else:
+            alive_thread = MagicMock()
+            alive_thread.is_alive.return_value = True
+            proc._async_output_thread = alive_thread
+
+        proc.shutdown()
+
+        if thread_stopped:
+            release_ring.assert_called_once_with()
+        else:
+            release_ring.assert_not_called()
+
     @pytest.mark.parametrize("failure", ["worker", "video_shm"])
     def test_shutdown_releases_queues_on_failure(self, failure):
         proc = _make_worker_proc(step_execution=True)

@@ -34,7 +34,12 @@ from vllm_omni.diffusion.data import (
 )
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
-from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
+from vllm_omni.diffusion.ipc import (
+    DIFFUSION_RPC_RESULT_ENVELOPE,
+    discard_diffusion_output_shm,
+    release_consumer_shm_ring,
+    unpack_diffusion_output_shm,
+)
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
     build_request_batch_sampling_params_key,
@@ -364,8 +369,10 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 expected_wave_id,
                 method,
             )
+            discard_diffusion_output_shm(response)
             discards += 1
             response = self._dequeue_one_with_failure_polling(deadline, method, result_mq)
+        discard_diffusion_output_shm(response)
         raise TimeoutError(
             f"Discarded {self._MAX_STALE_DISCARDS} stale RPC responses "
             f"without finding wave_id={expected_wave_id} for method={method}."
@@ -1165,6 +1172,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
     def shutdown(self) -> None:
         self._closed = True
         self._pump_stop.set()
+        worker_pids = {p.pid for p in self._processes if p.pid is not None}
         cleaner = self._shutdown_cleaner
         try:
             if self._finalizer.alive:
@@ -1179,6 +1187,8 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 thread.join(timeout=_RESULT_PUMP_JOIN_TIMEOUT_S)
                 if thread.is_alive():
                     logger.warning("Result pump thread %s did not stop before shutdown", thread.name)
+            if worker_pids:
+                release_consumer_shm_ring(owner_pids=worker_pids)
             self._pump_running = False
             self._broadcast_mq = None
             self._result_mq = None
