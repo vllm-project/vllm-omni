@@ -294,57 +294,50 @@ def mhc_post_mix(s: torch.Tensor, branch: torch.Tensor, h_post: torch.Tensor, h_
     return out
 
 
+def _validate_mean_square_project(
+    s: torch.Tensor,
+    weight: torch.Tensor,
+    num_modality: int,
+) -> tuple[int, int, int] | None:
+    if (
+        not HAS_TRITON
+        or not s.is_cuda
+        or s.dtype != torch.bfloat16
+        or s.ndim != 3
+        or not s.is_contiguous()
+        or num_modality <= 0
+        or weight.device != s.device
+        or weight.dtype != torch.float32
+        or weight.ndim != 2
+    ):
+        return None
+    rows, width = s.shape[0], s.shape[1] * s.shape[2]
+    if width <= 0 or weight.shape[1] != width or weight.shape[0] % num_modality != 0:
+        return None
+    out_dim = weight.shape[0] // num_modality
+    if not 0 < out_dim <= _MAX_PROJ_OUT_DIM:
+        return None
+    return rows, width, out_dim
+
+
 def mhc_mean_square_project_supported(
     s: torch.Tensor,
     weight: torch.Tensor,
     num_modality: int = 1,
 ) -> bool:
-    if (
-        not HAS_TRITON
-        or not s.is_cuda
-        or s.dtype != torch.bfloat16
-        or s.ndim != 3
-        or not s.is_contiguous()
-        or num_modality <= 0
-        or weight.device != s.device
-        or weight.dtype != torch.float32
-        or weight.ndim != 2
-    ):
-        return False
-    width = s.shape[1] * s.shape[2]
-    if width <= 0 or weight.shape[1] != width or weight.shape[0] % num_modality != 0:
-        return False
-    out_dim = weight.shape[0] // num_modality
-    return 0 < out_dim <= _MAX_PROJ_OUT_DIM
+    return _validate_mean_square_project(s, weight, num_modality) is not None
 
 
-def mhc_mean_square_project(
+def _launch_mean_square_project(
     s: torch.Tensor,
     weight: torch.Tensor,
-    num_modality: int = 1,
-    sizes: list[int] | None = None,
+    num_modality: int,
+    sizes: list[int] | None,
+    rows: int,
+    width: int,
+    out_dim: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute row mean-squares and FP32 projection logits in one BF16 stream pass."""
-
-    if (
-        not HAS_TRITON
-        or not s.is_cuda
-        or s.dtype != torch.bfloat16
-        or s.ndim != 3
-        or not s.is_contiguous()
-        or num_modality <= 0
-        or weight.device != s.device
-        or weight.dtype != torch.float32
-        or weight.ndim != 2
-    ):
-        raise ValueError("unsupported MAGI-2 mHC fused projection inputs")
-    rows, width = s.shape[0], s.shape[1] * s.shape[2]
-    if width <= 0 or weight.shape[1] != width or weight.shape[0] % num_modality != 0:
-        raise ValueError("unsupported MAGI-2 mHC fused projection shape")
-    out_dim = weight.shape[0] // num_modality
-    if not 0 < out_dim <= _MAX_PROJ_OUT_DIM:
-        raise ValueError(f"unsupported MAGI-2 mHC projection out_dim={out_dim}")
-    seg_sizes = [rows] if num_modality == 1 else list(sizes or ())
+    seg_sizes = [rows] if (num_modality == 1 and sizes is None) else list(sizes or ())
     if len(seg_sizes) != num_modality or any(seg < 0 for seg in seg_sizes) or sum(seg_sizes) != rows:
         raise ValueError("modality slice sizes must be non-negative and sum to row count")
     mean = torch.empty((rows,), dtype=torch.float32, device=s.device)
@@ -380,6 +373,32 @@ def mhc_mean_square_project(
     return mean, logits
 
 
+def mhc_mean_square_project(
+    s: torch.Tensor,
+    weight: torch.Tensor,
+    num_modality: int = 1,
+    sizes: list[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute row mean-squares and FP32 projection logits in one BF16 stream pass."""
+
+    spec = _validate_mean_square_project(s, weight, num_modality)
+    if spec is None:
+        raise ValueError("unsupported MAGI-2 mHC fused projection inputs")
+    return _launch_mean_square_project(s, weight, num_modality, sizes, *spec)
+
+
+def try_mhc_mean_square_project(
+    s: torch.Tensor,
+    weight: torch.Tensor,
+    num_modality: int = 1,
+    sizes: list[int] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    spec = _validate_mean_square_project(s, weight, num_modality)
+    if spec is None:
+        return None
+    return _launch_mean_square_project(s, weight, num_modality, sizes, *spec)
+
+
 __all__ = [
     "mhc_kernels_supported",
     "mhc_mean_square",
@@ -388,4 +407,5 @@ __all__ = [
     "mhc_post_mix",
     "mhc_pre_mix",
     "mhc_sinkhorn",
+    "try_mhc_mean_square_project",
 ]

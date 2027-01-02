@@ -743,7 +743,7 @@ def test_mhc_mean_square_project_matches_reference(rows, num_modality, sizes):
 
 @hardware_test(res=_CUDA, num_cards=1)
 @torch.inference_mode()
-def test_mhc_pre_dispatch_replicated_and_sharded_proj(monkeypatch):
+def test_mhc_pre_dispatch_and_parity(monkeypatch):
     rows = 131
     sizes = [0, 65, 66]
     layer = modeling_module.Magi2HyperConnection(modeling_module.Magi2Config(), 3).cuda().eval()
@@ -755,7 +755,7 @@ def test_mhc_pre_dispatch_replicated_and_sharded_proj(monkeypatch):
 
     monkeypatch.setattr(modeling_module.execution_policy, "deterministic", lambda: False)
     hits: list[str] = []
-    for name in ("mhc_mean_square_project", "mhc_mean_square"):
+    for name in ("try_mhc_mean_square_project", "mhc_mean_square"):
         orig = getattr(mhc_kernels, name)
 
         def _record(*a, _n=name, _f=orig, **kw):
@@ -765,15 +765,21 @@ def test_mhc_pre_dispatch_replicated_and_sharded_proj(monkeypatch):
         monkeypatch.setattr(mhc_kernels, name, _record)
 
     fused = layer.pre(s, ctx)
-    assert hits == ["mhc_mean_square_project"]
+    assert hits == ["try_mhc_mean_square_project"]
 
     hits.clear()
-    monkeypatch.setattr(layer.proj, "tp_group", Magi2ParallelGroup(None, 2, 0))
+    monkeypatch.setattr(mhc_kernels, "try_mhc_mean_square_project", lambda *a, **kw: None)
     fallback = layer.pre(s, ctx)
     assert hits == ["mhc_mean_square"]
     for actual, expected in zip(fused, fallback, strict=True):
         assert actual.dtype == expected.dtype == torch.bfloat16 and actual.shape == expected.shape
         assert (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-8) < 1e-3
+
+    single_layer = modeling_module.Magi2HyperConnection(modeling_module.Magi2Config(), 1).cuda().eval()
+    single_layer.proj.weight.copy_(_fp32(*single_layer.proj.weight.shape, seed=24) * 0.006)
+    single_layer.bias.copy_(_fp32(*single_layer.bias.shape, seed=25) * 0.1)
+    single_out = single_layer.pre(s, ctx)
+    assert all(t.dtype == torch.bfloat16 for t in single_out)
 
 
 @hardware_test(res=_CUDA, num_cards=1)
@@ -786,12 +792,15 @@ def test_mhc_mean_square_project_rejects_invalid_inputs(monkeypatch):
     assert not mhc_kernels.mhc_mean_square_project_supported(s, w, 0)
     assert not mhc_kernels.mhc_mean_square_project_supported(s, _fp32(73, 4 * 6144, seed=22), 3)
     assert not mhc_kernels.mhc_mean_square_project_supported(s, _fp32(80, 4 * 6144, seed=17), 1)
+    assert mhc_kernels.try_mhc_mean_square_project(s, _fp32(73, 4 * 6144, seed=22), 3, [2, 3, 3]) is None
     with pytest.raises(ValueError, match="unsupported"):
         mhc_kernels.mhc_mean_square_project(s.flatten(1), w, 1, [8])
     with pytest.raises(ValueError, match="unsupported"):
         mhc_kernels.mhc_mean_square_project(s, w, 0, [])
-    with pytest.raises(ValueError, match="out_dim"):
+    with pytest.raises(ValueError, match="unsupported"):
         mhc_kernels.mhc_mean_square_project(s, _fp32(80, 4 * 6144, seed=17), 1, [8])
+    with pytest.raises(ValueError, match="non-negative"):
+        mhc_kernels.mhc_mean_square_project(s, w, 1, [3, 5])
     with pytest.raises(ValueError, match="non-negative"):
         mhc_kernels.mhc_mean_square_project(s, _fp32(72, 4 * 6144, seed=18), 3, [10, -2, 0])
 
@@ -806,9 +815,6 @@ def test_mhc_mean_square_project_rejects_invalid_inputs(monkeypatch):
         return orig(*a, **kw)
 
     monkeypatch.setattr(mhc_kernels, "mhc_mean_square", _record_fallback)
-    monkeypatch.setattr(
-        mhc_kernels, "mhc_mean_square_project", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected"))
-    )
     monkeypatch.setattr(layer.proj, "forward", lambda x, sizes: torch.zeros((x.shape[0], 24), device=x.device))
     ctx = modeling_module.ForwardContext(torch.zeros(8, dtype=torch.long), 8, [8])
     layer.pre(s, ctx)
