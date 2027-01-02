@@ -1085,3 +1085,68 @@ def test_prepare_keeps_the_digest_keyword_as_an_alias():
 
         cache.prepare(embedding, key="key-wins", digest="digest-loses")
         assert cache._key == "key-wins"
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_device", "expected_dtype"),
+    [
+        ("device_same_dtype", "cpu", torch.bfloat16),
+        ("device_dtype_cast", "cpu", torch.float32),
+        ("meta", "meta", torch.bfloat16),
+        ("cpu_dtype_cast", "cpu", torch.float32),
+        ("cpu_same_dtype", "cpu", torch.bfloat16),
+        ("empty_tensor", "cpu", torch.bfloat16),
+    ],
+)
+def test_adaln_offload_keep_on_host_skips_full_device_move(monkeypatch, mode, expected_device, expected_dtype):
+    from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _FakeLinear
+
+    class _DeviceProbe:
+        is_meta = False
+
+        def __init__(self, dtype: torch.dtype) -> None:
+            self.device = torch.device("cuda", 0)
+            self.dtype = dtype
+
+    monkeypatch.setattr(blocks, "ColumnParallelLinear", _FakeLinear)
+    arch = h3.MiniMaxH3DiTArchConfig(hidden_size=8, time_embed_dim=4)
+    cache = MiniMaxH3RuntimeAdalnCache(max_bytes=1 << 20, offload_weights=True)
+    proj = h3.MiniMaxH3AdalnProj(
+        arch,
+        18 * arch.hidden_size,
+        None,
+        expand_ratio=6,
+        modality_num=3,
+        prefix="blocks.0.adaln_proj",
+        adaln_cache=cache,
+    )
+    weight_shape = (0, 4) if mode == "empty_tensor" else (18 * arch.hidden_size, 4)
+    with torch.no_grad():
+        proj.linear.weight = torch.nn.Parameter(torch.randn(weight_shape, dtype=torch.bfloat16))
+    original_ptr = proj.linear.weight.data_ptr()
+    seen_shapes: list[tuple[int, ...]] = []
+
+    def fn(tensor: torch.Tensor):
+        seen_shapes.append(tuple(tensor.shape))
+        if mode == "device_same_dtype":
+            assert tensor.numel() == 0
+            return _DeviceProbe(tensor.dtype)
+        if mode == "device_dtype_cast":
+            assert tensor.numel() == 0
+            return _DeviceProbe(torch.float32)
+        if mode == "meta":
+            return tensor.to("meta")
+        if mode in {"cpu_same_dtype", "empty_tensor"}:
+            return tensor
+        return tensor.to(dtype=torch.float32)
+
+    proj._apply(fn)
+    assert proj.linear.weight.device.type == expected_device
+    assert proj.linear.weight.dtype == expected_dtype
+    if mode == "device_same_dtype":
+        assert proj.linear.weight.data_ptr() == original_ptr
+        assert seen_shapes and all(shape in {(0, 0), (0,)} for shape in seen_shapes)
+    elif mode == "device_dtype_cast":
+        assert seen_shapes and all(shape in {(0, 0), (0,)} for shape in seen_shapes)
+    elif mode == "empty_tensor":
+        assert tuple(proj.linear.weight.shape) == (0, 4)
