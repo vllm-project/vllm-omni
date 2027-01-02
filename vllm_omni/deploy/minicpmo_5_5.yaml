@@ -1,4 +1,5 @@
 profile: ${oc.env:VLLM_OMNI_MINICPMO_5_5_SESSION_MODE,duplex}
+turn_speculative_method: ${oc.env:VLLM_OMNI_MINICPMO_5_5_TURN_SPEC_METHOD,ngram}
 session_mode: ${modes.${profile}.session_mode}
 pipeline: ${modes.${profile}.pipeline}
 cuda_mps: ${modes.${profile}.cuda_mps}
@@ -14,6 +15,7 @@ duplex_session:
 
 connectors: ${modes.${profile}.connectors}
 stages: ${modes.${profile}.stages}
+platforms: ${modes.${profile}.platforms}
 
 thinker_defaults: &thinker
   stage_id: 0
@@ -72,11 +74,30 @@ transport_defaults: &transport
   connector_get_max_wait_first_chunk: 3000
   connector_get_max_wait: 300
 
+turn_speculative_configs:
+  none: null
+  ngram:
+    method: ngram
+    num_speculative_tokens: 15
+    prompt_lookup_min: 1
+    prompt_lookup_max: 4
+  dspark: &turn_dspark_spec
+    method: dspark
+    model: ${oc.env:VLLM_OMNI_MINICPMO_5_5_DSPARK_MODEL,openbmb/MiniCPM-o-5_5-VL-only-DSpark}
+    num_speculative_tokens: 15
+    enable_adaptive_verification: false
+
+turn_npu_speculative_configs:
+  none: null
+  ngram: null
+  dspark: *turn_dspark_spec
+
 modes:
   duplex:
+    platforms: {}
     session_mode: duplex
     async_chunk: true
-    max_sessions: 32
+    max_sessions: 16
     collect_stats: true
     pipeline: minicpmo_5_5_audio
     cuda_mps: false
@@ -90,13 +111,15 @@ modes:
     stages:
       - <<: *thinker
         max_num_seqs: ${duplex_session.max_sessions}
-        max_model_len: 98304
-        gpu_memory_utilization: 0.91
+        max_model_len: 32768
+        max_num_batched_tokens: 2048
+        gpu_memory_utilization: 0.94
+        skip_mm_profiling: true
         compilation_config:
           mode: 0
           custom_ops: [all]
           cudagraph_mode: FULL_DECODE_ONLY
-          cudagraph_capture_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 28, 32]
+          cudagraph_capture_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 12, 16]
         default_sampling_params: &duplex_sampling
           temperature: 0.7
           top_p: 0.8
@@ -173,44 +196,98 @@ modes:
           <<: *transport
           codec_chunk_frames: 50
           codec_left_context_frames: 3
-          enable_hift_graph: true
-          cfm_cross_bucket_merge: true
-          hift_graph_continuation_frames: [3, 43]
-          hift_graph_exact_batch_sizes: [1, 2]
-          enable_cfm_graph: true
-          cfm_fused_body: true
-          cfm_npu_cross_reference_batching: true
-          enable_code2wav_encoder_graph: true
-          code2wav_encoder_graph_rows: 8
-          code2wav_encoder_max_graphs: 26
-          code2wav_encoder_capture_after: 8
-          max_graph_batch: 32
-          micro_batch_size: 8
-          cfm_precapture_empty_cache: true
-          cfm_max_graphs: 32
-          cfm_graph_precapture_at_init: true
           token2wav_n_timesteps: 10
-          token2wav_setup_cache_size: 16
-          flow_cache_suffix_frames: 50
-          hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
-          token2wav_cuda_fp16_reference_encoders: false
-          token2wav_spk_cpu_reference: false
-          token2wav_spk_cuda_graph: true
-          token2wav_s3_cuda_graph: true
-          token2wav_precapture_reference_tokenizer: true
-          token2wav_capture_reference_frontend: true
-          ref_setup_batch_size: 4
-          token2wav_float16: true
-          hift_cuda_fp16_convolutions: true
-          hift_cuda_channels_last_resblocks: true
-          token2wav_runtime_prompt_cache_size: 16
-          cfm_drop_upstream_att_buffer: true
-          flow_reference_max_codec_frames: 75
-          flow_cuda_relative_sdpa: true
           token2wav_cfg_rate: 0.25
-          token2wav_ref_prefetch_max_waiters: 4
+    platforms:
+      cuda:
+        connectors:
+          connector_of_shared_memory:
+            extra:
+              enable_hift_graph: true
+              cfm_cross_bucket_merge: true
+              hift_graph_continuation_frames: [3, 43]
+              hift_graph_exact_batch_sizes: [1, 2]
+              enable_cfm_graph: true
+              cfm_fused_body: true
+              cfm_npu_cross_reference_batching: true
+              enable_code2wav_encoder_graph: true
+              code2wav_encoder_graph_rows: 8
+              code2wav_encoder_max_graphs: 26
+              code2wav_encoder_capture_after: 8
+              max_graph_batch: 32
+              micro_batch_size: 8
+              cfm_precapture_empty_cache: true
+              cfm_max_graphs: 32
+              cfm_graph_precapture_at_init: true
+              token2wav_setup_cache_size: 16
+              flow_cache_suffix_frames: 50
+              hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
+              token2wav_cuda_fp16_reference_encoders: false
+              token2wav_spk_cpu_reference: false
+              token2wav_spk_cuda_graph: true
+              token2wav_s3_cuda_graph: true
+              token2wav_precapture_reference_tokenizer: true
+              token2wav_capture_reference_frontend: true
+              ref_setup_batch_size: 4
+              token2wav_float16: true
+              hift_cuda_fp16_convolutions: true
+              hift_cuda_channels_last_resblocks: true
+              token2wav_runtime_prompt_cache_size: 16
+              cfm_drop_upstream_att_buffer: true
+              flow_reference_max_codec_frames: 75
+              flow_cuda_relative_sdpa: true
+              token2wav_ref_prefetch_max_waiters: 4
+        stages:
+          - stage_id: 2
+            env:
+              CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: '50'
+      npu:
+        cuda_mps: false
+        connectors:
+          connector_of_shared_memory:
+            extra:
+              codec_first_chunk_frames: 50
+        stages:
+          - &turn_npu_thinker
+            stage_id: 0
+            devices: '0,1'
+            tensor_parallel_size: 2
+            max_num_seqs: 16
+            max_num_batched_tokens: 2048
+            gpu_memory_utilization: 0.72
+            kv_cache_memory_bytes: 4294967296
+            attention_config: {}
+            enable_flashinfer_autotune: false
+            skip_mm_profiling: true
+            enforce_eager: true
+            speculative_config: ${turn_npu_speculative_configs.${turn_speculative_method}}
+            compilation_config: &npu_eager
+              mode: 0
+              cudagraph_mode: NONE
+              custom_ops: [all]
+          - stage_id: 1
+            devices: '0'
+            max_num_seqs: 16
+            max_num_batched_tokens: 2048
+            kv_cache_memory_bytes: 2147483648
+            attention_backend: null
+            enforce_eager: true
+            speculative_config: null
+            compilation_config: *npu_eager
+            additional_config: {}
+            default_sampling_params:
+              stop_token_ids: [6561]
+          - stage_id: 2
+            devices: '1'
+            num_replicas: 1
+            max_num_seqs: 16
+            gpu_memory_utilization: 0.18
+            async_scheduling: false
+            compilation_config: *npu_eager
+            additional_config: {}
     stages:
-      - <<: *thinker
+      - &turn_thinker
+        <<: *thinker
         max_num_seqs: 64
         max_model_len: 4096
         gpu_memory_utilization: 0.93
@@ -230,11 +307,7 @@ modes:
           max_tokens: 512
           repetition_penalty: 1.0
           detokenize: true
-        speculative_config:
-          method: ngram
-          num_speculative_tokens: 15
-          prompt_lookup_min: 1
-          prompt_lookup_max: 4
+        speculative_config: ${turn_speculative_configs.${turn_speculative_method}}
       - <<: *talker
         hf_overrides:
           rope_parameters:
@@ -271,10 +344,23 @@ modes:
         gpu_memory_utilization: 0.4
         devices: '1,1'
         num_replicas: 2
-        env:
-          CUDA_MPS_ACTIVE_THREAD_PERCENTAGE: '50'
 
-  thinker:
+  thinker_turn:
+    session_mode: turn
+    pipeline: minicpmo_5_5_turn_thinker_only
+    cuda_mps: false
+    async_chunk: false
+    max_sessions: 64
+    collect_stats: false
+    connectors: null
+    platforms:
+      npu:
+        stages:
+          - *turn_npu_thinker
+    stages:
+      - *turn_thinker
+
+  thinker: &thinker_only
     session_mode: duplex
     pipeline: minicpmo_5_5_thinker_only
     cuda_mps: false
@@ -282,8 +368,26 @@ modes:
     max_sessions: 8
     collect_stats: false
     connectors: null
+    platforms:
+      npu:
+        stages:
+          - stage_id: 0
+            max_model_len: 8192
+            max_num_batched_tokens: 2048
+            gpu_memory_utilization: 0.72
+            kv_cache_memory_bytes: 1610612736
+            attention_config: {}
+            compilation_config: *npu_eager
+            skip_mm_profiling: true
+            renderer_num_workers: 1
+            limit_mm_per_prompt: {image: 1, audio: 1, video: 0}
+            hf_overrides:
+              duplex_audio_encoder_cuda_graph_batch_sizes: []
+              duplex_overlap_encoders: false
+              duplex_audio_encoder_pinned_h2d: false
     stages:
-      - stage_id: 0
+      - &thinker_only_stage
+        stage_id: 0
         max_num_seqs: ${duplex_session.max_sessions}
         max_model_len: 98304
         enable_flashinfer_autotune: false
@@ -303,3 +407,20 @@ modes:
           image: 1
           audio: 1
         default_sampling_params: *duplex_sampling
+
+  thinker_tp1:
+    <<: *thinker_only
+    platforms: {}
+    stages:
+      - <<: *thinker_only_stage
+        devices: "0"
+        tensor_parallel_size: 1
+        max_model_len: 32768
+        enforce_eager: false
+        hf_overrides:
+          duplex_audio_encoder_cuda_graph: false
+        compilation_config:
+          mode: 0
+          custom_ops: [all]
+          cudagraph_mode: FULL_DECODE_ONLY
+          decode_cudagraph_capture_request_sizes: [1]

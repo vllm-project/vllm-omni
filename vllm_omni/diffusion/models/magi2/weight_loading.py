@@ -8,6 +8,7 @@ must never be combined by a second weight exchange over that group.
 
 from __future__ import annotations
 
+import os
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.component_staging import OffloadPlan
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.lora.capability import MergedLoRASpec
+    from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
     from .configuration import Magi2Config
     from .modeling import Magi2Transformer
@@ -49,8 +51,34 @@ def _flashinfer_quantization(config: object | None) -> str | None:
     raise ValueError("MAGI-2 online quantization requires only moe=fp8_per_channel, mxfp8 or nvfp4_per_token")
 
 
+def _resolve_npu_mixed_mx(config: ComponentQuantizationConfig) -> str:
+    """Only routed weights use MXFP4. Shared and modality experts and both projections stay MXFP8."""
+    from vllm_omni.quantization.mxfp4_config import DiffusionMXFP4Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    parts = config.component_configs
+    routed = parts.get("transformer")
+    shared = parts["transformer.shared_experts"]
+    if (
+        config.default_config is not None
+        or set(parts) != {"transformer", "transformer.shared_experts"}
+        or not isinstance(routed, DiffusionMXFP4Config)
+        or not isinstance(shared, DiffusionMXFP8Config)
+        or routed.is_checkpoint_mxfp4_serialized
+        or shared.is_checkpoint_mxfp8_serialized
+        or routed.ignored_layers
+        or shared.ignored_layers
+        or routed.mxfp4_recipe != "default"
+        or routed.mxfp4_scale_alg
+        or routed.w4a8_fallback_steps
+        or routed.w4a8_fallback_layers
+    ):
+        raise ValueError("MAGI-2 mixed MX requires online routed mxfp4 and shared mxfp8 with default settings")
+    return "mxfp4_mxfp8"
+
+
 def _online_experts(config: object | None) -> str | None:
-    """Resolve only routed-expert quantization from a BF16 checkpoint."""
+    """Resolve online quantization from a BF16 checkpoint."""
     if config is None:
         return None
     precision = _flashinfer_quantization(config)
@@ -61,6 +89,8 @@ def _online_experts(config: object | None) -> str | None:
     from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
 
     if isinstance(config, ComponentQuantizationConfig):
+        if "transformer.shared_experts" in config.component_configs and current_omni_platform.is_npu():
+            return _resolve_npu_mixed_mx(config)
         if config.default_config is not None or any(
             name.startswith("transformer.") or (value is not None and name != "transformer")
             for name, value in config.component_configs.items()
@@ -68,8 +98,8 @@ def _online_experts(config: object | None) -> str | None:
             raise ValueError("MAGI-2 quantization only targets transformer routed experts")
         config = config.resolve("transformer")
     if isinstance(config, DiffusionMXFP8Config):
-        if not current_omni_platform.is_xpu():
-            raise ValueError("MAGI-2 online mxfp8 requires XPU; use online fp8 on other platforms")
+        if not (current_omni_platform.is_xpu() or current_omni_platform.is_npu()):
+            raise ValueError("MAGI-2 online mxfp8 requires XPU or NPU; use online fp8 on other platforms")
         if config.is_checkpoint_mxfp8_serialized or config.ignored_layers:
             raise ValueError("MAGI-2 online mxfp8 requires the original BF16 checkpoint and no ignored layers")
         return "mxfp8"
@@ -133,6 +163,19 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
     placement = execution_offload_facts(od_config)
     online, offline = _quantization_mode(od_config.quantization_config)
     quantized = online or offline
+    use_npu_mx = online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu()
+    if use_npu_mx:
+        if tp != 1 or parallel.ulysses_degree != sp or hsdp:
+            raise ValueError("MAGI-2 NPU MX requires TP1, Ulysses equal to SP and no HSDP")
+        if not (placement.distributed_layerwise and placement.pin_memory and placement.dit_only):
+            raise ValueError("MAGI-2 NPU MX requires pinned rank-local DiT DLO")
+        if (
+            od_config.dtype != torch.bfloat16
+            or placement.host_runtime
+            or getattr(od_config, "weight_transfer_config", None) is not None
+            or getattr(od_config, "enable_broadcast_weight_load", False)
+        ):
+            raise ValueError("MAGI-2 NPU MX requires immutable local BF16 checkpoints without HWR or weight updates")
     if offline == "fp8":
         from .layers.musa.offline_fp8 import validate_offline_fp8_tp
 
@@ -158,7 +201,7 @@ def validate_base_weights(od_config: OmniDiffusionConfig) -> None:
             raise ValueError("Use --hsdp-weight-load-strategy pre_sharded for MAGI-2 SP1 to avoid full host replicas")
     if not placement.enabled:
         return
-    if quantized == "mxfp8" and flashinfer_precision(od_config) is None:
+    if quantized == "mxfp8" and not use_npu_mx and flashinfer_precision(od_config) is None:
         raise ValueError("MAGI-2 online mxfp8 does not support offload yet")
     if not placement.layerwise:
         raise ValueError("MAGI-2 offload supports layerwise DiT blocks only; auxiliaries are staged separately")
@@ -179,12 +222,12 @@ def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf
     if not current_omni_platform.is_cuda() or not od_config.enforce_eager:
         raise ValueError("FlashInfer MAGI-2 requires CUDA with enforce_eager")
     if (
-        parallel.ulysses_degree != 8
-        or parallel.sequence_parallel_size != 8
+        parallel.ulysses_degree not in (1, 2, 4, 8)
+        or parallel.sequence_parallel_size != parallel.ulysses_degree
         or parallel.tensor_parallel_size != 1
         or parallel.use_hsdp
     ):
-        raise ValueError("FlashInfer MAGI-2 requires Ulysses 8, TP1 and no HSDP")
+        raise ValueError("FlashInfer MAGI-2 requires Ulysses 1, 2, 4 or 8, TP1 and no HSDP")
     if (
         od_config.dtype != torch.bfloat16
         or od_config.weight_transfer_config is not None
@@ -201,6 +244,10 @@ def validate_flashinfer_moe(od_config: OmniDiffusionConfig, precision: str = "bf
     sm = (capability.major, capability.minor) if capability else None
     if precision == "nvfp4" and sm not in ((10, 0), (10, 3), (12, 0)):
         raise ValueError("FlashInfer MAGI-2 nvfp4 requires SM100, SM103 or SM120")
+    if precision == "nvfp4" and os.getenv("MAGI2_NVFP4_PROTECT_NONVIDEO") == "1" and sm not in ((10, 0), (10, 3)):
+        raise ValueError(
+            "MAGI-2 W4A16 requires SM100 or SM103. Unset MAGI2_NVFP4_PROTECT_NONVIDEO for all-token NVFP4."
+        )
     if precision in ("fp8", "mxfp8") and sm not in ((9, 0), (10, 0), (10, 3), (12, 0)):
         raise ValueError(f"FlashInfer MAGI-2 {precision} requires SM90, SM100, SM103 or SM120")
     require_flashinfer()
@@ -318,6 +365,9 @@ def build_base_transformer(config: Magi2Config, od_config: OmniDiffusionConfig) 
             online, offline = None, "int4"
     if offline is None and flashinfer_precision(od_config) is not None:
         config = replace(config, moe=replace(config.moe, stage_experts_on_cpu=True))
+    elif online in ("mxfp8", "mxfp4_mxfp8") and current_omni_platform.is_npu():
+        config = replace(config, moe=replace(config.moe, npu_precision_mode=online))
+        logger.info("MAGI-2 NPU %s: MXFP8 shared, modality and attention projections", online)
     elif online == "mxfp8":
         config = replace(config, moe=replace(config.moe, online_mxfp8=True))
         logger.info("MAGI-2 online MXFP8: routed W_gate_up and W_down with MXFP8 activations; other weights stay BF16")

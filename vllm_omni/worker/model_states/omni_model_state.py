@@ -299,6 +299,10 @@ class OmniModelState(DefaultModelState):
     def on_request_preempted(self, req_id: str, req_index: int) -> None:
         self._mtp_state.suspend_audio(req_id, req_index)
 
+    def on_request_parked(self, req_id: str, req_index: int) -> None:
+        """Suspend the runner row while the duplex session remains live."""
+        self.on_request_preempted(req_id, req_index)
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Let the model replace or wrap the MRv2 sampler (``mrv2_custom_sampler``)."""
         hook = getattr(self.model, "mrv2_custom_sampler", None)

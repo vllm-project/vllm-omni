@@ -12,21 +12,17 @@ This guide will help you quickly get started with vLLM-Omni to perform:
 
 ## Installation
 
-Install the matching v0.34.0 packages in a fresh CUDA environment (Linux, CUDA 13.0):
+Install the matching v0.36.0 packages in a fresh CUDA environment (Linux, CUDA 13.2):
 
 ```bash
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-uv pip install vllm==0.34.0 --torch-backend=cu130
-uv pip install vllm-omni==0.34.0
+uv pip install vllm==0.36.0 \
+  --extra-index-url https://download.pytorch.org/whl/cu132 \
+  --index-strategy unsafe-best-match
+uv pip install vllm-omni==0.36.0
 uv pip check
 ```
-
-These commands install the latest published release pair. A source checkout of
-`main` targets the vLLM 0.35.0 release instead, which is installed from
-a commit-scoped CUDA 13.2 (`cu132`) wheel index with a separately selected
-PyTorch backend; follow the
-[CUDA build-from-source instructions](installation/gpu.md#build-wheel-from-source).
 
 For Docker, source builds, other platforms, or upgrades from older releases,
 see the [installation guide](installation/README.md).

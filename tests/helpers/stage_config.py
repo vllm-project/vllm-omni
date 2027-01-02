@@ -8,6 +8,7 @@ import os
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import yaml
 
@@ -826,6 +827,12 @@ def load_stage_replica_counts(resolved_config: dict[str, Any]) -> dict[int, int]
     return replica_counts
 
 
+def minicpmo_5_5_deploy(mode: str, updates: dict[str, Any] | None = None) -> str:
+    """Resolve the packaged profile before pytest starts workers or collects another mode."""
+    with patch.dict(os.environ, VLLM_OMNI_MINICPMO_5_5_SESSION_MODE=mode):
+        return modify_stage_config(get_deploy_config_path("minicpmo_5_5.yaml"), updates=updates)
+
+
 def get_deploy_config_path(rel_path: str) -> str:
     """Resolve a deploy yaml; ``ci/<model>.yaml`` materializes from ``_CI_OVERLAYS``."""
     if rel_path.startswith("ci/") and rel_path.endswith(".yaml"):
@@ -923,6 +930,7 @@ __all__ = [
     "get_stage_entries",
     "load_stage_ids",
     "load_stage_replica_counts",
+    "minicpmo_5_5_deploy",
     "modify_stage_config",
     "stage_config_path_for_run_level",
 ]

@@ -111,7 +111,7 @@ async def test_local_warmup_covers_only_owned_groups_without_public_port(monkeyp
     app = _app(omni, frontends)
     # No port/model fields: the local path must not build a public URL. The
     # actual frontend count on app.state takes precedence over legacy args.
-    await warmup._warmup_duplex_realtime(app, SimpleNamespace(api_server_count=1), 1)
+    await warmup._warmup_duplex_realtime(app, SimpleNamespace(api_server_count=1), 1, ("127.0.0.1", 8000))
 
     assert omni.groups == list(range(index, replicas, frontends))
     assert all(handle.closed for handle in omni.handles)
@@ -124,7 +124,7 @@ async def test_local_warmup_covers_only_owned_groups_without_public_port(monkeyp
 @pytest.mark.asyncio
 async def test_local_warmup_config_preserves_personaplex_audio_contract():
     omni = _Omni(8, 8, 3)
-    await warmup._warmup_duplex_realtime(_app(omni, 8), SimpleNamespace(), 1)
+    await warmup._warmup_duplex_realtime(_app(omni, 8), SimpleNamespace(), 1, ("127.0.0.1", 8000))
 
     (config,) = omni.normalized_configs
     defaults = RealtimeInputDefaults().with_session_payload(config.extra_body["realtime_session_payload"])
@@ -146,7 +146,7 @@ async def test_unavailable_or_unsupported_frontend_skips_local_warmup(budget, po
     omni = _Omni(8, 4, 0, budget, policy=policy, resume=resume)
     app = _app(omni, 4)
 
-    await warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1)
+    await warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1, ("127.0.0.1", 8000))
 
     assert omni.handles == []
     assert app.state.duplex_warmup_done.is_set()
@@ -158,7 +158,7 @@ async def test_failed_local_warmup_closes_session_and_releases_admission(failure
     omni = _Omni(8, 4, 0, failure=failure)
     app = _app(omni, 4)
 
-    await warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1)
+    await warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1, ("127.0.0.1", 8000))
 
     assert len(omni.handles) == 1
     assert omni.handles[0].closed
@@ -170,7 +170,7 @@ async def test_failed_local_warmup_closes_session_and_releases_admission(failure
 async def test_cancelled_local_warmup_closes_session_and_releases_admission():
     omni = _Omni(8, 4, 0, failure="blocked")
     app = _app(omni, 4)
-    task = asyncio.create_task(warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1))
+    task = asyncio.create_task(warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1, ("127.0.0.1", 8000)))
     await omni.opened.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -187,7 +187,7 @@ async def test_audio_timeout_releases_slot_before_warming_next_owned_group(monke
     omni = _Omni(8, 4, 1, failure="silent")
     app = _app(omni, 4)
 
-    await warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1)
+    await warmup._warmup_duplex_realtime(app, SimpleNamespace(), 1, ("127.0.0.1", 8000))
 
     assert omni.groups == [1, 5]
     assert all(handle.closed for handle in omni.handles)

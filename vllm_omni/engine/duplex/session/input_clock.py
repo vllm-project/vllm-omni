@@ -219,6 +219,19 @@ class StageProgress:
     published_call_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class ReceiptTrace:
+    """Join a client's unit receipt to the clock unit it reported.
+
+    Passed to ``InputClock.on_receipt_trace`` on the session's event loop, so an
+    observer should enqueue it without blocking.
+    """
+
+    session_id: str
+    unit_seq: int
+    audio_end_us: int
+
+
 @dataclass(slots=True, eq=False)
 class InputClockUnit:
     """One Stage-0 submission, tracked until all of its output has been emitted."""
@@ -295,6 +308,7 @@ class InputClock:
     def __init__(
         self,
         *,
+        session_id: str,
         emit: Callable[[list[DuplexEvent]], None],
         plugin: DuplexModelPlugin,
         runtime_config: Callable[[], Mapping[str, object]],
@@ -303,6 +317,7 @@ class InputClock:
         receipts_only: bool = False,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        self._session_id = session_id
         self._emit = emit
         self._receipts_only = receipts_only
         self._plugin = plugin
@@ -354,6 +369,8 @@ class InputClock:
         self._failed_hooks: set[str] = set()
         self._last_warning_at: float | None = None
         self._suppressed_warnings = 0
+        self.dropped_receipt_traces = 0
+        self.on_receipt_trace: Callable[[ReceiptTrace], None] | None = None
 
     @property
     def audio_end_us(self) -> int:
@@ -980,10 +997,11 @@ class InputClock:
             self._unit_end += head.input_us
             if self._receipts_only:
                 if (head.input_us or head.modality == "vision") and head.decision in ("listen", "speak", "delegate"):
+                    audio_end_us = self.unit_end_us
                     self._emit(
                         [
                             InputUnitDone(
-                                audio_end_us=self.unit_end_us,
+                                audio_end_us=audio_end_us,
                                 decision=head.decision,
                                 modality=head.modality,
                                 request_event_id=head.request_event_id,
@@ -991,6 +1009,11 @@ class InputClock:
                             )
                         ]
                     )
+                    if self.on_receipt_trace is not None:
+                        try:
+                            self.on_receipt_trace(ReceiptTrace(self._session_id, head.seq, audio_end_us))
+                        except Exception:
+                            self.dropped_receipt_traces += 1
                 continue
             entry: dict[str, object] = {"end_ms": self.unit_end_us // 1000, "decision": head.decision}
             if head.reason is not None:

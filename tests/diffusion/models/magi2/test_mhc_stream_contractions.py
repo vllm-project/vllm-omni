@@ -94,7 +94,8 @@ def test_contractions_are_unchanged_off_musa(monkeypatch, dtype):
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("musa", [False, True])
-def test_compiled_mix_selection(monkeypatch, musa):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float64])
+def test_compiled_mix_selection(monkeypatch, musa, dtype):
     handler = _handler(monkeypatch, musa=musa)
     calls = []
 
@@ -108,9 +109,55 @@ def test_compiled_mix_selection(monkeypatch, musa):
     monkeypatch.setattr(mhc_module, "_mhc_mix_fp32", record("fp32", mhc_module._mhc_mix_fp32))
     monkeypatch.setattr(mhc_module._mhc_mix, "forward_native", record("native", MHCMix.forward_native))
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    streams, branch_output, post, residual = _mix_inputs(torch.float32)
+    streams, branch_output, post, residual = _mix_inputs(dtype)
     handler.hyper_connect(streams, branch_output, post, residual)
-    assert calls == ["fp32" if musa else "native"]
+    assert calls == ["fp32" if dtype in DTYPES else "native"]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("musa", [False, True])
+@pytest.mark.parametrize("autocast_dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
+def test_compiled_autocast_selection_and_parity(monkeypatch, musa, autocast_dtype, input_dtype):
+    handler = _handler(monkeypatch, musa=musa)
+    mix_calls = []
+    einsum_calls = []
+    orig_einsum = torch.einsum
+
+    def record_mix(name, function):
+        def wrapped(*args):
+            mix_calls.append(name)
+            return function(*args)
+
+        return wrapped
+
+    def record_einsum(equation, *operands):
+        einsum_calls.append(equation)
+        return orig_einsum(equation, *operands)
+
+    monkeypatch.setattr(mhc_module, "_mhc_mix_fp32", record_mix("fp32", mhc_module._mhc_mix_fp32))
+    monkeypatch.setattr(mhc_module._mhc_mix, "forward_native", record_mix("native", MHCMix.forward_native))
+    monkeypatch.setattr(torch, "einsum", record_einsum)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+
+    streams_pre, alpha_bias_logits = _pre_inputs(input_dtype)
+    streams_mix, branch_output, post, residual = _mix_inputs(input_dtype)
+
+    with torch.autocast("cpu", dtype=autocast_dtype):
+        assert not handler._use_elementwise_stream_contraction(streams_pre)
+        expected_pre = orig_einsum("tn,tnc->tc", _coefficients(handler, alpha_bias_logits, input_dtype), streams_pre)
+        actual_pre = handler.apply_pre(streams_pre, alpha_bias_logits)
+        expected_mix = orig_einsum("tij,tjc->tic", residual, streams_mix) + orig_einsum(
+            "tn,tc->tnc", post, branch_output
+        )
+        actual_mix = handler.hyper_connect(streams_mix, branch_output, post, residual)
+
+    assert mix_calls == ["native"]
+    assert einsum_calls == ["tn,tnc->tc", "tn,tc->tnc", "tij,tjc->tic"]
+    assert actual_pre.dtype == expected_pre.dtype
+    assert actual_mix.dtype == expected_mix.dtype
+    torch.testing.assert_close(actual_pre, expected_pre, rtol=0, atol=0)
+    torch.testing.assert_close(actual_mix, expected_mix, rtol=0, atol=0)
 
 
 @pytest.mark.cpu

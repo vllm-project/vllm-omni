@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 import wave
+from argparse import Namespace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -132,23 +133,25 @@ def duplex_camera_frames(*, seconds: int, cache_dir: Path) -> list[str]:
     return frames
 
 
-def realtime_url(omni_server) -> str:
-    return f"ws://{omni_server.host}:{omni_server.port}/v1/realtime?duplex=1"
+def realtime_url(omni_server, *, autostart: bool | None = None) -> str:
+    url = f"ws://{omni_server.host}:{omni_server.port}/v1/realtime?duplex=1"
+    return url if autostart is None else f"{url}&autostart={int(autostart)}"
 
 
 def demo_args(
     *,
     omni_server,
     input_wav: Path,
-    ref_audio: Path,
+    ref_audio: Path | None,
     output_dir: Path,
+    watermarking: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
-        url=realtime_url(omni_server),
+        url=realtime_url(omni_server, autostart=False),
         model=omni_server.model,
         session_id=f"duplex-ci-single-{uuid.uuid4().hex}",
         input_wav=str(input_wav),
-        ref_audio=str(ref_audio),
+        ref_audio=str(ref_audio) if ref_audio else None,
         turn_input_wav=[],
         output_dir=str(output_dir),
         output_audio_format="pcm16",
@@ -170,6 +173,7 @@ def demo_args(
         turns=1,
         timeout_s=120.0,
         model_policy_settle_ms=2000,
+        watermarking=watermarking,
     )
 
 
@@ -177,16 +181,18 @@ def multi_session_args(
     *,
     omni_server,
     input_wav: Path,
-    ref_audio: Path,
+    ref_audio: Path | None,
     output_dir: Path,
     response_required: bool,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        url=realtime_url(omni_server),
+    # A CI server can watermark for a single test, so sessions opt out unless they need it
+    watermarking: bool = False,
+) -> Namespace:
+    return Namespace(
+        url=realtime_url(omni_server, autostart=False),
         model=omni_server.model,
         sessions=2,
         input_wav=str(input_wav),
-        ref_audio=str(ref_audio),
+        ref_audio=str(ref_audio) if ref_audio else None,
         session_input_wav=[],
         session_expected_token=[],
         turn_input_wav=[],
@@ -206,4 +212,5 @@ def multi_session_args(
         verify_admission_limit=None,
         model_policy_settle_ms=2000,
         timeout_s=180.0,
+        watermarking=watermarking,
     )

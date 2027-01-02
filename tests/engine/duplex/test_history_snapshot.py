@@ -42,7 +42,7 @@ def test_prompt_history_aligns_visible_messages_and_item_ids(session):
     session.reserve_history_item("pending")
     session.register_history_item("second", {"role": "assistant", "content": "reply"})
 
-    messages, item_ids = session.history_for_prompt()
+    messages, item_ids, source_ids = session.history_for_prompt()
 
     assert item_ids == (None, "second")
     assert messages == (first, {"role": "assistant", "content": "reply"})
@@ -53,13 +53,16 @@ def test_prompt_history_aligns_visible_messages_and_item_ids(session):
 
     session.register_history_item("first", first)
     session.register_history_item("pending", {"role": "assistant", "content": "ready"})
-    rebound, rebound_ids = session.history_for_prompt()
+    rebound, rebound_ids, rebound_sources = session.history_for_prompt()
     assert rebound_ids == ("first", "pending", "second")
+    assert (rebound_sources[0], rebound_sources[2]) == source_ids
     assert [message["content"] for message in rebound] == [nested, "ready", "reply"]
     assert session.delete_history_item("first")
     session.register_history_item("first", {"role": "user", "content": "new"})
-    recreated, recreated_ids = session.history_for_prompt()
+    recreated, recreated_ids, recreated_sources = session.history_for_prompt()
     assert recreated_ids == ("pending", "second", "first")
+    assert recreated_sources[:2] == rebound_sources[1:]
+    assert recreated_sources[2] not in rebound_sources
     assert [message["content"] for message in recreated] == ["ready", "reply", "new"]
     assert item_ids == (None, "second")
 
