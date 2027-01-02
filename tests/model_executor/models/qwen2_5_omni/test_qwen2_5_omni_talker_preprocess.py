@@ -342,3 +342,15 @@ def test_prompt_length_mismatch_is_rejected():
             _omni_prompt_len=TALKER_PROMPT_LEN + 1,
             _omni_num_computed_tokens=0,
         )
+
+
+def test_single_token_limit_conditions_talker_with_eos_then_pad():
+    model = _make_prefill_model()
+    ids, embeds, updates = model.thinker_to_talker_process(
+        torch.zeros(TALKER_PROMPT_LEN, dtype=torch.long),
+        torch.zeros(TALKER_PROMPT_LEN, HIDDEN),
+        _thinker_payload(num_output_rows=0),
+    )
+    assert len(ids) == len(embeds) == TALKER_PROMPT_LEN
+    torch.testing.assert_close(embeds[-1:], model.embed_text_eos_token + model.embed_codec_bos_token)
+    torch.testing.assert_close(updates["embed"]["thinker_reply"], model.embed_text_pad_token)

@@ -141,5 +141,41 @@ def test_missing_hidden_returns_none():
     assert thinker2talker_full_payload(transfer_manager=None, pooling_output={}, request=request) is None
 
 
+@pytest.mark.parametrize("decode_rows", [2, 3, 4])
+@pytest.mark.parametrize(
+    "status,max_tokens", [("FINISHED_STOPPED", None), ("FINISHED_LENGTH_CAPPED", None), (None, 3), (None, 2)]
+)
+def test_length_cap_excludes_verified_terminal_row(status, max_tokens, decode_rows):
+    request = _make_request([1, 2, 3], [10, 11, 12], status_name=status)
+    if status is None:
+        request.sampling_params = SimpleNamespace(max_tokens=max_tokens)
+    hidden = torch.arange((3 + decode_rows) * 4).reshape(-1, 4).float()
+    payload = thinker2talker_full_payload(None, {"hidden": hidden}, request)
+    assert payload["ids"]["output"] == [10, 11]
+    torch.testing.assert_close(payload["embed"]["prefill"], hidden[:3])
+    torch.testing.assert_close(payload["hidden_states"]["output"], hidden[3:5])
+
+
+@pytest.mark.parametrize("status", ["FINISHED_STOPPED", "FINISHED_LENGTH_CAPPED"])
+def test_terminal_empty_output_preserves_all_prompt_rows(status):
+    request = _make_request([1, 2, 3], [], status_name=status)
+    hidden = torch.arange(12).reshape(3, 4).float()
+    payload = thinker2talker_full_payload(None, {"hidden": hidden}, request)
+    assert payload is not None
+    assert payload["ids"]["output"] == []
+    torch.testing.assert_close(payload["embed"]["prefill"], hidden)
+    assert payload["hidden_states"]["output"].shape == (0, 4)
+
+
+@pytest.mark.parametrize("max_tokens", [None, 4])
+def test_full_decode_rows_without_a_terminal_signal_are_kept(max_tokens):
+    request = _make_request([1, 2, 3], [10, 11, 12], status_name=None)
+    request.sampling_params = SimpleNamespace(max_tokens=max_tokens)
+    hidden = torch.arange(24).reshape(6, 4).float()
+    payload = thinker2talker_full_payload(None, {"hidden": hidden}, request)
+    assert payload["ids"]["output"] == [10, 11, 12]
+    torch.testing.assert_close(payload["hidden_states"]["output"], hidden[3:])
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

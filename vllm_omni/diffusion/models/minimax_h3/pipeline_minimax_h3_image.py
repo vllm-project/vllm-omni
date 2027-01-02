@@ -55,8 +55,18 @@ from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
-from vllm_omni.diffusion.offloader import OffloadConfig, OffloadPlan, OffloadStrategy
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, offload_enabled, resolve_offload
+from vllm_omni.diffusion.offloader import (
+    OffloadConfig,
+    OffloadPlan,
+    OffloadStrategy,
+    has_sequential_offload_hook,
+)
+from vllm_omni.diffusion.offloader.config import (
+    DIT_COMPONENT,
+    TEXT_ENCODER_COMPONENT,
+    offload_enabled,
+    resolve_offload,
+)
 from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -542,15 +552,18 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
         encoder_root = self._resolve_text_encoder_root(model_index, root)
         offload = OffloadConfig.from_od_config(od_config)
-        offloads_text = offload.strategy is not OffloadStrategy.NONE and offload.should_offload_encoder(
-            "text_encoder", self._offload_plan
-        )
+        text_model_init_device = None
+        if offload.strategy is not OffloadStrategy.NONE:
+            if offload.should_offload_encoder("text_encoder", self._offload_plan):
+                text_model_init_device = torch.device("cpu")
+            elif offload.offloads(DIT_COMPONENT):
+                text_model_init_device = self.device
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
-            text_model_init_device=torch.device("cpu") if offloads_text else None,
+            text_model_init_device=text_model_init_device,
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
@@ -584,7 +597,7 @@ class MiniMaxH3ImagePipeline(
             self.vae.assemble_tiles = assemble_image_vae_tiles
             logger.info("MiniMax-H3-Image: using Triton VAE tile assembly on NPU")
         self.vae.decode_tile_batch_size = decode_batch_size
-        if self._vae_group is not None and decode_batch_size > 1:
+        if self._vae_group is not None:
             self.vae.tile_error_group = _dit_cpu_rank_world()[0]
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=od_config.enable_diffusion_pipeline_profiler
@@ -822,7 +835,7 @@ class MiniMaxH3ImagePipeline(
         keep_on_device = self.device.type == "npu" and not offload_enabled(self.od_config)
         hidden = None
         if self._dit_rank < self.text_encoder_tp_size:
-            if getattr(self, "_model_cpu_offload_modules", None):
+            if has_sequential_offload_hook(self.text_encoder):
                 hidden = self.text_encoder(ids, **vision)
             elif self._uses_manual_component_offload(self.text_encoder):
                 with self._component_on_device(self.text_encoder):
@@ -992,7 +1005,14 @@ class MiniMaxH3ImagePipeline(
         if parsed["output_type"] == "latent":
             return DiffusionOutput(output=latent)
         check_request_cancellation()
-        pixels = self.vae.decode_latent(latent, group=self._vae_group, use_cuda_graph=self._vae_cuda_graph)
+        pixels = self.vae.decode_latent(
+            latent,
+            group=self._vae_group,
+            use_cuda_graph=self._vae_cuda_graph,
+            rank0_only=self._vae_group is not None,
+        )
+        if pixels is None:
+            return DiffusionOutput(output=None)
         # Quantize on the device (the same FP32 arithmetic as on the host) so
         # only uint8 bytes cross to the host.
         pixels = minimax_h3_quantize_image(pixels)

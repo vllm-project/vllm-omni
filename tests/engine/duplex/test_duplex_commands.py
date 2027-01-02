@@ -39,6 +39,7 @@ from vllm_omni.engine.duplex.realtime_commands import (
     RealtimeInputDefaults,
     translate_realtime_command,
 )
+from vllm_omni.protocol.duplex import convert_input_audio_to_pcm_f32
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -157,10 +158,8 @@ def test_append_audio_defaults_come_from_the_session_payload():
     command = translate_realtime_command({"type": "input_audio_buffer.append", "audio": _LOUD_PCM16}, defaults=defaults)
 
     assert isinstance(command, AppendAudio)
-    assert command.format == "pcm_f32le"
-    # 8 kHz input is resampled to the model's 16 kHz float stream.
-    assert command.sample_rate_hz == 16000
-    assert len(command.audio) > 8 * 4
+    assert (command.format, command.sample_rate_hz) == ("pcm16", 8000)
+    assert command.audio == base64.b64decode(_LOUD_PCM16)
 
     passthrough = translate_realtime_command(
         {"type": "input_audio_buffer.append", "audio": base64.b64encode(np.zeros(4, dtype="<f4").tobytes()).decode()},
@@ -168,6 +167,25 @@ def test_append_audio_defaults_come_from_the_session_payload():
     )
     assert passthrough.format == "pcm_f32le"
     assert passthrough.audio == np.zeros(4, dtype="<f4").tobytes()
+
+
+@pytest.mark.parametrize("sample_rate_hz", [8_000, 16_000, 22_050, 24_000, 44_100, 48_000, 192_000])
+@pytest.mark.parametrize("audio_format", ["pcm16", "g711_ulaw"])
+def test_an_append_is_charged_the_larger_of_its_queued_and_decoded_audio(audio_format: str, sample_rate_hz: int):
+    audio = base64.b64encode(bytes(1026)).decode("ascii")
+    pcm, _, _ = convert_input_audio_to_pcm_f32(audio, audio_format, sample_rate_hz=sample_rate_hz)
+
+    command = command_from_realtime(
+        {
+            "type": "input_audio_buffer.append",
+            "audio": audio,
+            "format": audio_format,
+            "sample_rate_hz": sample_rate_hz,
+            "video_frames": [_JPEG_FRAME],
+        }
+    )
+
+    assert command.pending_bytes == max(len(command.audio), len(pcm)) + len(_JPEG_FRAME)
 
 
 def test_append_audio_speech_classification_uses_hints_then_rms():

@@ -68,6 +68,11 @@ class StreamingAudioResampler:
         return half_len, kernels
 
     @property
+    def lookahead_samples(self) -> int:
+        """Input samples an output needs beyond its own position; ``process`` holds it back until they arrive."""
+        return self._ceil_div(self._half_len, self._up)
+
+    @property
     def scratch_bytes(self) -> int:
         pending_samples = self._ceil_div(self._input_samples * self._up, self._down) - self._output_samples
         return max(0, pending_samples) * np.dtype(np.float32).itemsize

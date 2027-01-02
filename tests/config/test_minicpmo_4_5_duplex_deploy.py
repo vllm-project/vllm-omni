@@ -61,13 +61,24 @@ def _resolve_stages(monkeypatch, platform: str, deploy_name: str = _DEPLOY):
     [
         None,
         {"additional_config": {"duplex_encoder_config": None}},
-        {"additional_config": {"minicpmo_duplex_split_prefill_decode": False}},
-        {"additional_config": {"minicpmo_duplex_early_cpu_preprocessing": False}},
         {
             "additional_config": {
                 "duplex_encoder_config": None,
                 "minicpmo_duplex_early_cpu_preprocessing": False,
                 "minicpmo_duplex_split_prefill_decode": False,
+            },
+        },
+        {"additional_config": {"minicpmo_duplex_split_prefill_decode": True}},
+        {"additional_config": {"minicpmo_duplex_early_cpu_preprocessing": True}},
+        {
+            "additional_config": {
+                "duplex_encoder_config": {
+                    "max_num_seqs": 1,
+                    "max_num_batched_tokens": 16384,
+                    "gpu_memory_utilization": 0.15,
+                },
+                "minicpmo_duplex_early_cpu_preprocessing": True,
+                "minicpmo_duplex_split_prefill_decode": True,
             },
         },
         {"additional_config": {"duplex_encoder_endpoints": ["/tmp/encoder/e.sock"]}},
@@ -80,7 +91,16 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     from vllm_omni.config.resolver import resolve_omni_config
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(
+        current_omni_platform, "get_omni_ar_worker_cls", lambda: "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
+    )
+    monkeypatch.setattr(
+        current_omni_platform,
+        "get_omni_generation_worker_cls",
+        lambda: "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker",
+    )
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(StageConfigFactory, "try_infer_model_type", lambda **_: None)
     monkeypatch.setattr(StageConfigFactory, "get_hf_config", lambda **_: None)
     model = "openbmb/MiniCPM-o-4_5"
@@ -98,30 +118,29 @@ def test_default_duplex_encoder_stage_override(monkeypatch, override) -> None:
     thinker, talker, vocoder = (
         build_engine_args_dict_from_omni_stage_config(config.stage_by_id(i), model) for i in range(3)
     )
+    assert thinker["enforce_eager"] is False
     assert thinker["hf_overrides"] == {
         "vision_cuda_graph": True,
         "duplex_overlap_encoders": True,
     }
-    expected = {
-        "minicpmo_duplex_early_cpu_preprocessing": True,
-        "minicpmo_duplex_split_prefill_decode": True,
-        **(override["additional_config"] if override is not None else {}),
-    }
-    if "duplex_encoder_endpoints" in expected:
-        assert "duplex_encoder_config" not in thinker["additional_config"]
-    else:
-        expected.setdefault(
-            "duplex_encoder_config",
-            {"max_num_seqs": 1, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.15},
-        )
-    for key, value in expected.items():
-        assert thinker["additional_config"][key] == value
+    epd_keys = (
+        "duplex_encoder_config",
+        "duplex_encoder_endpoints",
+        "minicpmo_duplex_early_cpu_preprocessing",
+        "minicpmo_duplex_split_prefill_decode",
+    )
+    expected = dict(override["additional_config"]) if override is not None else {}
+    for key in epd_keys:
+        if key in expected:
+            assert thinker["additional_config"][key] == expected[key]
+        else:
+            assert key not in thinker["additional_config"]
         for stage in (talker, vocoder):
             assert key not in (stage.get("additional_config") or {})
 
 
-@pytest.mark.parametrize("case", ["multi_gpu", "tp", "partial", "sage", "npu"])
-def test_single_gpu_cuda_defaults_exclude_other_deployments(monkeypatch, case):
+@pytest.mark.parametrize("case", ["single_gpu", "multi_gpu", "tp", "partial", "sage", "npu"])
+def test_duplex_epd_options_disabled_by_default(monkeypatch, case):
     pipeline = "sage_interaction" if case == "sage" else "minicpmo_4_5"
     platform = "npu" if case == "npu" else "cuda"
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
@@ -139,6 +158,7 @@ def test_single_gpu_cuda_defaults_exclude_other_deployments(monkeypatch, case):
     plugin.configure_resolved_stages(config.stage_configs, local_full_pipeline=case != "partial")
     settings = config.stage_by_id(0).runtime_config.additional_config or {}
     assert "duplex_encoder_config" not in settings
+    assert "duplex_encoder_endpoints" not in settings
     assert "minicpmo_duplex_early_cpu_preprocessing" not in settings
     assert "minicpmo_duplex_split_prefill_decode" not in settings
 
@@ -149,6 +169,10 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert config.session_mode == "duplex"
     assert config.duplex_session.max_sessions == 16
     assert all(s.yaml_engine_args["duplex_max_sessions"] == 16 for s in stages)
+    expected = ["dspark", None, None]
+    assert [s.yaml_engine_args.get("duplex_verifier_method") for s in stages] == expected
+    structured = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, user_deploy_config=config)
+    assert [s.model_config.duplex_verifier_method for s in structured.stage_configs] == expected
     thinker = stages[0].yaml_engine_args
     assert thinker["speculative_config"]["prompt_lookup_min"] == 1
     assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
@@ -330,9 +354,10 @@ def test_turn_cuda_stage_settings(tmp_path, monkeypatch, pipeline, custom):
             **scheduling,
         }
     else:
+        assert thinker.model_config.attention_backend == "TRITON_ATTN"
         assert "ar_prefill_admission_high_load" not in config.stage_by_id(1).runtime_config.additional_config
         assert "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE" not in (config.stage_by_id(2).runtime_config.env or {})
-    assert thinker.runtime_config.additional_config == scheduling
+    assert thinker.runtime_config.additional_config == {**scheduling, "inline_tts_template": pipeline == "minicpmo_4_5"}
     assert config.stage_by_id(1).model_config.hf_overrides == talker_hf
 
 
@@ -409,23 +434,34 @@ def test_npu_deploy_disables_fused_batch_decode_by_default(monkeypatch, deploy_n
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is False
 
 
-def test_npu_deploy_can_enable_fused_batch_decode(monkeypatch, tmp_path) -> None:
+def test_npu_deploy_can_enable_stage_optimizations(monkeypatch, tmp_path) -> None:
     profile = {
         "base_config": get_deploy_config_path(_DEPLOY),
-        "platforms": {"npu": {"stages": [{"stage_id": 1, "additional_config": {"fused_batch_decode": True}}]}},
+        "platforms": {
+            "npu": {
+                "stages": [
+                    {"stage_id": 0, "additional_config": {"enable_prefill_w8a8": True}},
+                    {"stage_id": 1, "additional_config": {"fused_batch_decode": True}},
+                ]
+            }
+        },
     }
     path = tmp_path / "derived.yaml"
     path.write_text(yaml.safe_dump(profile))
     _, stages = _resolve_stages(monkeypatch, "npu", str(path))
+    assert stages[0].yaml_engine_args["additional_config"]["enable_prefill_w8a8"] is True
     assert stages[1].yaml_engine_args["additional_config"]["fused_batch_decode"] is True
 
 
-def test_duplex_mrv2_profile_npu_full_mrv2(monkeypatch) -> None:
-    config, stages = _resolve_stages(monkeypatch, "npu")
+@pytest.mark.parametrize("deploy_name", [_DEPLOY, "minicpmo_4_5_turn.yaml"])
+def test_single_card_npu_mrv2_profile(monkeypatch, deploy_name) -> None:
+    config, stages = _resolve_stages(monkeypatch, "npu", deploy_name)
     thinker, talker, vocoder = stages
+    assert thinker.yaml_engine_args["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]
     assert thinker.yaml_engine_args["worker_cls"] == talker.yaml_engine_args["worker_cls"] == MINICPMO_NPU_AR_WORKER
+    assert thinker.yaml_engine_args["additional_config"]["enable_prefill_w8a8"] is False
     assert thinker.yaml_engine_args["additional_config"]["vision_resampler_max_frames"] == 16
     assert thinker.yaml_engine_args["additional_config"]["ngram_single_token_graphs"] is True
     assert talker.yaml_engine_args["kv_cache_memory_bytes"] == 4 * 1024**3
@@ -453,6 +489,8 @@ def test_two_card_deploy_inherits_common_npu_settings(monkeypatch, deploy_name, 
     assert config.session_mode == mode
     thinker, talker, vocoder = stages
     assert thinker.yaml_engine_args["enable_prefix_caching"] is (mode == "turn")
+    graph_mode = thinker.yaml_engine_args["compilation_config"]["cudagraph_mode"]
+    assert graph_mode == ("FULL" if mode == "turn" else "FULL_DECODE_ONLY")
     assert thinker.yaml_engine_args["max_model_len"] == 40960
     assert thinker.yaml_engine_args["kv_cache_memory_bytes"] == 16 * 2**30
     thinker_options = thinker.yaml_engine_args["additional_config"]
@@ -807,7 +845,13 @@ def test_platform_connector_overlay_preserves_inherited_options(tmp_path, monkey
     ("platform", "deploy_name", "cli_overrides", "deployment", "prepared"),
     [
         ("npu", _DEPLOY, {}, "default", True),
+        ("npu", _DEPLOY, {}, "memory_spec", True),
+        ("npu", _DEPLOY, {}, "cli_spec", True),
+        ("npu", _DEPLOY, {}, "yaml_spec", True),
+        ("npu", _DEPLOY, {}, "yaml_inherited", True),
+        ("npu", _DEPLOY, {}, "yaml_shadowed", True),
         ("npu", _DEPLOY, {}, "unsupported", True),
+        ("npu", _DEPLOY, {}, "yaml_compile", True),
         ("npu", _DEPLOY, {}, "yaml_cap", True),
         ("npu", _DEPLOY, {"stage_0_enforce_eager": True}, "explicit", True),
         *[
@@ -840,13 +884,32 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         lambda device: device == 0 and deployment != "unsupported",
     )
     path = Path(get_deploy_config_path(deploy_name))
-    if deployment == "yaml_cap":
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-        stage = next(s for s in raw["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
-        stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
+    spec = {"method": "ngram", "num_speculative_tokens": 7, "prompt_lookup_min": 1, "prompt_lookup_max": 1}
+    if deployment == "cli_spec":
+        cli_overrides = {"stage_0_speculative_config": spec.copy()}
+    elif deployment.startswith("yaml_"):
+        overlay: dict = {"base_config": str(path)}
+        if deployment == "yaml_shadowed":
+            overlay["stages"] = [{"stage_id": 0, "speculative_config": {**spec, "num_speculative_tokens": 5}}]
+        elif deployment in ("yaml_spec", "yaml_compile"):
+            option = (
+                {"speculative_config": spec}
+                if deployment == "yaml_spec"
+                else {"compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"}}
+            )
+            overlay["platforms"] = {"npu": {"stages": [{"stage_id": 0, **option}]}}
+        elif deployment == "yaml_cap":
+            overlay = yaml.safe_load(path.read_text(encoding="utf-8"))
+            stage = next(s for s in overlay["platforms"]["npu"]["stages"] if s["stage_id"] == 0)
+            stage["compilation_config"]["max_prefill_cudagraph_capture_tokens"] = 128
         path = tmp_path / deploy_name
-        path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        path.write_text(yaml.safe_dump(overlay), encoding="utf-8")
     deploy = load_deploy_config(path)
+    if deployment == "memory_spec":
+        from dataclasses import replace
+
+        deploy = replace(deploy)
+        deploy.stages[0].engine_extras["speculative_config"] = spec.copy()
     config = VllmOmniConfig.from_pipeline_config(
         MINICPMO_4_5_PIPELINE, user_deploy_config=deploy, cli_overrides=cli_overrides
     )
@@ -864,6 +927,7 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         thinker.runtime_config.additional_config = {COLOCATED_NPU_DUPLEX_KEY: True}
     if deployment == "mr1":
         code2wav.model_config.use_v2_model_runner = False
+    original_spec = deepcopy(thinker.speculative_config)
     original_modes = {stage.stage_id: stage.compilation_config for stage in engine.stage_configs}
     engine._initialize_stages(stage_init_timeout=1)
 
@@ -871,6 +935,11 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
     assert deploy.duplex_session.max_sessions == 16
     worker_config = deepcopy(engine_args.get("additional_config") or {})
     assert has_colocated_npu_duplex_placement(worker_config) is prepared
+    if platform == "cuda":
+        assert "duplex_encoder_config" not in worker_config
+        assert "duplex_encoder_endpoints" not in worker_config
+        assert "minicpmo_duplex_early_cpu_preprocessing" not in worker_config
+        assert "minicpmo_duplex_split_prefill_decode" not in worker_config
     if prepared:
         assert not engine_args.get("hf_overrides")
     if deployment == "yaml_cap":
@@ -878,7 +947,24 @@ def test_duplex_preparation_defaults_follow_resolved_placement(
         assert compilation.max_prefill_cudagraph_capture_tokens == 128
         assert compilation.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
         assert compilation.prefill_cudagraph_capture_token_sizes is None
-    use_full_profile = prepared and deployment == "default"
+    explicit_spec = deployment in ("cli_spec", "yaml_spec", "memory_spec")
+    use_full_profile = prepared and deployment in (
+        "default",
+        "yaml_inherited",
+        "yaml_shadowed",
+        "cli_spec",
+        "yaml_spec",
+    )
+    if deployment in ("yaml_compile", "memory_spec"):
+        assert thinker.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+    if deployment == "memory_spec":
+        assert thinker.speculative_config_overridden
+    if deployment == "yaml_shadowed":
+        assert original_spec == spec
+    if explicit_spec:
+        assert engine_args["speculative_config"] == spec
+    else:
+        assert engine_args.get("speculative_config") == (None if use_full_profile else original_spec)
     if use_full_profile:
         assert engine_args["compilation_config"].cudagraph_mode is CUDAGraphMode.FULL
         assert engine_args["compilation_config"].prefill_cudagraph_capture_token_sizes == [80, 96, 160, 240, 320, 400]

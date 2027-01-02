@@ -41,6 +41,7 @@ CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
 NPU_BOOTSTRAP_STEPS = Path(".buildkite/npu/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
 NIGHTLY_YAML = Path(".buildkite/cuda/test-nightly.yml")
+NPU_SEED_TTS_KEY = "nightly-omni-qwen3-omni-npu-async-prefix-seed-tts"
 BOOTSTRAP_STEPS_TEMPLATE = """steps:
   - key: image-build
   - key: upload-ready-pipeline
@@ -62,7 +63,13 @@ def _render(changed_files: list[str]) -> str:
 @pytest.mark.parametrize(
     ("bootstrap", "body", "expected", "image_key"),
     [
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", "Simple Test", "image-build"),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple · Diffusion", "Simple · Diffusion", "image-build"),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda Diffusion · Distributed Test · Single-GPU",
+            "Diffusion · Distributed Test · Single-GPU",
+            "image-build",
+        ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Entrypoints Test", "Entrypoints Test", "image-build"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Distributed Test", "Distributed Test", "image-build"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
@@ -83,14 +90,10 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test\n/ci-npu ready-platforms-test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-npu Simple Test", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", "ready-platforms-test", "image-build-a3"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-minicpmo-4-5-a5", "ready-minicpmo-4-5-a5", "image-build-a5"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-npu-ipc-weight-sharing", "ready-npu-ipc-weight-sharing", "image-build-a2"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test-310p", "ready-platforms-test-310p", "image-build-310p"),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            "/ci-npu nightly-omni-performance-async-chunk",
-            "nightly-omni-performance-async-chunk",
-            "image-build-a3",
-        ),
+        (NPU_BOOTSTRAP_STEPS, f"/ci-npu {NPU_SEED_TTS_KEY}", NPU_SEED_TTS_KEY, "image-build-a3"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu lingbot-npu-nightly-accuracy", None, None),
         (NPU_BOOTSTRAP_STEPS, "/ci-cuda ready-platforms-test", None, None),
     ],
@@ -112,11 +115,11 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
     monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
     timings = None
-    if expected == "Simple Test":
+    if expected == "Diffusion · Distributed Test · Single-GPU":
         files = ["tests/test_first.py", "tests/test_second.py"]
         monkeypatch.setattr(runtime_shard, "discover_test_files", lambda command, root: files)
         monkeypatch.setattr(runtime_shard, "load_step_queues", dict)
-        timings = {"Simple Test": dict.fromkeys(files, 900.0)}
+        timings = {expected: dict.fromkeys(files, 900.0)}
     monkeypatch.setattr(upload_pipeline, "_shard_timings", lambda: timings)
     monkeypatch.setattr(upload_pipeline.subprocess, "check_output", read_webhook)
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
@@ -135,7 +138,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     assert image["key"] == job["depends_on"] == image_key
     assert "if" not in job
     assert "automatic_shard" not in job
-    if expected == "Simple Test":
+    if expected == "Diffusion · Distributed Test · Single-GPU":
         ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
         source = next(step for step in _leaf_steps(ready["steps"]) if step.get("label") == expected)
         ordinary = _render_test_pipeline({"steps": [source]}, None, pipeline_path=CUDA_READY_YAML)["steps"][0]
@@ -149,8 +152,8 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
     [
         (
             CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda Simple Test | merge/Distributed Test",
-            ["image-build", "Simple Test", "Distributed Test"],
+            "/ci-cuda Simple · Diffusion | merge/Distributed Test",
+            ["image-build", "Simple · Diffusion", "Distributed Test"],
         ),
         (
             NPU_BOOTSTRAP_STEPS,
@@ -159,6 +162,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | unknown-job", []),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | ready/Simple Test", []),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | Simple · Diffusion", []),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready | Simple Test", []),
     ],
 )
@@ -211,6 +215,18 @@ def _comment_upload(
     monkeypatch.setattr(upload_pipeline, "_upload_to_buildkite", uploads.append)
     code = upload_pipeline.main()
     return code, uploads, ""
+
+
+@pytest.mark.parametrize("selector", ["Simple Test", "ready/Simple Test"])
+def test_comment_selects_the_same_cpu_jobs_as_an_unmatched_diff(monkeypatch, selector):
+    code, uploads, _ = _comment_upload(monkeypatch, CUDA_BOOTSTRAP_STEPS, f"/ci-cuda {selector}")
+    assert code == 0
+    (upload,) = uploads
+    image, *jobs = yaml.safe_load(upload)["steps"]
+    ready = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    fallback = _render_test_pipeline(ready, ["unmapped/file.py"], pipeline_path=CUDA_READY_YAML)
+    assert len(jobs) > 1
+    assert jobs == [{**step, "depends_on": image["key"]} for step in _leaf_steps(fallback["steps"])]
 
 
 @pytest.mark.parametrize(
@@ -275,7 +291,9 @@ def test_ready_comment_runs_filtered_ready_without_declarations(monkeypatch, boo
 
 @pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
 @pytest.mark.parametrize("suffix", ["", " ready"])
-def test_ready_comment_respects_ready_skip(monkeypatch, bootstrap, suffix):
+@pytest.mark.parametrize("declaration", [None, "missing-job"])
+def test_ready_comment_respects_ready_skip(monkeypatch, bootstrap, suffix, declaration):
+    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda *args: declaration)
     code, uploads, _ = _comment_upload(
         monkeypatch, bootstrap, f"/ci-{bootstrap.parent.name}{suffix}", changed_files=["docs/a.md"]
     )
@@ -375,11 +393,12 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                 CUDA_BOOTSTRAP_STEPS,
                 ["ready", "npu-test", "cuda-test", "/ci-cuda", "/ci-cuda ready"],
                 [
-                    ("selected", "Simple Test | ready/Diffusion · Cache Test"),
+                    ("selected", "Simple · Diffusion | ready/Diffusion · Cache Test"),
                     ("old-head", "Simple Test"),
-                    ("invalid-job", "unknown-job"),
+                    ("missing", "unknown-job"),
+                    ("review-missing", "Simple Test | Entrypoints Test | Omni · Qwen3-Omni Test"),
                     ("invalid-job", "Simple Test | merge/Distributed Test"),
-                    ("invalid-job", "Simple Test | Distributed Test"),
+                    ("missing", "Simple Test | Distributed Test"),
                     ("invalid-job", "nightly/:full_moon: Entrypoint Test with H100"),
                 ],
             ),
@@ -389,8 +408,9 @@ def test_ready_label_without_declaration_ids_skips_lookup(monkeypatch, configure
                 [
                     ("selected", "ready-platforms-test | ready/ready-npu-ipc-weight-sharing"),
                     ("old-head", "ready-platforms-test"),
-                    ("invalid-job", "nightly/nightly-omni-performance-async-chunk"),
-                    ("invalid-job", "nightly-omni-performance-async-chunk"),
+                    ("invalid-job", f"nightly/{NPU_SEED_TTS_KEY}"),
+                    ("missing", NPU_SEED_TTS_KEY),
+                    ("review-missing", "ready-platforms-test | ready/renamed-job"),
                 ],
             ),
         ]
@@ -441,6 +461,11 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
 
     def list_comments(request, *, timeout):
         if "/pulls/123/reviews?" in request.full_url:
+            if mode == "review-missing":
+                review = dict(comments[1], state="COMMENTED", submitted_at="2026-01-02T00:00:00Z")
+                return StringIO(json.dumps([review]))
+            return StringIO("[]")
+        if mode == "review-missing":
             return StringIO("[]")
         assert (
             request.full_url
@@ -459,6 +484,8 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
     monkeypatch.setattr(
         upload_pipeline, "resolve_ci_context_from_git", lambda: CiContext(resolve_ci_decision(None), None)
     )
+    if mode in {"missing", "review-missing"}:
+        monkeypatch.setattr(upload_pipeline, "_render_test_pipeline", lambda *a, **kw: pytest.fail("partial selection"))
     rejected = mode == "invalid-job"
     assert upload_pipeline.main() == int(rejected)
     if mode == "selected":
@@ -466,7 +493,7 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
         assert upload != "regular bootstrap"
         steps = yaml.safe_load(upload)["steps"]
         expected = (
-            ["image-build", "Simple Test", "Diffusion · Cache Test"]
+            ["image-build", "Simple · Diffusion", "Diffusion · Cache Test"]
             if platform == "cuda"
             else ["image-build-a3", "image-build-a2", "ready-platforms-test", "ready-npu-ipc-weight-sharing"]
         )
@@ -483,9 +510,13 @@ def test_ready_label_uses_job_declaration_for_build_head(monkeypatch, bootstrap,
 @pytest.mark.parametrize(
     ("bootstrap", "body", "expected"),
     [
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test", ["Simple Test"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple · Diffusion", ["Simple · Diffusion"]),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready-platforms-test", ["ready-platforms-test"]),
-        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Simple Test | merge/Distributed Test", ["Simple Test", "Distributed Test"]),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda Simple · Diffusion | merge/Distributed Test",
+            ["Simple · Diffusion", "Distributed Test"],
+        ),
         (
             NPU_BOOTSTRAP_STEPS,
             "/ci-npu ready-platforms-test | ready-npu-ipc-weight-sharing",
@@ -501,6 +532,45 @@ def test_explicit_comment_skips_declaration_lookup(monkeypatch, bootstrap, body,
     (upload,) = uploads
     jobs = yaml.safe_load(upload)["steps"][-len(expected) :]
     assert [job.get("key") or job["label"].removesuffix(" · Shard %N/%t") for job in jobs] == expected
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+@pytest.mark.parametrize("multiple", [False, True])
+def test_explicit_missing_job_fails_without_fallback(monkeypatch, bootstrap, multiple, capsys):
+    platform = bootstrap.parent.name
+    valid = "Simple Test" if platform == "cuda" else "ready-platforms-test"
+    selector = f"{valid} | missing-job" if multiple else "missing-job"
+    monkeypatch.setattr(upload_pipeline, "_declared_ready_jobs", lambda *args: pytest.fail("unexpected lookup"))
+    code, uploads, _ = _comment_upload(monkeypatch, bootstrap, f"/ci-{platform} {selector}", declaration_ids="101")
+    assert code == 1
+    assert not uploads
+    assert "PR step matches 'missing-job'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bootstrap", [CUDA_BOOTSTRAP_STEPS, NPU_BOOTSTRAP_STEPS])
+@pytest.mark.parametrize("missing_first", [True, False])
+@pytest.mark.parametrize(
+    ("invalid", "error"),
+    [
+        ("merge/Distributed Test", "must belong to the ready CI tier"),
+        ("nightly/job", "must belong to the ready CI tier"),
+        ("ambiguous", "multiple .* PR steps match"),
+    ],
+)
+def test_missing_declaration_job_cannot_mask_invalid_selector(
+    tmp_path, monkeypatch, bootstrap, missing_first, invalid, error
+):
+    platform = bootstrap.parent.name
+    ready = tmp_path / "ready.yml"
+    group = {"group": "Ready", "steps": [{"label": "ambiguous"}, {"label": "ambiguous"}]}
+    if platform == "cuda":
+        group["depends_on"] = "upload-ready-pipeline"
+    ready.write_text(yaml.safe_dump({"steps": [group]}), encoding="utf-8")
+    monkeypatch.setattr(upload_pipeline, "_comment_test_yaml", lambda *args: ready)
+
+    selector = f"missing-job | {invalid}" if missing_first else f"{invalid} | missing-job"
+    with pytest.raises(ValueError, match=error):
+        upload_pipeline._render_declared_ready_jobs(selector, bootstrap)
 
 
 @pytest.mark.parametrize("trigger", ["ready", "/ci-cuda", "/ci-cuda ready"])
@@ -728,8 +798,136 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert "pytest-stderr" in result.stderr
 
 
+def _selected_minicpmo_5_5_jobs(pipeline: Path, source: str) -> set[str]:
+    prefix = "Omni · MiniCPM-o 5.5 "
+    doc = yaml.safe_load(pipeline.read_text())
+    filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
+    return {
+        step["label"].removeprefix(prefix)
+        for step in _leaf_steps(filtered["steps"])
+        if step.get("label", "").startswith(prefix)
+    }
+
+
+@pytest.mark.parametrize(
+    ("lane", "turn_jobs", "duplex_job"),
+    [
+        ("ready", {"Offline Test", "Online Test", "Perf Test"}, "Duplex E2E Test"),
+        ("merge", {"Test"}, "Duplex Test"),
+    ],
+)
+def test_minicpmo_5_5_cuda_job_selection(lane, turn_jobs, duplex_job):
+    pipeline = Path(f".buildkite/cuda/test-{lane}.yml")
+    for source in (
+        "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py",
+        "vllm_omni/patch.py",
+        "vllm_omni/deploy/minicpmo_5_5.yaml",
+        "tests/helpers/stage_config.py",
+        "docker/Dockerfile.ci",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == (
+        turn_jobs - {"Perf Test"}
+    )
+    for source in (
+        "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py",
+        "vllm_omni/model_executor/duplex_sampling.py",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == {duplex_job}
+    for source in (
+        "vllm_omni/outputs/duplex.py",
+        "vllm_omni/core/sched/duplex_stage_work.py",
+    ):
+        assert duplex_job in _selected_minicpmo_5_5_jobs(pipeline, source)
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
+
+
+def test_minicpmo_5_5_npu_job_selection():
+    pipeline = Path(".buildkite/npu/test-npu-ready.yml")
+    turn_jobs = {"Test", "Perf Test"}
+    duplex_job = "Duplex Test"
+    for source in (
+        "vllm_omni/model_executor/models/minicpmo_5_5/thinker.py",
+        "vllm_omni/model_executor/models/minicpmo_5_5/vllm_compat.py",
+        "vllm_omni/patch.py",
+        "vllm_omni/platforms/npu/models/minicpmo_5_5_model_state.py",
+        "vllm_omni/platforms/npu/models/minicpmo_worker.py",
+        "vllm_omni/deploy/minicpmo_5_5.yaml",
+        "tests/helpers/stage_config.py",
+        "docker/Dockerfile.npu.ci",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == turn_jobs | {duplex_job}
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/e2e/online_serving/test_minicpmo_5_5.py") == {
+        "Test",
+    }
+    assert _selected_minicpmo_5_5_jobs(pipeline, "tests/dfx/perf/tests/test_minicpmo_5_5_ready.json") == {"Perf Test"}
+    for source in (
+        "tests/e2e/online_serving/run_minicpmo_5_5_cancel.py",
+        "tests/e2e/online_serving/run_minicpmo_realtime_duplex_multi_session.py",
+        "vllm_omni/model_executor/duplex_sampling.py",
+    ):
+        assert _selected_minicpmo_5_5_jobs(pipeline, source) == {duplex_job}
+    for source in (
+        "vllm_omni/outputs/duplex.py",
+        "vllm_omni/core/sched/duplex_stage_work.py",
+    ):
+        assert duplex_job in _selected_minicpmo_5_5_jobs(pipeline, source)
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "docker/Dockerfile.ci")
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "vllm_omni/deploy/minicpmo_4_5.yaml")
+    assert not _selected_minicpmo_5_5_jobs(pipeline, "recipes/OpenBMB/MiniCPM-o-5_5-950DT.yaml")
+
+
+@pytest.mark.parametrize("pipeline_path", [".buildkite/cuda/test-ready.yml", ".buildkite/npu/test-npu-ready.yml"])
+def test_minicpmo_5_5_ready_perf_uses_performance_group(pipeline_path):
+    pipeline = yaml.safe_load(Path(pipeline_path).read_text())
+    perf_group = next(
+        step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: Performance Test"
+    )
+    e2e_group = next(step for step in pipeline["steps"] if step.get("group") == ":card_index_dividers: E2E Test")
+    perf = next(step for step in perf_group["steps"] if step["label"] == "Omni · MiniCPM-o 5.5 Perf Test")
+    assert perf["env"]["VLLM_OMNI_MINICPMO_5_5_SESSION_MODE"] == "turn"
+    assert "Omni · MiniCPM-o 5.5 Perf Test" not in {step["label"] for step in e2e_group["steps"]}
+
+
+@pytest.mark.parametrize(
+    ("platform", "pipeline_path"),
+    [
+        ("cuda", ".buildkite/cuda/test-ready.yml"),
+        ("cuda", ".buildkite/cuda/test-merge.yml"),
+        ("cuda", ".buildkite/cuda/test-nightly.yml"),
+        ("npu", ".buildkite/npu/test-npu-ready.yml"),
+        ("npu", ".buildkite/npu/test-npu-nightly.yml"),
+    ],
+)
+def test_minicpmo_5_5_dependencies_are_job_local(platform, pipeline_path):
+    pipeline = yaml.safe_load(Path(pipeline_path).read_text())
+    steps = _leaf_steps(pipeline["steps"])
+    jobs = {step["label"] for step in steps if "MiniCPM-o 5.5" in step.get("label", "")}
+    assert jobs
+    if platform == "cuda":
+        duplex_jobs = {label for label in jobs if "Duplex" in label}
+        assert duplex_jobs
+        assert {
+            step["label"] for step in steps if step.get("env", {}).get("PYTHONPATH") == "/opt/minicpmo-5-5"
+        } == duplex_jobs
+        return
+
+    assert all("PYTHONPATH" not in step.get("env", {}) for step in steps)
+    assert all("/opt/minicpmo-5-5" not in cmd for step in steps for cmd in _step_commands(step))
+    for step in steps:
+        if step.get("label") in jobs:
+            assert step["mirror_hardwares"] == "a3_npu_2"
+            assert not step.get("skip")
+    if pipeline_path.endswith("test-npu-ready.yml"):
+        for name in ("code2wav", "model_state"):
+            path = f"tests/platforms/npu/test_minicpmo_5_5_{name}.py"
+            assert [s["key"] for s in steps if path in "\n".join(_step_commands(s))] == ["ready-platforms-test"]
+
+
 def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     sources = (
+        "vllm_omni/platforms/npu/models/minicpmo_cfm_layer_norm.py",
         "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",
         "vllm_omni/platforms/npu/models/minicpmo_worker.py",
         "vllm_omni/platforms/npu/models/minicpmo_runner.py",
@@ -742,6 +940,7 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
     jobs = {
         "ready": {
             "Omni · MiniCPM-o 4.5 Test",
+            "Omni · MiniCPM-o 4.5 Online Test (A5)",
             "Omni · MiniCPM-o 4.5 Duplex Test",
             "Omni · MiniCPM-o 4.5 Perf Test",
         },
@@ -761,19 +960,38 @@ def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
             assert not missing, f"{source} did not select {sorted(missing)} in {lane}"
 
 
-def test_bootstrap_if_injected_by_step_key() -> None:
+@pytest.mark.parametrize(
+    ("bootstrap", "branch", "pull_request", "nightly_only"),
+    [
+        (NPU_BOOTSTRAP_STEPS, "main", "false", True),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0", "false", True),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0-rc1", "false", False),
+        (NPU_BOOTSTRAP_STEPS, "main", "42", False),
+        (NPU_BOOTSTRAP_STEPS, "release/v0.30.0", "42", False),
+        (NPU_BOOTSTRAP_STEPS, "feature", "42", False),
+        (CUDA_BOOTSTRAP_STEPS, "main", "false", False),
+        (CUDA_BOOTSTRAP_STEPS, "release/v0.30.0", "false", False),
+    ],
+)
+def test_bootstrap_if_injected_by_step_key(
+    monkeypatch: pytest.MonkeyPatch, bootstrap: Path, branch: str, pull_request: str, nightly_only: bool
+) -> None:
+    monkeypatch.setenv("BUILDKITE_BRANCH", branch)
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", pull_request)
+    template = _load_bootstrap_steps(bootstrap)
+    image_keys = [step["key"] for step in yaml.safe_load(template)["steps"] if step["key"].startswith("image-build")]
+    assert image_keys
     rendered = _render_bootstrap_pipeline(
-        BOOTSTRAP_STEPS_TEMPLATE,
-        decision=resolve_ci_decision([]),
-        path=Path(".buildkite/npu/bootstrap-upload-steps.yml"),
+        template,
+        decision=resolve_ci_decision(["vllm_omni/engine/example.py"]),
+        path=bootstrap,
     )
-    doc = yaml.safe_load(rendered)
-    by_key = {step["key"]: step for step in doc["steps"]}
-    assert "image-build" in by_key
-    # Unconditional image has no ``if`` (Buildkite rejects YAML bool if: true).
-    assert "if" not in by_key["image-build"]
+    by_key = {step["key"]: step for step in yaml.safe_load(rendered)["steps"]}
     assert isinstance(by_key["upload-ready-pipeline"]["if"], str)
-    assert isinstance(by_key["upload-nightly-pipeline"]["if"], str)
+    nightly = by_key["upload-nightly-pipeline"]["if"]
+    assert isinstance(nightly, str)
+    for key in image_keys:
+        assert by_key[key].get("if") == (nightly if nightly_only else None), key
 
 
 def test_bootstrap_steps_loaded_from_file() -> None:
@@ -1107,6 +1325,29 @@ def _leaf_steps(steps: list) -> list[dict]:
         else:
             leaves.append(step)
     return leaves
+
+
+@pytest.mark.parametrize(
+    ("tier", "weekly", "e2e_only", "cancel"),
+    [
+        ("ready", "1", True, False),
+        ("ready", "0", True, True),
+        ("ready", "1", False, True),
+        ("ready", "0", False, True),
+        ("merge", "1", True, True),
+    ],
+)
+def test_only_weekly_ready_e2e_disables_cancel_on_build_failing(
+    monkeypatch: pytest.MonkeyPatch, tier: str, weekly: str, e2e_only: bool, cancel: bool
+) -> None:
+    monkeypatch.setenv("WEEKLY", weekly)
+    job = {"label": "inference", "commands": ["pytest"], "cancel_on_build_failing": True}
+    doc = {"steps": [{"group": "E2E Test", "steps": [job]}]}
+    path = Path(f".buildkite/cuda/test-{tier}.yml")
+    rendered = _render_test_pipeline(doc, changed_files=None, pipeline_path=path, e2e_only=e2e_only)
+    (step,) = _leaf_steps(rendered["steps"])
+    assert step.get("cancel_on_build_failing", False) is cancel
+    assert job["cancel_on_build_failing"] is True
 
 
 def test_nightly_yaml_infers_h100_l4_and_b200(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1747,3 +1988,31 @@ def test_dockerfile_ci_only_retains_jobs_that_depend_on_it(monkeypatch: pytest.M
         if not any(_commands_are_subsequence(commands, rendered_cmd) for rendered_cmd in rendered_commands)
     ]
     assert not missing
+
+
+def test_module_residency_only_matches_every_legacy_offloader_dependency_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changing only vllm_omni/diffusion/module_residency.py must match every offloader group and Ready job."""
+    deps_registry = upload_pipeline._load_source_file_dependencies()
+    legacy_file = ["vllm_omni/diffusion/offloader/module_residency.py"]
+    relocated_file = ["vllm_omni/diffusion/module_residency.py"]
+
+    legacy_groups = {
+        name for name, patterns in deps_registry.items() if upload_pipeline._match_source_file(legacy_file, patterns)
+    }
+    relocated_groups = {
+        name for name, patterns in deps_registry.items() if upload_pipeline._match_source_file(relocated_file, patterns)
+    }
+    assert "diffusion_offloader" in relocated_groups
+    assert legacy_groups <= relocated_groups, sorted(legacy_groups - relocated_groups)
+
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    legacy_rendered = _render_test_pipeline(doc, changed_files=legacy_file, pipeline_path=CUDA_READY_YAML)
+    relocated_rendered = _render_test_pipeline(doc, changed_files=relocated_file, pipeline_path=CUDA_READY_YAML)
+    legacy_labels = {step["label"] for step in _leaf_steps(legacy_rendered.get("steps") or [])}
+    relocated_labels = {step["label"] for step in _leaf_steps(relocated_rendered.get("steps") or [])}
+    assert legacy_labels
+    assert legacy_labels <= relocated_labels, sorted(legacy_labels - relocated_labels)

@@ -33,11 +33,12 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     RankFingerprints,
     StartupContext,
     Topology,
+    storage_span,
+    valid_layout,
 )
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
-# Protocol method -> parameter names, exactly as specified by RFC 01 section 2.
 EXPECTED_PROTOCOLS: dict[type, dict[str, list[str]]] = {
     MemoryPools: {"weights": ["self"], "slots": ["self"]},
     Loader: {
@@ -54,6 +55,7 @@ EXPECTED_PROTOCOLS: dict[type, dict[str, list[str]]] = {
     },
     LoadTransaction: {
         "target": ["self", "tensor_key"],
+        "write_partition": ["self", "tensor_key"],
         "commit": ["self", "final_manifest"],
         "abort": ["self"],
     },
@@ -75,6 +77,7 @@ EXPECTED_PROTOCOLS: dict[type, dict[str, list[str]]] = {
     },
     HostStorage: {
         "view": ["self", "tensor_key"],
+        "owned_interval": ["self", "tensor_key"],
         "ranges": ["self", "unit"],
         "seal": ["self", "final_manifest"],
         "connect_writer": ["self"],
@@ -122,6 +125,9 @@ class _FakeOffloader:
 
 class _FakeLoadTransaction:
     def target(self, tensor_key):
+        return None
+
+    def write_partition(self, tensor_key):
         return None
 
     def commit(self, final_manifest):
@@ -173,6 +179,9 @@ class _FakeHostWeightManager:
 
 class _FakeHostStorage:
     def view(self, tensor_key):
+        return None
+
+    def owned_interval(self, tensor_key):
         return None
 
     def ranges(self, unit):
@@ -279,8 +288,10 @@ def test_topology_fields_are_ordered_by_rank_and_frozen():
         "world_size",
         "records",
         "coordinates",
+        "replica_startup_id",
     ]
     assert topology.world_size == len(topology.records) == len(topology.coordinates)
+    assert topology.replica_startup_id == ""
     with pytest.raises(dataclasses.FrozenInstanceError):
         topology.deployment_id = "f" * 32
 
@@ -296,11 +307,15 @@ def test_rank_fingerprints_and_aliases():
     assert dict(fingerprints.content_identities) == {"dit": "sha256:aa"}
     assert fingerprints.plan_fingerprint == "sha256:bb"
     assert dict(fingerprints.collective) == {"dit": "sha256:cc"}
+    assert fingerprints.write_groups == ()
+    assert fingerprints.local_host_tensors == ()
     assert [field.name for field in dataclasses.fields(RankFingerprints)] == [
         "rank",
         "content_identities",
         "plan_fingerprint",
         "collective",
+        "write_groups",
+        "local_host_tensors",
     ]
     assert typing.get_origin(Fingerprints) is tuple
     assert typing.get_args(Fingerprints) == (RankFingerprints, Ellipsis)
@@ -409,3 +424,17 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     )
     assert result.returncode == 0, result.stderr
     assert json.loads(result_path.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize(
+    "shape,stride,span",
+    [((), (), 1), ((0, 3), (3, 1), 0), ((2, 3), (5, 1), 8), ((5, 3), (0, 1), 3)],
+)
+def test_strided_storage_span(shape, stride, span):
+    assert valid_layout(shape, stride)
+    assert storage_span(shape, torch.float16, stride) == span * 2
+
+
+@pytest.mark.parametrize("shape,stride", [((1,), ()), ((-1,), (1,)), ((1,), (-1,))])
+def test_invalid_layout(shape, stride):
+    assert not valid_layout(shape, stride)

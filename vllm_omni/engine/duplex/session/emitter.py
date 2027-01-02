@@ -303,6 +303,7 @@ class SessionEmitter:
             else:
                 had_pending_overlap_audio = model_state.audio_buffer.has_pending()
                 model_state.audio_buffer.clear()
+                self._ctx.run.input_stream.reset()
                 model_state.input_since_commit = False
                 if had_pending_overlap_audio:
                     # The pending turn is discarded wholesale, so its speech

@@ -44,6 +44,7 @@ def test_ascend_mrv2_thinker_uses_scheduler_drafts(thinker_config):
     assert speculator.draft_logits is None
     assert speculator.propose(dummy_run=True) is None
     assert speculator.add_request(0, object()) is None
+    assert speculator.reset_state() is None
     assert speculator.shutdown() is None
 
     thinker_config.model_config.model_stage = "talker"
@@ -124,21 +125,61 @@ def test_ngram_single_token_graphs_preserve_verification(monkeypatch, thinker_co
     assert manager.dispatch(9, 9, 1, 0).cg_mode == CUDAGraphMode.NONE
 
 
+@pytest.mark.parametrize("invalid", ["mode", "captured", "full", "limits", "verify", "wrong-width", "immutable"])
+def test_ngram_single_token_graphs_reject_incomplete_plan(monkeypatch, thinker_config, invalid):
+    from vllm.config import CUDAGraphMode
+
+    manager = _ngram_graph_manager(monkeypatch, thinker_config)
+    if invalid == "mode":
+        manager.cudagraph_mode = CUDAGraphMode.FULL
+    elif invalid == "captured":
+        manager._graphs_captured = True
+    elif invalid == "full":
+        manager._capture_descs.clear()
+    elif invalid == "limits":
+        del manager.decode_max_reqs
+    elif invalid == "verify":
+        manager._capture_descs[CUDAGraphMode.FULL].remove(manager._decode_descs[8, 0, 1][4])
+    elif invalid == "wrong-width":
+        manager._decode_descs[1, 0, 1][1] = manager._decode_descs[8, 0, 1][1]
+    else:
+        manager._decode_descs[1, 0, 1] = tuple(manager._decode_descs[1, 0, 1])
+
+    captures = {key: list(table) for key, table in manager._capture_descs.items()}
+    tables = {key: table[:] for key, table in manager._decode_descs.items()}
+    assert not add_ngram_single_token_graphs(manager)
+    assert manager._capture_descs == captures
+    assert manager._decode_descs == tables
+    assert not hasattr(manager, "decode_max_reqs") or manager.decode_max_reqs == {1: 1, 8: 8}
+
+
 @pytest.mark.parametrize(
-    ("enabled", "backends", "missing_size", "dynamic", "has_helper", "extends"),
+    ("enabled", "backends", "missing_size", "dynamic", "api", "extends"),
     [
-        pytest.param(True, ("fa3",), None, False, True, True, id="fa3"),
-        pytest.param(True, ("fa3",), None, False, False, False, id="missing-capture-helper"),
-        pytest.param(False, ("fa3",), None, False, True, False, id="disabled"),
-        pytest.param(True, ("fia",), None, False, True, False, id="non-fa3"),
-        pytest.param(True, ("fa3", "fia"), None, False, True, False, id="mixed"),
-        pytest.param(True, ("fa3",), 4, False, True, False, id="missing-b4"),
-        pytest.param(True, ("fa3",), 8, False, True, False, id="missing-b8"),
-        pytest.param(True, ("fa3",), None, True, True, False, id="dynamic"),
+        pytest.param(True, ("fa3",), None, False, "legacy", True, id="fa3"),
+        pytest.param(True, ("fa3",), None, False, "no-sizes", False, id="no-sizes"),
+        pytest.param(True, ("fa3",), None, False, "unknown", False, id="missing-capture-helper"),
+        pytest.param(True, ("fa3",), None, False, "per-graph", True, id="per-graph"),
+        pytest.param(True, ("fa3",), None, False, "legacy-relay", False, id="legacy-relay"),
+        pytest.param(True, ("fa3",), None, False, "no-graphs", False, id="no-graphs"),
+        pytest.param(True, ("fa3",), None, False, "no-builder", False, id="no-builder"),
+        pytest.param(True, ("fa3",), None, False, "no-capture", False, id="no-capture"),
+        pytest.param(True, ("fa3",), None, False, "no-buckets", False, id="no-buckets"),
+        pytest.param(True, ("fa3", "fa3"), None, False, "no-tiling", False, id="no-tiling"),
+        pytest.param(True, ("fa3",), None, False, "other-manager", False, id="other-manager"),
+        pytest.param(True, ("fa3",), None, False, "no-replay", False, id="no-replay"),
+        pytest.param(True, ("fa3",), None, False, "no-stream", False, id="no-stream"),
+        pytest.param(True, ("fa3",), None, False, "stale-sizes", False, id="stale-sizes"),
+        pytest.param(False, ("fa3",), None, False, "per-graph", False, id="disabled"),
+        pytest.param(True, ("fia",), None, False, "legacy", False, id="non-fa3"),
+        pytest.param(True, ("fa3", "fia"), None, False, "per-graph", False, id="mixed"),
+        pytest.param(True, ("fa3",), 4, False, "per-graph", False, id="missing-b4"),
+        pytest.param(True, ("fa3",), 8, False, "legacy", False, id="missing-b8"),
+        pytest.param(True, ("fa3",), None, True, "per-graph", False, id="dynamic"),
     ],
 )
 def test_npu_ngram_graphs_at_kv_init(
-    monkeypatch, thinker_config, enabled, backends, missing_size, dynamic, has_helper, extends
+    monkeypatch, thinker_config, enabled, backends, missing_size, dynamic, api, extends
 ):
     pytest.importorskip("vllm_ascend")
     from vllm.config import CUDAGraphMode
@@ -155,12 +196,24 @@ def test_npu_ngram_graphs_at_kv_init(
         return sorted({desc.num_tokens for group in descs.values() for desc in group})
 
     helper = "collect_sorted_captured_token_sizes"
-    if has_helper:
+    if api in ("legacy", "stale-sizes"):
+        manager.capture_sizes = collect_sizes(manager._capture_descs)
+    if api in ("legacy", "no-sizes"):
         if not hasattr(aclgraph_utils, helper):
             monkeypatch.setattr(aclgraph_utils, helper, collect_sizes, raising=False)
-        manager.capture_sizes = collect_sizes(manager._capture_descs)
     else:
         monkeypatch.delattr(aclgraph_utils, helper, raising=False)
+        if api == "unknown":
+            monkeypatch.delattr(aclgraph_utils, "ModelAclGraphManager", raising=False)
+        elif api != "other-manager":
+            monkeypatch.setattr(aclgraph_utils, "ModelAclGraphManager", type(manager), raising=False)
+        if api == "legacy-relay":
+            manager._graph_relay = lambda *args: None
+        if api == "no-graphs":
+            del manager.graphs
+        manager.update_stream = None if api == "no-stream" else object()
+        if api != "no-replay":
+            manager._updatable_graph_replay = lambda *args: None
 
     names = {
         "fa3": ("vllm_ascend.attention.flash_attention_v3", "AscendFlashAttentionBackend"),
@@ -169,9 +222,19 @@ def test_npu_ngram_graphs_at_kv_init(
 
     def native_init(self, kv_cache_config):
         self.attn_groups = []
-        for name in backends:
+        for i, name in enumerate(backends):
             backend = SimpleNamespace(full_cls_name=lambda key=name: names[key])
-            self.attn_groups.append([SimpleNamespace(backend=backend)])
+            builder = SimpleNamespace(
+                build_for_cudagraph_capture=lambda *args: None, capture_sizes=set(), scheduler_buffers={}
+            )
+            if api == "no-capture":
+                del builder.build_for_cudagraph_capture
+            if api == "no-buckets":
+                del builder.capture_sizes
+            if api == "no-tiling" and i == 1:
+                del builder.scheduler_buffers
+            builders = [] if api == "no-builder" else [builder]
+            self.attn_groups.append([SimpleNamespace(backend=backend, metadata_builders=builders)])
         self.cudagraph_manager = manager
 
     monkeypatch.setattr(NPUOmniV2RunnerMixin, "initialize_kv_cache", native_init)
@@ -186,7 +249,7 @@ def test_npu_ngram_graphs_at_kv_init(
     runner.initialize_kv_cache(None)
 
     captures = manager._capture_descs[CUDAGraphMode.FULL]
-    if has_helper:
+    if api in ("legacy", "stale-sizes"):
         assert manager.capture_sizes == sorted({d.num_tokens for d in captures})
     else:
         assert not hasattr(manager, "capture_sizes")

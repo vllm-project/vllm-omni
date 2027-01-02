@@ -397,6 +397,9 @@ def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) ->
     merged = dict(second)
     merged["audio"] = base64.b64encode(first_raw + second_raw).decode("ascii")
     merged["sample_rate_hz"] = first_rate
+    first_units, second_units = first.get("unit_pcm_bytes"), merged.pop("unit_pcm_bytes", None)
+    if isinstance(first_units, list) and isinstance(second_units, list):
+        merged["unit_pcm_bytes"] = first_units + second_units
     merged.pop("committed_audio_segments", None)
     segments = []
     for source, raw in ((first, first_raw), (second, second_raw)):
@@ -496,6 +499,9 @@ def input_looks_like_speech(session: DuplexEngineSession, event: dict[str, objec
             samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
         if samples.size == 0:
             return False
+        carried = event.get("carried_samples")
+        if isinstance(carried, int) and carried < samples.size:
+            samples = samples[carried:]
         rms = float(np.sqrt(np.mean(np.square(samples.astype(np.float32)))))
         return rms >= session.config.overlap_silence_rms
     return True

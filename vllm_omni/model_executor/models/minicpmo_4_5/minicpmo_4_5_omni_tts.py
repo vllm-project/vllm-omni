@@ -148,9 +148,7 @@ def _native_duplex_chunk_budget(meta: Mapping[str, Any] | None) -> tuple[int, in
     """Return ``(max_tokens, min_tokens)`` for one native-duplex Talker request."""
     turn_start = isinstance(meta, Mapping) and bool(meta.get("turn_start"))
     turn_end = isinstance(meta, Mapping) and bool(meta.get("turn_end"))
-    if isinstance(meta, Mapping) and meta.get(SPEECH_FLUSH_KEY):
-        # A delegated unit flushes one last Venus codec chunk, without the
-        # extended MiniCPM sentence-end drain or a new text condition.
+    if isinstance(meta, Mapping) and (meta.get(SPEECH_FLUSH_KEY) or (turn_end and meta.get("unit_aligned"))):
         return _DUPLEX_CODEC_TOKENS_PER_CHUNK, 0
     if turn_end:
         # The turn-end chunk drains the text the Talker still owes: no floor
@@ -235,7 +233,9 @@ _CODEC_CLASS_QUIET = 2
 
 def _turn_end_drain_kind(native_duplex: bool, meta: Mapping[str, Any] | None) -> int:
     """How the condition described by ``meta`` may stop (see ``_DRAIN_*``)."""
-    if not native_duplex or not isinstance(meta, Mapping) or not meta.get("turn_end") or meta.get(SPEECH_FLUSH_KEY):
+    if not native_duplex or not isinstance(meta, Mapping) or not meta.get("turn_end"):
+        return _DRAIN_NONE
+    if meta.get(SPEECH_FLUSH_KEY) or meta.get("unit_aligned"):
         return _DRAIN_NONE
     return _DRAIN_UNTIL_SILENT if meta.get("turn_text_ends_sentence") else _DRAIN_BOUNDARY_MASK
 
@@ -520,6 +520,7 @@ class _CudaKStepBankEntry:
     state: dict
     slot: int
     signature: tuple | None = None
+    penalty_prefix: tuple[int, ...] = ()
 
 
 class _CudaKStepRequestBank:
@@ -629,12 +630,14 @@ def _cuda_kstep_pinned_buffer(model: Any, frames: int, rows: int) -> torch.Tenso
     cache = getattr(model, "_cuda_kstep_pinned", None)
     if cache is None:
         cache = model._cuda_kstep_pinned = {}
-    key = (frames, rows)
+    # Single-frame prefill is not captured. Its previous copy has been
+    # consumed before we get here, so all widths can share one buffer.
+    key = (frames, 0 if frames == 1 else rows)
     pinned = cache.get(key)
-    if pinned is None:
+    if pinned is None or pinned.shape[1] < rows:
         pinned = torch.empty(frames, rows, 3, dtype=torch.long, pin_memory=True)
         cache[key] = pinned
-    return pinned
+    return pinned if pinned.shape[1] == rows else pinned[:, :rows]
 
 
 def _apply_cuda_kstep_host_frames(
@@ -1150,9 +1153,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed = logits if logits.dtype == torch.float32 else logits.float()
             sampler.sampling_states.apply_temperature(processed, expanded, idx_np)
             sampler.sampling_states.apply_min_p(processed, expanded, idx_np)
-        top_k, top_p, has_topp_only_rows = sampler.sampling_states.get_top_k_top_p(
-            expanded, idx_np, processed.shape[-1]
-        )
+        top_k, top_p = sampler.sampling_states.get_top_k_top_p(expanded, idx_np)
         temperature = sampler.sampling_states.temperature.gpu.index_select(0, expanded.long())
         # One logit row per request here, so expanded_idx_mapping equals the
         # host-side idx_mapping_np and the slot ids need no device read.
@@ -1177,7 +1178,6 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             processed,
             top_k=top_k,
             top_p=top_p,
-            has_topp_only_rows=has_topp_only_rows,
             temperature=temperature,
             # The host copy is the source of temperature.gpu. Only add_request
             # writes it, before this step's apply_staged_writes, and the next
@@ -1766,6 +1766,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if is_prefill or first_call:
             live = info_dict.get("minicpmo_live")
             live_budget: tuple[int, int] | None = None
+            unit_aligned = False
             if isinstance(live, Mapping):
                 # /v1/live/sessions: one unit's condition and codec budget per
                 # handoff (stage_input_processors llm2tts).
@@ -1800,21 +1801,23 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 native_duplex = bool(info_dict.get("native_duplex", False))
                 meta = info_dict.get("meta")
                 speech_flush = native_duplex and isinstance(meta, Mapping) and bool(meta.get(SPEECH_FLUSH_KEY))
-                empty_condition = (token_ids.numel() == 0 or hidden_states.numel() == 0) and not speech_flush
+                unit_aligned = native_duplex and isinstance(meta, Mapping) and bool(meta.get("unit_aligned"))
+                empty = token_ids.numel() == 0 or hidden_states.numel() == 0
+                empty_condition = empty and not (speech_flush or unit_aligned)
                 if empty_condition:
                     logger.warning_once(
                         "MiniCPM-o Talker received an empty condition (request %s); this request produces no audio.",
                         info_dict.get("request_id"),
                     )
                 drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
-                if speech_flush:
+                if speech_flush or (unit_aligned and empty):
                     full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
                 else:
                     full_embeds = self._build_condition_embeddings(
                         token_ids,
                         hidden_states,
                         native_duplex=native_duplex,
-                        close_text=drain_kind == _DRAIN_UNTIL_SILENT,
+                        close_text=(unit_aligned and bool(meta.get("turn_end"))) or drain_kind == _DRAIN_UNTIL_SILENT,
                     )
             if native_duplex:
                 full_embeds = self._build_streaming_recompute_embeddings(
@@ -1825,7 +1828,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 )
             retained_codes: list[int] = []
             condition_seq = meta.get("streaming_condition_seq") if isinstance(meta, Mapping) else None
-            if native_duplex and isinstance(condition_seq, int) and not isinstance(condition_seq, bool):
+            if (
+                native_duplex
+                and not unit_aligned
+                and isinstance(condition_seq, int)
+                and not isinstance(condition_seq, bool)
+            ):
                 condition_state = self._request_condition_states.get(request_id)
                 base_recent_codes = (
                     condition_state.get("base_recent_codes") if isinstance(condition_state, dict) else None
@@ -2401,7 +2409,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if workspace is None:
                 workspace = TalkerCudaKStepState.allocate(rows, int(frames), target)
                 cache[key] = workspace
-            workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
+            if workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude):
+                self._warmed_codec_prelude = (workspace.history.device, self._codec_eos_id)
         if target.type == "cuda" and torch.version.hip is None:
             from .ops.talker_frame_io import warmup_frame_io
 
@@ -2433,7 +2442,25 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
     def kstep_rows_ready(self, request_ids: Sequence[str]) -> bool:
         """Return whether every request has sampled its first codec frame."""
-        return all(self._request_audio_states.get(req_id, {}).get("step", 0) > 0 for req_id in request_ids)
+        states = self._request_audio_states
+        if all(states.get(req_id, {}).get("step", 0) > 0 for req_id in request_ids):
+            return True
+        # CUDA has committed the first frame, but its host counters are deferred
+        # until the next execute_model. Never wait on the copy just to draft.
+        pending = getattr(self, "_cuda_kstep_pending", None)
+        if pending is None:
+            return False
+        _, _, frames, rows, ids, *_ = pending
+        if frames <= 0:
+            return False
+        submitted = dict(zip(ids, rows))
+        retiring = getattr(self, "_deferred_cleanup_ids", ())
+        return all(
+            (state := states.get(req_id)) is not None
+            and req_id not in retiring
+            and (state.get("step", 0) > 0 or submitted.get(req_id) is state)
+            for req_id in request_ids
+        )
 
     def prepare_kstep_inputs(
         self,
@@ -2698,9 +2725,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             ):
                 return None
             if native_valid_counts is not None:
-                # During a continuation every sampled stop ID is masked up to
-                # the floor. The only possible stop in this block is therefore
-                # the known condition ceiling, whose final token does not emit.
                 step = _codec_int_param(state, "step", 0)
                 ceiling = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
                 floor = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
@@ -2708,18 +2732,26 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 if (
                     state.get("finished")
                     or step + 1 >= ceiling
-                    or min(step + frames, ceiling) > floor
                     or meta.get(SPEECH_FLUSH_KEY)
                     or meta.get(TEXT_WITHOUT_AUDIO_KEY)
-                    or _native_duplex_row_meta(info)[-1]
                 ):
                     return None
-                native_valid_counts.append(min(frames, ceiling - step - 1))
+                turn_end = _native_duplex_row_meta(info)[-1]
+                if turn_end or min(step + frames, ceiling) > floor:
+                    if (
+                        not meta.get("unit_aligned")
+                        or getattr(self.config, "duplex_talker_unit_graph", False) is not True
+                    ):
+                        return None
+                    native_valid_counts.append(None)
+                else:
+                    native_valid_counts.append(min(frames, ceiling - step - 1))
             states.append(state)
             request_ids.append(request_id)
         if native_valid_counts:
-            logger.info_once("MiniCPM-o native duplex Talker admitted a fixed-width nonterminal codec block")
-            if min(native_valid_counts) < frames:
+            if None in native_valid_counts:
+                logger.info_once("MiniCPM-o native duplex Talker admitted a variable-length codec block")
+            elif min(native_valid_counts) < frames:
                 logger.info_once("MiniCPM-o native duplex Talker admitted a block ending at its condition ceiling")
         key = (len(infos), int(frames), hidden.device, hidden.dtype)
         cache = getattr(self, "_cuda_kstep_workspaces", None)
@@ -2728,6 +2760,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         workspace = cache.get(key)
         if workspace is None:
             workspace = TalkerCudaKStepState.allocate(len(infos), frames, hidden.device)
+            # The prelude runs on one frame of float32 logits. Batch size only
+            # changes the launch grid, so reuse the successful decode warmup.
+            warmed = getattr(self, "_warmed_codec_prelude", None)
+            if frames == 1 and not native and warmed == (hidden.device, self._codec_eos_id):
+                workspace._native_prelude_eos = self._codec_eos_id
             cache[key] = workspace
         workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
         device = hidden.device
@@ -2745,8 +2782,15 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         row_params = []
         sampling = []
         for index, (request_id, state) in enumerate(zip(request_ids, states)):
-            signature = _cuda_kstep_host_signature(self, request_id, state)
             entry = bank.bind(request_id, state)
+            if not native and not isinstance(state.get("codes"), torch.Tensor):
+                # A resumed Turn row can carry its entire history in the connector.
+                # Seed both the penalty window and the mirror extended by commit.
+                accumulated = (infos[index].get("audio_codes") or {}).get("accumulated")
+                if isinstance(accumulated, torch.Tensor) and accumulated.numel():
+                    state["codes"] = accumulated.reshape(-1)[-HISTORY_WINDOW:].long()
+                    entry.signature = None
+            signature = _cuda_kstep_host_signature(self, request_id, state)
             slots.append(entry.slot)
             if entry.signature != signature:
                 history = list(signature[2])
@@ -2760,6 +2804,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                         history = []
                     if isinstance(codes, torch.Tensor) and codes.numel():
                         history = codes.reshape(-1)[-HISTORY_WINDOW:].tolist()
+                        if not native:
+                            # A per-row step invalidates the device bank. The seed
+                            # affects repetition penalties but is not emitted audio.
+                            entry.penalty_prefix = tuple(history)
+                elif entry.penalty_prefix:
+                    history = [*entry.penalty_prefix, *history][-HISTORY_WINDOW:]
                 refresh.append((entry.slot, signature, [int(token) for token in history]))
                 entry.signature = signature
             temperature = _codec_float_param(state, "codec_temperature", self._codec_temperature)
@@ -2852,8 +2902,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def commit_cuda_kstep(self, hidden: torch.Tensor) -> OmniOutput:
         """Return fixed-width device deltas and defer packed host bookkeeping.
 
-        ``codec_frame_valid`` identifies emitted frames. The next host-state
-        reader synchronizes the pinned copy before updating counters and RNG.
+        ``codec_frame_valid`` identifies emitted frames. For fixed-width
+        blocks the next host-state reader commits counters and RNG.
         """
         workspace, infos, states, request_ids = self._cuda_kstep_binding
         self._cuda_kstep_request_bank.scatter(workspace, self._cuda_kstep_bank_indices)
@@ -2876,7 +2926,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 device_budgets.pop(request_id, None)
         frames = workspace.tokens.shape[0]
         packed = torch.stack((workspace.tokens, workspace.emits.long(), workspace.stops.long()), dim=-1)
-        if packed.is_cuda:
+        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
+        variable = native_valid_counts is not None and None in native_valid_counts
+        if packed.is_cuda and not variable:
             if getattr(self, "_cuda_kstep_pending", None) is not None:
                 # Every host-state reader flushes first, so this only fires
                 # when a step somehow skipped them; apply before overwriting.
@@ -2897,11 +2949,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 getattr(self, "_cuda_kstep_rng_increment", 0),
             )
         else:
-            # CPU tensors only occur in unit tests; keep the bookkeeping
-            # synchronous so the read-after-commit contract holds there.
+            host = packed.tolist()
+            if variable:
+                native_valid_counts = [sum(emit for _, emit, _ in row) for row in zip(*host, strict=True)]
             _apply_cuda_kstep_host_frames(
                 self,
-                packed.tolist(),
+                host,
                 frames,
                 states,
                 request_ids,
@@ -2916,7 +2969,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         valids = list(emits.unbind())
         finished_flags = list(workspace.finished.clone().split(1))
         last_codes = workspace.last_tokens.clone().split(1)
-        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
@@ -2930,8 +2982,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # Prefill seeds ``codes`` on the host. Trim before transferring
             # the retained window to the device that emits ``delta``.
             old_codes = old_codes.reshape(-1)[-HISTORY_WINDOW:].to(delta.device, non_blocking=True)
-            # For a native continuation the emitted prefix length is known before
-            # replay. Padded tokens must not seed a later condition's penalty.
             current = delta if native_valid_counts is None else delta[: native_valid_counts[row]]
             current = current.reshape(-1)
             state["codes"] = torch.cat((old_codes, current))[-HISTORY_WINDOW:]
@@ -2958,6 +3008,28 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 "meta": meta_outputs,
             },
         )
+
+    def _sample_turn_prefill_batch(
+        self, hidden: torch.Tensor, logits: torch.Tensor, kwargs: dict[str, Any]
+    ) -> OmniOutput | None:
+        """Sample the last projected row per request as one K-step frame."""
+        rows = logits.shape[0]
+        workspace = self.prepare_cuda_kstep(
+            hidden,
+            1,
+            **{**kwargs, "request_token_spans": [(row, row + 1) for row in range(rows)]},
+        )
+        if workspace is None:
+            return None
+        workspace.sample_native(
+            logits,
+            0,
+            self._codec_eos_id,
+            self._cuda_kstep_sampling,
+            self._cuda_kstep_generators,
+            batched_noise=bool(self._cuda_kstep_rng_increment),
+        )
+        return self.commit_cuda_kstep(hidden)
 
     def make_omni_output(
         self,
@@ -3066,6 +3138,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 frame_rows = torch.tensor(projection_rows, device=hidden.device, dtype=torch.long)
                 projected_hidden = hidden.index_select(0, frame_rows)
             head_logits_all = self.head_code[0](projected_hidden).float()
+            if (
+                hidden.is_cuda
+                and len(projection_rows) == len(infos) > 1
+                and any(end - start > 1 for start, end in spans)
+                and current_omni_platform.is_cuda()
+                and not emit_duplex_metadata
+                and not self._mrv2_duplex_session()
+            ):
+                output = self._sample_turn_prefill_batch(hidden, head_logits_all, kwargs)
+                if output is not None:
+                    return output
             if host_sampling:
                 # Each NumPy sampler consumes a distinct row of this host buffer.
                 # Copy all logits at once so the frame waits for the device once.

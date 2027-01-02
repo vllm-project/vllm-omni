@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from unittest.mock import patch
+import sys
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
 import torch.nn as nn
 
-from tests.helpers.mark import hardware_test
+from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.models.magi2.turbo_vae import _RMSNorm
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
@@ -19,6 +20,25 @@ def sd():
     if not hasattr(mindiesd, "channel_rms_norm_act"):
         pytest.skip("MindIE-SD with channel_rms_norm_act is required")
     return mindiesd
+
+
+@pytest.mark.parametrize(
+    "activation",
+    [
+        pytest.param(nn.ReLU(), marks=hardware_marks(res={"npu": "A2"}), id="A2"),
+        pytest.param(nn.SiLU(), marks=hardware_marks(res={"npu": "A3"}), id="A3"),
+    ],
+)
+@torch.inference_mode()
+def test_turbo_norm_skips_mindiesd_on_a2_a3(monkeypatch, activation):
+    sd = Mock()
+    monkeypatch.setitem(sys.modules, "mindiesd", sd)
+    x = torch.randn(1, 512, 2, 8, 16, dtype=torch.bfloat16, device="npu")
+    norm = _RMSNorm()
+    expected = activation((x * torch.rsqrt(x.float().pow(2).mean(1, keepdim=True) + norm.eps)).to(x.dtype))
+    actual = norm(x, activation)
+    sd.channel_rms_norm_act.assert_not_called()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @hardware_test(res={"npu": "A5"})

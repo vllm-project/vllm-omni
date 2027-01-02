@@ -82,8 +82,12 @@ class OmniModelArchConfigConvertor(ModelArchConfigConvertorBase):
         hf_config,
         hf_text_config,
         stage_config_name: str | None = None,
+        revision: str | None = None,
     ):
-        super().__init__(hf_config, hf_text_config)
+        # Upstream's base convertor takes the checkpoint revision as its third
+        # argument (used for its own config.json lookups); forward it so a stage
+        # resolves the same revision as the ModelConfig that owns it.
+        super().__init__(hf_config, hf_text_config, revision)
         self.stage_config_name = stage_config_name
 
     def get_quantization_config(self):
@@ -176,11 +180,13 @@ class OmniModelConfig(ModelConfig):
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    duplex_verifier_method: str | None = None
     supports_resumable_speech: bool = False
     supports_live_sessions: bool = False
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.
     active_stream_window: int = 0
     duplex_max_sessions: int = 1
+    enable_whisper_paged_kv: bool = False
     model_stage: str = "thinker"
     model_arch: str | None = None
     worker_type: str | None = None
@@ -218,6 +224,8 @@ class OmniModelConfig(ModelConfig):
     scheduling_metadata_adapter: str | None = None
     #: Dotted class path for this stage's optional scheduler window policy.
     scheduler_window_policy: str | None = None
+    supports_local_pd_rotation: bool | None = None
+    supports_parallel_graph_warmup: bool = False
 
     def compile_factors(self) -> CompileFactors:
         """Compile factors for the Omni Model config, used for the compile cache.
@@ -244,6 +252,8 @@ class OmniModelConfig(ModelConfig):
         factors = super(OmniModelConfig, hashed).compile_factors()
         # Window policies run in the scheduler and do not change the model graph.
         factors.pop("scheduler_window_policy", None)
+        factors.pop("supports_local_pd_rotation", None)
+        factors.pop("supports_parallel_graph_warmup", None)
         return factors
 
     @property
@@ -297,8 +307,13 @@ class OmniModelConfig(ModelConfig):
                 self.hf_config,
                 self.hf_text_config,
                 stage_config_name=self.hf_config_name,
+                revision=getattr(self, "revision", None),
             )
-            return convertor.convert()
+            # Mirror upstream ModelConfig.get_model_arch_config(): the convertor
+            # reads the transformers-backend flag and the mm-prefix decision
+            # from the ModelConfig that owns it.
+            convertor.transformers_backend = getattr(self, "_transformers_backend", False)
+            return convertor.convert(supports_multimodal=self._supports_multimodal_for_mm_prefix())
         return super().get_model_arch_config()
 
     def draw_hf_text_config(self) -> PretrainedConfig:

@@ -2149,6 +2149,31 @@ def test_collected_playback_ack_follows_session_capability(supports_playback_ack
     collector = EventCollector()
     collector.add({"type": "response.created", "response": {"id": "resp-a"}}, received_at_s=1.0)
 
-    asyncio.run(acknowledge_collected_playback(_Client(), collector))
-
+    acknowledged: dict[str, int] = {}
+    asyncio.run(acknowledge_collected_playback(_Client(), collector, acknowledged_bytes=acknowledged))
     assert sent == ([0] if supports_playback_ack else [])
+
+    collector.add({"type": "response.created", "response": {"id": "resp-b"}}, received_at_s=2.0)
+    asyncio.run(acknowledge_collected_playback(_Client(), collector, acknowledged_bytes=acknowledged))
+    assert sent == ([0, 0] if supports_playback_ack else [])
+    collector.add(
+        {
+            "type": "response.output_audio.delta",
+            "response_id": "resp-a",
+            "delta": _b64(bytes(480)),
+            "sample_rate_hz": 24000,
+        },
+        received_at_s=3.0,
+    )
+    asyncio.run(acknowledge_collected_playback(_Client(), collector, acknowledged_bytes=acknowledged))
+    assert sent == ([0, 0, 10] if supports_playback_ack else [])
+
+
+@pytest.mark.parametrize("preset", ["minicpmo_4_5", "none"])
+def test_minicpmo_barge_in_waits_for_done_without_incremental_acks(preset):
+    from examples.online_serving.barge_in_client import _session_config
+    from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
+
+    config = _session_config(preset, ref_audio_path=None)
+    assert config.extra_body["silence_continuation_max_lead_units"] == 0
+    assert "silence_continuation_max_lead_units" not in create_duplex_session_config().extra_body

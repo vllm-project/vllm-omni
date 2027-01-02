@@ -445,15 +445,14 @@ def test_filtered_out_dependency_falls_back_to_the_image_build(changed_file: str
     assert steps["job-b"].get("allow_dependency_failure") is (True if "job-a" in steps else None)
 
 
-def test_qwen3_omni_perf_filter_keeps_the_async_chain_together() -> None:
+def test_qwen3_omni_dataset_change_selects_async_prefix_perf() -> None:
     filtered = FILTER.filter_amd_nightly_suite(
         _load_pipeline(AMD_NIGHTLY_PIPELINE),
-        ["tests/dfx/perf/tests/test_qwen3_omni_async_chunk.json"],
+        ["tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json"],
         pipeline_path=AMD_NIGHTLY_PIPELINE,
     )
 
-    steps = {step["label"]: step for step in _leaf_steps(filtered)}
-    assert steps["Qwen3-Omni Async-Chunk Perf"]["depends_on"] == steps["Qwen3-Omni No-Async-Chunk Perf"]["key"]
+    assert "Omni · Perf · Qwen3-Omni async-prefix · 2-GPU" in {step["label"] for step in _leaf_steps(filtered)}
 
 
 def test_filtered_out_list_and_group_dependencies_keep_the_remaining_steps() -> None:
@@ -474,3 +473,17 @@ def test_filtered_out_list_and_group_dependencies_keep_the_remaining_steps() -> 
     assert steps["job-b"]["depends_on"] == ["amd-build"]
     assert steps["job-b"]["allow_dependency_failure"] is True
     assert filtered["steps"][-1]["depends_on"] == "amd-build"
+
+
+def test_rocm_platform_change_keeps_diffusion_parallel_parity_jobs() -> None:
+    filtered = FILTER.filter_amd_nightly_suite(
+        _load_pipeline(AMD_NIGHTLY_PIPELINE),
+        ["vllm_omni/platforms/rocm/platform.py"],
+        pipeline_path=AMD_NIGHTLY_PIPELINE,
+    )
+
+    assert {
+        "FLUX TP2 and MOSS-Image SP2 Parity",
+        "Diffusion Pipeline Parallel Parity · 2 GPUs",
+        "Diffusion Pipeline Parallel and CFG Parity · 4 GPUs",
+    }.issubset(_labels(filtered))

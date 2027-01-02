@@ -18,7 +18,9 @@ import io
 import json
 import sys
 import wave
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TypedDict
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEMO_PATH = REPO_ROOT / "examples/online_serving/minicpmo/realtime_duplex_demo.py"
@@ -37,7 +39,7 @@ def _sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _validate_pair_args(args: argparse.Namespace) -> dict[str, object]:
+def _validate_pair_args(args: argparse.Namespace) -> dict[str, str]:
     input_a = _canonical_path(args.input_wav_a)
     input_b = _canonical_path(args.input_wav_b)
     output_a = _canonical_path(args.output_dir_a)
@@ -152,6 +154,27 @@ def _session_audio_contract_ok(
     return first_audio_delta_before_done and next(iter(delta_id_set)) in set(response_ids)
 
 
+class _SessionSummary(TypedDict):
+    label: str
+    input_wav: str
+    output_dir: str
+    returncode: int
+    ok: bool
+    result_ok: object
+    response_ids: list[str]
+    response_id_nonempty: bool
+    audio_bytes: object
+    audio_delta_count: int
+    audio_delta_response_ids: list[str]
+    audio_delta_timings: list[dict[str, str | float | None]]
+    all_audio_deltas_same_response: bool
+    first_audio_delta_before_done: bool
+    response_audio_contract_ok: bool
+    event_count: int
+    stdout_tail: str
+    stderr_tail: str
+
+
 def _summarize_session(
     *,
     label: str,
@@ -160,7 +183,7 @@ def _summarize_session(
     returncode: int,
     stdout: str,
     stderr: str,
-) -> dict[str, object]:
+) -> _SessionSummary:
     output_path = Path(output_dir)
     result = _read_json(output_path / "result.json")
     events = _read_events(output_path / "events.jsonl")
@@ -231,7 +254,7 @@ def _summarize_session(
     }
 
 
-def _identity_isolation_ok(sessions: list[dict[str, object]]) -> bool:
+def _identity_isolation_ok(sessions: Sequence[_SessionSummary]) -> bool:
     seen: set[str] = set()
     for session in sessions:
         ids = {response_id for response_id in session.get("response_ids", []) if isinstance(response_id, str)}
@@ -249,7 +272,7 @@ async def _run_demo_process(
     args: argparse.Namespace,
     input_wav: str,
     output_dir: str,
-) -> dict[str, object]:
+) -> _SessionSummary:
     command = [
         sys.executable,
         str(DEMO_PATH),

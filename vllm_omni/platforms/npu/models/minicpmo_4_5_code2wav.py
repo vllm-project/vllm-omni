@@ -368,6 +368,11 @@ def _patched_build_backend(self) -> None:
         )
 
     config = _graph_config(self)
+    if "minicpmo_prefill_graph_startup" in config:
+        logger.warning_once(
+            "MiniCPM-o Code2Wav ignores the retired minicpmo_prefill_graph_startup option. "
+            "Remove it from additional_config."
+        )
     if "code2wav_fused_qkv_norm" in config:
         logger.warning_once(
             "MiniCPM-o NPU additional_config.code2wav_fused_qkv_norm has been removed and is ignored, "
