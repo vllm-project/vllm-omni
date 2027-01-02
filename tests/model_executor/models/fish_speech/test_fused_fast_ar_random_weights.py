@@ -172,7 +172,7 @@ def test_captured_graph_uses_reloaded_weights(fast_ar):
 
 
 def test_seeded_batch_invariance(fast_ar, monkeypatch):
-    """Called as the runner calls it: a seed gives the same codes alone, at any place of a batch and when others left."""
+    """A seed gives the same codes alone, at any place of a batch, beside an unseeded row and when others left."""
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     model = _talker(fast_ar)
     assert model.mtp_accepts_per_row_generators
@@ -187,3 +187,5 @@ def test_seeded_batch_invariance(fast_ar, monkeypatch):
         batch = predict(rows, seed, generators=[together[row] for row in rows])
         assert torch.equal(batch, torch.cat([predict([row], seed, generator=alone[row]) for row in rows]))
     assert torch.equal(predict([3], 4, generator=together[3]), predict([3], 4, generator=alone[3]))
+    mixed = predict([9, 3], 5, generators=[None, together[3]])
+    assert torch.equal(mixed[1:], predict([3], 5, generator=alone[3]))
