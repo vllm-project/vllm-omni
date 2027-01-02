@@ -211,11 +211,11 @@ def install_h3_vae_optimizations(
 ) -> bool:
     """Install decoder operators for the selected backend once."""
     if device.type == "npu":
-        if not is_a5(device):
-            return False
         config = get_current_diffusion_config_or_none()
         additional_config = config.additional_config if config is not None else None
-        enabled = (additional_config or {}).get("video_vae_fused_ops", False)
+        # Non-A5 NPUs enable the fused decoder operators by default; A5 remains
+        # opt-in through additional_config.video_vae_fused_ops.
+        enabled = (additional_config or {}).get("video_vae_fused_ops", not is_a5(device))
         if not isinstance(enabled, bool):
             raise ValueError("MiniMax H3 additional_config.video_vae_fused_ops must be a boolean")
         return _install_npu_operators(decoder) if enabled else False

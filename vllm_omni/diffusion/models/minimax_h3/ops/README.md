@@ -41,18 +41,22 @@ operator evidence has been collected on SM89, SM90, and SM120, with independent 
 stress validation on SM103. Enabling a target and claiming it as validated are
 kept separate so the evidence remains clear.
 
-Eligible native Ascend A5 decoders use the reference operators by default.
-To opt into fused RMSNorm, RoPE and SwiGLU, set
-`--additional-config '{"video_vae_fused_ops": true}'`. For
+Eligible native Ascend non-A5 (A2/A3) decoders enable the fused RMSNorm, RoPE
+and SwiGLU operators by default; A5 decoders keep the reference operators by
+default. Set `--additional-config '{"video_vae_fused_ops": false}'` to disable
+fusion on any NPU, or `true` to opt in on A5. For
 `minimax_h3_disaggregated_decode`, set the same key in the decoder stage's
-`additional_config`. The A5 installer reads this boolean from the stage's
-diffusion configuration. Fusion is independent of MXFP8 selection. Unsupported
-decoder structures and RMSNorm or RoPE inputs retain the reference operations.
+`additional_config`. The NPU installer reads this boolean from the stage's
+diffusion configuration and rejects non-boolean values. Fusion is independent
+of MXFP8 selection. Unsupported decoder structures and RMSNorm or RoPE inputs
+retain the reference operations.
 Set `MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE=1` at startup to let the
-checkpoint manage RoPE compilation while allowing the other A5 fusions.
-The A5 kernels can differ from the reference in floating-point rounding.
-Before enabling them by default, validate the full decoded output and agree
-with maintainers on the quality criteria.
+checkpoint manage RoPE compilation while allowing the other NPU fusions.
+The NPU kernels can differ from the reference in floating-point rounding. Full
+decoded-output validation of the non-A5 default on Ascend910_9382 measured
+video PSNR average 48.09 dB (min 44.70 dB), bit-identical audio PCM, and
+non-bit-identical MP4 output; A5 remains opt-in pending maintainer agreement on
+its quality criteria.
 
 ## Extending platform support
 
@@ -67,6 +71,7 @@ operator-set entry with conservative fallback behavior. Please include:
 - warmed latency measurements for both complete decode and individual operations;
 - tests proving that unsupported targets and contracts still use the reference path.
 
-Bitwise equality is the current numerical contract. If a platform cannot meet
-it, please discuss the proposed quality contract and validation criteria before
-changing the default path.
+Bitwise equality is the numerical contract for the bit-exact operator sets
+above. For platforms whose fused kernels differ in rounding (such as Ascend
+NPU), the default path must be accompanied by full decoded-output accuracy
+evidence and an explicit quality contract agreed with maintainers.

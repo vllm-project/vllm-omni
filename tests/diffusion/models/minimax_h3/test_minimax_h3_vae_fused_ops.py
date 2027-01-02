@@ -14,21 +14,22 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 @pytest.mark.parametrize("is_a5", [True, False])
 @pytest.mark.parametrize("opt_in", [None, False, True])
-def test_video_vae_fused_operators_require_a5_and_opt_in(mocker, is_a5, opt_in):
+def test_video_vae_fused_operators_default_and_opt_in(mocker, is_a5, opt_in):
     mocker.patch.object(vae_ops, "is_a5", return_value=is_a5)
     install = mocker.patch.object(vae_ops, "_install_npu_operators", return_value=True)
     device = mocker.Mock(spec=torch.device, type="npu")
     additional_config = {} if opt_in is None else {"video_vae_fused_ops": opt_in}
     config = OmniDiffusionConfig(additional_config=additional_config)
-    expected = is_a5 and opt_in is True
+    expected = (not is_a5) if opt_in is None else opt_in
 
     with set_current_diffusion_config(config):
         assert vae_ops.install_h3_vae_optimizations(nn.Module(), device=device) is expected
     assert install.call_count == int(expected)
 
 
-def test_video_vae_fused_operators_reject_non_boolean_config_on_a5(mocker):
-    mocker.patch.object(vae_ops, "is_a5", return_value=True)
+@pytest.mark.parametrize("is_a5", [True, False])
+def test_video_vae_fused_operators_reject_non_boolean_config(mocker, is_a5):
+    mocker.patch.object(vae_ops, "is_a5", return_value=is_a5)
     install = mocker.patch.object(vae_ops, "_install_npu_operators")
     device = mocker.Mock(spec=torch.device, type="npu")
     config = OmniDiffusionConfig(additional_config={"video_vae_fused_ops": "false"})
@@ -39,8 +40,8 @@ def test_video_vae_fused_operators_reject_non_boolean_config_on_a5(mocker):
     install.assert_not_called()
 
 
-@pytest.mark.parametrize("device_type", ["npu", "cuda", "xpu", "cpu"])
-def test_non_a5_decoder_ignores_video_vae_fusion_config(mocker, device_type):
+@pytest.mark.parametrize("device_type", ["cuda", "xpu", "cpu"])
+def test_non_npu_decoder_ignores_video_vae_fusion_config(mocker, device_type):
     mocker.patch.object(vae_ops, "is_a5", return_value=False)
     mocker.patch.object(vae_ops, "resolve_h3_vae_operators", return_value=None)
     device = mocker.Mock(spec=torch.device, type=device_type)
