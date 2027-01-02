@@ -33,6 +33,8 @@ from tests.helpers.serving_chat import (
     make_text_omni_output,
     parse_sse_chunks,
 )
+from vllm_omni.engine.orchestrator import _build_terminal_empty_output
+from vllm_omni.model_executor.stage_input_processors.forced_aligner import TIMESTAMPS_MODALITY
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -287,6 +289,66 @@ async def test_streaming_audio_metrics_resolve_replica_id(
     assert first_packet_calls[0]["replica_id"] == expected_replica_id
     assert finalize_calls[0]["stage_id"] == 2
     assert finalize_calls[0]["replica_id"] == expected_replica_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("modalities", "text", "audio_events", "finish_reason"),
+    [
+        (["text", "audio", "timestamps"], "Hello", [("audio", "", None)], "length"),
+        (["audio", "timestamps"], "", [("audio", "", None)], "stop"),
+        (["text", "timestamps"], "Hello", [], "length"),
+    ],
+    ids=["text-requested", "audio-and-timestamps", "text-and-timestamps"],
+)
+async def test_streaming_reply_that_ends_at_an_aligner_without_speech(
+    modalities, text, audio_events, finish_reason, mocker
+):
+    serving = build_serving_chat()
+    del serving._create_audio_choice
+    audio, timestamps = (
+        OmniRequestOutput.from_stage_output(
+            _build_terminal_empty_output("test-req", final_output_type=output_type),
+            request_id="test-req",
+            stage_id=stage_id,
+            final_output_type=output_type,
+            finished=True,
+        )
+        for stage_id, output_type in ((2, "audio"), (3, TIMESTAMPS_MODALITY))
+    )
+    audio.outputs[0].multimodal_output["skip_generation"] = True
+
+    async def result_generator():
+        yield make_text_omni_output(text="Hello", finish_reason="length")
+        if "audio" in modalities:
+            yield audio
+        yield timestamps
+
+    raw_lines = await collect_stream(
+        serving.chat_completion_stream_generator(
+            request=make_request(modalities=modalities),
+            result_generator=result_generator(),
+            request_id="test-req",
+            model_name="test-model",
+            conversation=[],
+            tokenizer=mocker.MagicMock(),
+            request_metadata=mocker.MagicMock(),
+        )
+    )
+
+    assert raw_lines[-1] == "data: [DONE]\n\n"
+    assert raw_lines.count("data: [DONE]\n\n") == 1
+    chunks = parse_sse_chunks(raw_lines)
+    assert len(chunks) == len(raw_lines) - 1
+    events = [
+        (chunk.get("modality"), choice["delta"].get("content"), choice["finish_reason"])
+        for chunk in chunks
+        for choice in chunk["choices"]
+    ]
+    text_events = [event for event in events if event[0] == "text"]
+    assert events == [*text_events, *audio_events, (None, None, finish_reason)]
+    assert all(reason is None for _, _, reason in text_events)
+    assert "".join(content or "" for _, content, _ in text_events) == text
 
 
 # ---------------------------------------------------------------------------

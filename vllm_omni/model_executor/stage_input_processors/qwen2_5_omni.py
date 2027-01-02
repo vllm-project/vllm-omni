@@ -203,6 +203,9 @@ def thinker2talker_token_only(
     return talker_inputs
 
 
+setattr(thinker2talker_token_only, "_skip_when_source_aborted", True)
+
+
 def thinker2talker_full_payload(
     transfer_manager,
     pooling_output,
