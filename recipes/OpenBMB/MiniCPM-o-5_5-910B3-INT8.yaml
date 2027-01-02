@@ -1,0 +1,52 @@
+# Experimental single 64 GiB 910B3. Start stages serially.
+base_config: MiniCPM-o-5_5-910B2.yaml
+duplex_session:
+  max_sessions: 1
+  collect_stats: true
+  max_pending_output_bytes_per_session: 8388608
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    engine_args:
+      quantization: ascend
+    additional_config:
+      ascend_fusion_config:
+        fusion_ops_gmmswigluquant: false
+    max_num_seqs: 1
+    gpu_memory_utilization: 0.80
+    enforce_eager: false
+    compilation_config: &single_decode
+      mode: 0
+      cudagraph_mode: FULL_DECODE_ONLY
+      cudagraph_capture_sizes: [1]
+      custom_ops: [all]
+
+  - stage_id: 1
+    devices: "0"
+    max_num_seqs: 1
+    gpu_memory_utilization: 0.09
+    enforce_eager: false
+    compilation_config: *single_decode
+
+  - stage_id: 2
+    devices: "0"
+    max_num_seqs: 1
+    gpu_memory_utilization: 0.06
+    # Avoid tracing StepAudio2's eager encoder on the first chunk and final flush.
+    env:
+      TORCH_COMPILE_DISABLE: "1"
+    additional_config:
+      tts_flow_fp16: true
+      tts_silence_prefix: true
+      tts_first_flush_min: 8
+      tts_flow_steps: 10
+      tts_cache_setup: true
+      # One HiFT block per unit, including up to 24 final codes + 3 lookahead.
+      tts_hift_block_frames: 54
+      code2wav_enable_npu_graph: true
+      # Four streaming shapes (13, 12, growing and full 25) + 25 final lengths.
+      code2wav_max_npu_graphs: 29
+      code2wav_npu_graph_warmup_ref: ref_audio_zh.wav
+      code2wav_npu_graph_warmup_tails: true

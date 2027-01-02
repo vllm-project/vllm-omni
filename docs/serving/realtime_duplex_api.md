@@ -799,13 +799,31 @@ On Ascend, a deployment with an NPU-capable StepAudio2 decoder can enable
 `additional_config.code2wav_enable_npu_graph` on stage 2 to replay the
 causal Flow model for non-final chunks. This option defaults to `false`.
 When enabled, the decoder also prepares frozen HiFT convolution weights
-and moves the analysis window to the NPU once at setup. HiFT still runs
-in eager mode with its original precision and block size.
+and moves the analysis window to the NPU once at setup. HiFT runs
+in eager mode with its original precision. On NPU, stage 2 accepts
+`additional_config.tts_hift_block_frames` as a positive mel frame count.
+Omit it to keep the decoder's block size. Larger blocks reduce repeated
+history processing and can cause small numerical differences in the waveform.
+
 `additional_config.code2wav_max_npu_graphs` limits the number of captured
-shapes per worker (default 8). Set it to 0 to disable capture. Each graph
-retains device buffers for the input and history. Unseen shapes beyond the
-limit and final chunks use eager execution. If capture fails, restart the
-worker with graph replay disabled.
+shapes per worker (default 8). Set it to 0 to disable capture. Unseen
+shapes beyond the limit run eagerly. If capture fails, restart the worker
+with graph replay disabled.
+
+Set `additional_config.code2wav_npu_graph_warmup_ref` to the name of a
+reference WAV in the checkpoint's `assets/` directory to capture graphs
+before the first request. Choose the same voice as the client. If the file
+is missing or the setting is omitted, the worker captures graphs on demand.
+For a 13-code opening and 25-code units, reserve at least four graphs for
+one reference length. A smaller limit can leave steady speech running eagerly.
+
+Final chunks normally run eagerly. With a warmup reference, set
+`additional_config.code2wav_npu_graph_warmup_tails` to `true` to capture
+the 25 possible final lengths after the history has filled. Allow 29
+graphs in total for the split opening, steady speech and final lengths.
+This increases startup time and memory use. After this warmup, unmatched
+shapes (including other reference lengths and short histories) run eagerly
+without recording new graphs during a conversation.
 
 The standard duplex profile enables FP16 Flow. Set stage 2
 `additional_config.tts_flow_fp16` to `false` for an FP32 comparison.
@@ -814,18 +832,26 @@ speech quality. Compare outputs on your own prompts before deployment.
 
 #### Ascend duplex recipes
 
-Use the [two-card 910B2 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md)
+For a single 64 GB 910B3, the experimental
+[INT8 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B3-INT8.md)
+uses a ModelSlim W8A8 Thinker and a BF16 Talker. Stage 2 runs ten FP16
+Flow steps and FP32 HiFT on the same NPU. It warms 29 Flow graphs
+with `ref_audio_zh.wav` and processes up to 54 mel frames per HiFT call.
+
+For BF16, use the [two-card 910B2 recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-910B2.md)
 or the [single-card 950DT recipe](gh-file:recipes/OpenBMB/MiniCPM-o-5_5-950DT.md)
 for audio-only duplex. Both opt into NPU Flow replay, use ten FP16 Flow
 steps and retain FP32 HiFT. The default deployment stays unchanged.
 
-The tests used Python 3.12, PyTorch 2.13.0, torch-npu 2.13.0.post1+dev20261216,
+The BF16 tests used Python 3.12, PyTorch 2.13.0, torch-npu 2.13.0.post1+dev20261216,
 vLLM 0.36.0 with the [MiniCPM-o 5.5 implementation](https://github.com/vllm-project/vllm/pull/76852)
-and a vLLM-Ascend build with V2 hybrid model states. The speech path
-requires an external port of `minicpmo-utils[tts]` 2.0.2 that runs
-StepAudio2 reference encoding, Flow and HiFT on NPU. The stock decoder
-uses CUDA. This checkout does not supply the port. Check that the model
-snapshot includes `assets/token2wav_causal_vocoder` and `assets/ref_audio_zh.wav`.
+and a vLLM-Ascend build with V2 hybrid model states. These tests used an
+external NPU port of `minicpmo-utils[tts]` 2.0.2.
+
+All three recipes require an external StepAudio2 package that runs
+reference encoding, Flow and HiFT on NPU. This checkout does not supply
+the port. Check that the model snapshot includes
+`assets/token2wav_causal_vocoder` and `assets/ref_audio_zh.wav`.
 
 The recipes show the tested `vllm-omni serve` executable. If the vLLM CLI
 is installed with Omni integration, `vllm serve "$MODEL_PATH" --omni`

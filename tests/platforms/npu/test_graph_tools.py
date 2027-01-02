@@ -583,6 +583,25 @@ def _install_fake_npu(monkeypatch, *, with_pool_handle: bool = True):
     return seen_pools, global_pool
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_capture_reuses_only_matching_input_slots(monkeypatch, shared):
+    _install_fake_npu(monkeypatch)
+    runner = NPUExactGraphRunner(use_shared_pool=False, share_input_buffers=shared)
+
+    def capture(length, history):
+        return runner.capture(
+            (torch.ones(length), torch.tensor([history]), torch.tensor([1.0])),
+            lambda tokens, a, b: (tokens + a - b,),
+        )
+
+    first = capture(1, 2.0)
+    second = capture(3, 5.0)
+    assert (first.static_inputs[1].data_ptr() == second.static_inputs[1].data_ptr()) is shared
+    assert first.static_inputs[0].data_ptr() != second.static_inputs[0].data_ptr()
+    torch.testing.assert_close(first.static_outputs[0], torch.tensor([2.0]))
+    torch.testing.assert_close(second.static_outputs[0], torch.full((3,), 5.0))
+
+
 def test_dedicated_pool_runners_use_distinct_handles(monkeypatch):
     seen_pools, global_pool = _install_fake_npu(monkeypatch)
 

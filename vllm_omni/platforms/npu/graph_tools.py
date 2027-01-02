@@ -52,6 +52,7 @@ class NPUExactGraphRunner:
         component_name: str = "device graph",
         disable_config_hint: str = "disable graph capture",
         use_shared_pool: bool = True,
+        share_input_buffers: bool = False,
     ) -> None:
         self.max_graphs = max(0, int(max_graphs))
         self.component_name = component_name
@@ -63,6 +64,9 @@ class NPUExactGraphRunner:
         self._failed_keys: set[tuple[object, ...]] = set()
         self._hits = 0
         self._graph_pool: object | None = None
+        # Opt in only for serialized graphs. Replay copies every input and
+        # clones every output before another signature can reuse this storage.
+        self._input_buffers: dict[tuple[object, ...], torch.Tensor] | None = {} if share_input_buffers else None
 
     @staticmethod
     def is_supported() -> bool:
@@ -109,13 +113,23 @@ class NPUExactGraphRunner:
         """Stop capturing: unseen signatures run eagerly, captured ones replay."""
         self._frozen = True
 
+    def _capture_input(self, index: int, value: torch.Tensor) -> torch.Tensor:
+        if self._input_buffers is None:
+            return value.detach().clone()
+        key = (index, _tensor_signature(value), value.stride())
+        if key not in self._input_buffers:
+            self._input_buffers[key] = value.detach().clone()
+        else:
+            self._input_buffers[key].copy_(value.detach())
+        return self._input_buffers[key]
+
     def capture(
         self,
         inputs: tuple[torch.Tensor, ...],
         compute: Callable[..., tuple[torch.Tensor, ...]],
     ) -> CapturedDeviceGraph:
         npu = torch.npu
-        static_inputs = tuple(value.detach().clone() for value in inputs)
+        static_inputs = tuple(self._capture_input(i, value) for i, value in enumerate(inputs))
         npu.synchronize()
         graph = npu.NPUGraph()
         if self._graph_pool is None:

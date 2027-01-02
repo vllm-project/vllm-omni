@@ -239,6 +239,30 @@ def test_shared_prompt_setup_is_private_and_evicted():
     assert backend._setup is None
 
 
+@pytest.mark.parametrize("frames", [True, 53.9, 0, -1, 54])
+def test_npu_hift_block_frames(monkeypatch, tmp_path, frames):
+    from vllm_omni.model_executor.models.minicpmo_5_5 import code2wav
+
+    monkeypatch.setattr(code2wav, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    backend = SimpleNamespace(decoder=_Decoder())
+    monkeypatch.setattr(code2wav, "CausalVocoder", lambda *args, **kwargs: backend)
+    stage = code2wav.MiniCPMO55Code2Wav.__new__(code2wav.MiniCPMO55Code2Wav)
+    stage.backend = stage._model_revision = stage._prompt_wav_override = None
+    stage.model_path = str(tmp_path)
+    stage.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(session_mode="duplex"),
+        additional_config={"tts_hift_block_frames": frames},
+    )
+
+    if frames == 54:
+        stage._build_backend()
+        assert backend.decoder.bounded_vocoder.block_frames == 54
+        assert stage.backend is backend
+    else:
+        with pytest.raises(ValueError, match="tts_hift_block_frames must be a positive integer"):
+            stage._build_backend()
+
+
 def test_batched_turn_stage_uses_original_hift(monkeypatch):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
     from vllm_omni.model_executor.models.minicpmo_5_5.code2wav import MiniCPMO55Code2Wav
@@ -294,6 +318,43 @@ def test_causal_warmup_covers_partial_chunks_and_discards_prompt(variable, block
     for turn in turns:
         assert turn[1:-1] == [(28, False)] * 3
         assert not turn[0][1] and turn[-1][1]
+
+
+@pytest.mark.parametrize("warmup_tails", [False, True])
+def test_stream_warmup_replays_full_history_and_keeps_clean_prompt(warmup_tails):
+    calls = []
+    tail_offsets = []
+
+    class Decoder(_Decoder):
+        def stream(self, tokens, *, last_chunk, return_waveform):
+            assert not self.hift_cache_dict.get("finalized")
+            if last_chunk:
+                tail_offsets.append(self.stream_cache["offset"].item())
+                self.hift_cache_dict["finalized"] = True
+            calls.append((len(tokens), last_chunk))
+            return super().stream(tokens, last_chunk=last_chunk, return_waveform=return_waveform)
+
+    backend = CausalVocoder.__new__(CausalVocoder)
+    backend.decoder = Decoder()
+    backend.silence_prefix = backend._cache_setup = True
+    backend._stream_block_frames = 13
+    backend.warmup_stream("ref", warmup_tails=warmup_tails)
+    # The third full unit reuses the 100-frame history of the second.
+    assert calls[:5] == [(16, False), (15, False), (28, False), (28, False), (28, False)]
+    assert calls[5:] == ([(n, True) for n in range(3, 28)] if warmup_tails else [(3, True)])
+    history = sum(n for n, _ in calls[:5])
+    assert tail_offsets == [history] * (25 if warmup_tails else 1)
+    assert backend._setup is not None
+    item = SimpleNamespace(
+        previous=None,
+        tokens=torch.ones(13, dtype=torch.long),
+        last_chunk=False,
+        tts_is_last_chunk=False,
+        prompt_wav="ref",
+    )
+    _, state = backend.decode(item)
+    assert state.flow_cache["offset"].item() == 16
+    assert state.hift_cache["previous"] == 3 * SILENCE_CODE + 13
 
 
 def test_streaming_codec_block_overlaps_talker_and_preserves_tail():

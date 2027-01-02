@@ -3,6 +3,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -641,6 +642,38 @@ def test_audio_pipeline_mrope_dims(stage_id, expected_dims):
     assert mrope_num_dims(config) == expected_dims
 
 
+def test_910b3_int8_duplex_recipe(monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    deploy = load_deploy_config(_REPO_ROOT / "recipes/OpenBMB/MiniCPM-o-5_5-910B3-INT8.yaml")
+    assert deploy.pipeline == "minicpmo_5_5_audio"
+    assert deploy.session_mode == "duplex" and deploy.async_chunk
+    stages = merge_pipeline_deploy(OMNI_PIPELINES[deploy.pipeline], deploy)
+    assert [stage.yaml_runtime["devices"] for stage in stages] == ["0", "0", "0"]
+    args = [stage.yaml_engine_args for stage in stages]
+    assert all(stage["max_num_seqs"] == stage["duplex_max_sessions"] == 1 for stage in args)
+    assert sum(stage["gpu_memory_utilization"] for stage in args) < 1
+    assert [stage.get("quantization") for stage in args] == ["ascend", None, None]
+    assert args[0]["additional_config"]["ascend_fusion_config"]["fusion_ops_gmmswigluquant"] is False
+    assert all("ascend_fusion_config" not in stage.get("additional_config", {}) for stage in args[1:])
+    assert args[0]["tensor_parallel_size"] == 1
+    assert args[0]["max_model_len"] == 8192
+    assert args[0]["limit_mm_per_prompt"]["video"] == 0
+    for stage in args[:2]:
+        assert stage["enforce_eager"] is False
+        assert stage["compilation_config"]["cudagraph_mode"] == "FULL_DECODE_ONLY"
+        assert stage["compilation_config"]["cudagraph_capture_sizes"] == [1]
+    assert args[2]["enforce_eager"] is True
+    vocoder = args[2]["additional_config"]
+    assert vocoder["tts_flow_steps"] == 10
+    assert vocoder["tts_flow_fp16"] is True
+    assert not vocoder.get("tts_hift_fp16")
+    assert vocoder["code2wav_enable_npu_graph"]
+    assert vocoder["code2wav_npu_graph_warmup_ref"] == "ref_audio_zh.wav"
+    assert vocoder["code2wav_npu_graph_warmup_tails"]
+    assert vocoder["code2wav_max_npu_graphs"] >= 4 + 25
+    assert vocoder["tts_hift_block_frames"] == 54
+
+
 @pytest.mark.parametrize("prefix", [True, False])
 def test_vocoder_settings_survive_pipeline_merge(prefix, tmp_path):
     name = "minicpmo_5_5_audio"
@@ -743,6 +776,25 @@ def _import_thinker():
     from vllm_omni.model_executor.models.minicpmo_5_5 import thinker
 
     return thinker
+
+
+def test_thinker_quantization_uses_checkpoint_names():
+    from vllm.model_executor.model_loader.utils import configure_quant_config
+
+    quant = Mock()
+    configure_quant_config(quant, _import_thinker().MiniCPMO55OmniForConditionalGeneration)
+    mapper = quant.apply_vllm_mapper.call_args.args[0]
+    description = {
+        "llm.model.layers.0.mlp.experts.0.gate_proj.weight_scale": "W8A8_DYNAMIC",
+        "llm.model.layers.3.self_attn.q_proj.weight": "W8A8_DYNAMIC",
+        "vpm.vit_merger.self_attn.k_proj.weight": "FLOAT",
+    }
+    assert mapper.apply_dict(description) == {
+        "language_model.model.layers.0.mlp.experts.0.gate_proj.weight_scale": "W8A8_DYNAMIC",
+        "language_model.model.layers.3.self_attn.q_proj.weight": "W8A8_DYNAMIC",
+        "vit_merger.self_attn.k_proj.weight": "FLOAT",
+    }
+    assert quant.packed_modules_mapping["qkv_proj"] == ["q_proj", "k_proj", "v_proj"]
 
 
 @pytest.mark.parametrize(("second_width", "grid_device"), [(224, "cpu"), (448, "meta")])

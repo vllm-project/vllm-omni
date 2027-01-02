@@ -172,6 +172,9 @@ class MiniCPMO55OmniForConditionalGeneration(MiniCPMO45OmniForConditionalGenerat
     prefer_model_sampler = True
     have_multimodal_outputs = True
     get_placeholder_str = MiniCPMO5_5.get_placeholder_str
+    # vLLM configures quantization on this outer class before building the
+    # Thinker. ModelSlim needs the same llm.* and vit_merger renames as the weights.
+    hf_to_vllm_mapper = MiniCPMO5_5.hf_to_vllm_mapper
     packed_modules_mapping = MiniCPMO5_5.packed_modules_mapping
     get_mamba_state_dtype_from_config = MiniCPMO5_5.get_mamba_state_dtype_from_config
     get_mamba_state_shape_from_config = MiniCPMO5_5.get_mamba_state_shape_from_config
