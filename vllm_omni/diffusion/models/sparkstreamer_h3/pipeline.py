@@ -62,7 +62,6 @@ from .checkpoint import (
 from .config import (
     SparkStreamerConfig,
     apply_runtime_config,
-    configure_single_card,
     reject_removed_switches,
     resolve_vae_two_phase,
 )
@@ -562,12 +561,6 @@ def release_encoder_layerwise(encoder: nn.Module) -> None:
     current_omni_platform.empty_cache()
 
 
-configure = configure_single_card
-
-
-_BASE = "SolarWM-h3-33B-base"
-
-
 @dataclass
 class _SparkARSession:
     inputs: SparkARRequest
@@ -616,7 +609,6 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         reject_removed_switches(raw_config)
         self.od_config = od_config
         self._cfg = SparkStreamerConfig.from_model_config(raw_config)
-        self._single_card = configure_single_card(raw_config)
         apply_runtime_config(self._cfg)
         self._kv_offload = False
         self._ar_state = None
@@ -684,7 +676,6 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                     require_all=True,
                     revision=od_config.revision,
                     allow_patterns=[
-                        f"{_BASE}/**",
                         "transformer/*",
                         "text_encoder/*",
                         "tokenizer/*",
@@ -694,7 +685,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                     ],
                 )
             )
-        base = model_root / _BASE if (model_root / _BASE).is_dir() else model_root
+        base = model_root
         self._base_dir = base
         merged_transformer = self._cfg.merged_transformer
         self._quant = None
@@ -1132,17 +1123,6 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         current_omni_platform.empty_cache()
         if cfg.mem_report:
             self._report_memory()
-        resident_adaln = getattr(self, "_quant", None) is None and self.od_config.quantization_config is None
-        if cfg.adaln_precompute and (getattr(self, "_adaln_offload", False) or resident_adaln):
-            from .transformer import install_adaln_precompute
-
-            try:
-                info = install_adaln_precompute(self.transformer)
-            except ValueError as exc:
-                logger.info("[sparkstreamer] adaln cache not installed: %s", exc)
-            else:
-                skipped = f" (skipped {info['skipped']})" if info["skipped"] else ""
-                logger.info("[sparkstreamer] adaln precompute patched %d projections%s", info["patched"], skipped)
         if self._rank == 0 and not self._encoder_resident:
             self.text_encoder.offload_to_cpu()
         if self.video_vae is not None:
@@ -1654,29 +1634,33 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         )
 
     def _prime_adaln(self, fast, session) -> None:
-        from . import transformer as adaln_precompute
-
         if session.layout is None:
             return
-        if not getattr(self.transformer, "_adaln_precompute_caches", None):
+        if not (getattr(self, "_cfg", None) or SparkStreamerConfig()).adaln_precompute:
+            return
+        adaln_cache = getattr(self.transformer, "adaln_cache", None)
+        if adaln_cache is None or not adaln_cache.max_bytes or not adaln_cache.offload_weights:
             return
         keys = [(("nfe", i), fast.times[i]) for i in range(len(fast.times))]
         keys.append((("commit",), fast.one))
-        t_embs = []
+        plans = []
         for key, time in keys:
             plan = fast.plans.get(key)
             if plan is None:
                 plan = fast.plans[key] = fastpath.build_plan(
                     self.transformer, fast, session.layout, time, session.audio_t
                 )
-            t_embs.append(plan.t_emb)
+            plans.append(plan)
         warm = fastpath.build_plan(
             self.transformer, fast, session.layout, session.audio_t.new_tensor(0.5), session.audio_t
         )
-        t_embs.append(warm.t_emb)
-        info = adaln_precompute.prime(self.transformer, t_embs)
-        if info["primed"]:
-            logger.info(f"[sparkstreamer] adaln primed {info['primed']} projections for {info['plans']} plans")
+        plans.append(warm)
+        steps = self.transformer.prefill_adaln_projections([plan.times for plan in plans])
+        for plan, step in zip(plans, steps, strict=False):
+            plan.t_emb = step.embedding
+            plan.digest = step.digest
+        if steps:
+            logger.info("[sparkstreamer] adaln prefilled %d plans", len(steps))
 
     def _generate_fast(self, session: _SparkARSession) -> torch.Tensor:
         fast = session.fast
@@ -1707,7 +1691,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             if fast.ready:
                 velocity = self._predict_fast(session, current, time, cache=cache, key=("nfe", step))
             else:
-                with fastpath.plan_key(("nfe", step)), fastpath.capture_prefix(fast):
+                with fastpath.capture_prefix(fast):
                     velocity = self._predict(session, current, time, cache=cache)
             if velocity.shape != current.shape:
                 raise ValueError("H3 student velocity shape differs from its noisy input")
@@ -1910,8 +1894,6 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 else f"stage {self._stage_spec.stage} samples without the fast path"
             )
             if reason is None:
-                fastpath.install_plan_cache(self.transformer)
-                fastpath.reset_plan_cache(self.transformer)
                 session.fast = fastpath.create(self, session)
             elif not getattr(self, "_fast_warned", False):
                 self._fast_warned = True
@@ -1949,15 +1931,14 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                             for d in (getattr(self, "_cfg", None) or SparkStreamerConfig()).fast_vae_devices
                         ]
                     )
-                    if not getattr(tiles, "captured_while_resident", False):
-                        _prewarm = _decode_pool.submit(
-                            tiles.prewarm,
-                            self.decoder,
-                            session.layout.latent_height,
-                            session.layout.latent_width,
-                            replicas,
-                            always=extra,
-                        )
+                    _prewarm = _decode_pool.submit(
+                        tiles.prewarm,
+                        self.decoder,
+                        session.layout.latent_height,
+                        session.layout.latent_width,
+                        replicas,
+                        always=extra,
+                    )
             _fast_np = session.fast is not None and _decode_pool is not None and inputs.output_type == "np"
             _two_phase = getattr(self, "_vae_two_phase", False) and inputs.output_type != "latent"
             _staged_chunks: list[torch.Tensor] = []

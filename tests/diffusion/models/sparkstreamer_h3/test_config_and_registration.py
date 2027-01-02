@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -236,3 +237,44 @@ def test_to_model_config_overrides_does_not_clobber_trained_rola_contract():
     assert resolved["sparkstreamer_rola_enabled"] is True
     assert resolved["sparkstreamer_rola_dense_chunks"] == 2
     assert resolved["sparkstreamer_rola_provider"] == "triton"
+
+
+def test_default_transformer_subfolder_and_prime_adaln_uses_parent_prefill(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline as pipeline_mod
+    from vllm_omni.model_extras.registry import get_transformer_config_subfolder
+
+    assert get_transformer_config_subfolder("SparkStreamerH3Pipeline", model=None) == "transformer"
+    assert not hasattr(pipeline_mod, "_BASE")
+    assert not hasattr(pipeline_mod, "configure")
+
+    called: list[int] = []
+
+    def prefill(groups: list[torch.Tensor]) -> tuple[SimpleNamespace, ...]:
+        called.append(len(groups))
+        return tuple(SimpleNamespace(embedding=g, digest=f"d{i}") for i, g in enumerate(groups))
+
+    pipe: Any = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    pipe._cfg = SparkStreamerConfig(adaln_precompute=True)
+    pipe.transformer = SimpleNamespace(
+        adaln_cache=SimpleNamespace(max_bytes=1024, offload_weights=True),
+        prefill_adaln_projections=prefill,
+    )
+    monkeypatch.setattr(
+        pipeline_mod.fastpath,
+        "build_plan",
+        lambda tf, fast, layout, t, audio_t: SimpleNamespace(times=t, t_emb=t, digest="orig"),
+    )
+    fast = SimpleNamespace(times=[torch.tensor(0.2), torch.tensor(0.8)], one=torch.tensor(1.0), plans={})
+    session = SimpleNamespace(layout=object(), audio_t=torch.tensor(1.0))
+    pipe._prime_adaln(fast, session)
+    assert called == [4]
+    assert fast.plans[("nfe", 0)].digest == "d0"
+    assert fast.plans[("commit",)].digest == "d2"
+
+    pipe._cfg = SparkStreamerConfig(adaln_precompute=False)
+    pipe._prime_adaln(fast, session)
+    assert called == [4]
