@@ -642,7 +642,9 @@ async def test_retryable_cache_error_retries_before_output(mocker: MockerFixture
         status,
         [
             create_sse_chunk({"modality": "text", "choices": [{"delta": {"role": "assistant", "content": ""}}]}),
-            create_sse_chunk({"choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 7}}}),
+            create_sse_chunk(
+                {"choices": [], "usage": {"prompt_tokens": 9, "prompt_tokens_details": {"cached_tokens": 7}}}
+            ),
             create_sse_chunk(error),
             b"data: [DONE]\n\n",
         ],
@@ -665,6 +667,7 @@ async def test_retryable_cache_error_retries_before_output(mocker: MockerFixture
     assert output.success is True
     assert output.generated_text == "recovered"
     assert output.cached_tokens is None
+    assert output.prompt_len == request_input.prompt_len
     assert session.post.call_count == 2
     assert session.post.call_args_list[0] == session.post.call_args_list[1]
     sleep.assert_awaited_once_with(0.1)

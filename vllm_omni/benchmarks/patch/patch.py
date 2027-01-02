@@ -2364,7 +2364,6 @@ async def async_request_openai_chat_omni_completions(
     _update_headers_common(headers, request_func_input)
 
     output = MixRequestFuncOutput()
-    output.prompt_len = request_func_input.prompt_len
     max_retries = 3
     retry_delay = 0.1
     st = time.perf_counter()
@@ -2380,6 +2379,7 @@ async def async_request_openai_chat_omni_completions(
         packet_times: list[float] = []
         packet_sizes: list[int] = []
         output.audio_stream_details = None
+        output.prompt_len = 0
         output.cached_tokens = None
         wav_audio_params: tuple[int, int, int] | None = None
         streaming_wav = False
@@ -2752,6 +2752,10 @@ async def async_request_openai_chat_omni_completions(
             output.latency = time.perf_counter() - st
             logger.error(f"ERROR: send request failed, reason is: {output.error}")
             break
+
+    if not output.prompt_len:
+        output.prefix_cache_totals = (0, 0)
+        output.prompt_len = request_func_input.prompt_len
 
     if pbar:
         pbar.update(1)

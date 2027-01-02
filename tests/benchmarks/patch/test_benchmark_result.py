@@ -326,6 +326,40 @@ def test_prefix_cache_hit_rate_in_benchmark_result(monkeypatch, outputs, expecte
 
 
 @pytest.mark.parametrize(
+    ("prompt_usage", "later_usage", "input_len", "expected"),
+    [
+        ({"prompt_tokens": 0}, {}, 2, 0.5),
+        ({}, {}, 2, 0.5),
+        ({"prompt_tokens": 0}, {"prompt_tokens": 20}, 20, 57 / 120),
+    ],
+)
+def test_streamed_prefix_cache_hit_rate_excludes_client_estimates(
+    monkeypatch, prompt_usage, later_usage, input_len, expected
+):
+    def response(*updates):
+        chunks = [create_sse_chunk({"modality": "text", "choices": [{"delta": {"content": "ok"}}]})]
+        chunks.extend(create_sse_chunk({"choices": [], "usage": usage}) for usage in updates if usage)
+        return MockResponse(200, [*chunks, b"data: [DONE]\n\n"])
+
+    session = Mock()
+    session.post.side_effect = [
+        response({"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 50}}),
+        response({**prompt_usage, "prompt_tokens_details": {"cached_tokens": 7}}, later_usage),
+    ]
+
+    async def request_func(request_func_input, **kwargs):
+        return await patch.async_request_openai_chat_omni_completions(request_func_input, session)
+
+    requests = [SampleRequest(prompt="hi", prompt_len=2, expected_output_len=1) for _ in range(2)]
+    saved = _run_text_benchmark(monkeypatch, request_func, requests)
+    assert saved["completed"] == 2
+    assert saved["input_lens"] == [100, input_len]
+    assert saved["total_input_tokens"] == 100 + input_len
+    assert saved["request_cached_tokens"] == [50, 7]
+    assert saved["prefix_cache_hit_rate"] == expected
+
+
+@pytest.mark.parametrize(
     ("first_cached", "second_cached", "second_success", "expected"),
     [
         (0, 150, True, 0.5),

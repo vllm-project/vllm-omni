@@ -107,8 +107,9 @@ Specify to save benchmark results to a json file
 
   `prefix_cache_hit_rate` is the fraction of prompt tokens served from the
   prefix cache. It divides the sum of cached tokens by the sum of prompt
-  lengths. Both sums include only successful measured requests with a
-  positive prompt length and a reported `cached_tokens` count. A reported
+  lengths. Both sums include only measured requests whose successful
+  attempt reports a positive `prompt_tokens` value and a `cached_tokens`
+  count. Client estimates can still contribute to throughput. A reported
   zero counts as a miss. If no requests qualify, the result is `null` and
   the nightly summary leaves the cell blank. `request_cached_tokens` keeps
   the raw values for all requests in order.
