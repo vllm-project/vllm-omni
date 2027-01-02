@@ -100,6 +100,36 @@ def _supports_video_spans(sparse_attention: Any) -> bool:
         return False
 
 
+def _probe_rf_v3_device() -> bool | None:
+    """Return True on confirmed A2/A3 NPU, False on A5, None when unknown."""
+    try:
+        from mindiesd.utils.get_platform import NPUDevice, get_npu_device
+
+        device = get_npu_device()
+        if device in (NPUDevice.A2, NPUDevice.A3):
+            return True
+        if device == NPUDevice.A5:
+            return False
+    except Exception:
+        return None
+    return None
+
+
+def _default_sparse_type() -> str:
+    """Use the binary-mask CANN BSA route by default only on confirmed A2/A3.
+
+    MindIE-SD remaps rf_v2 to rf_v3 on A5. On A2/A3 both routes share the
+    RF rearrangement, but legacy rf_v2 converts the block mask into sorted
+    select indices (get_mask_index) and pools Q/K/V for the legacy
+    rain_fusion_attention kernel, whereas rf_v3 pools only Q/K and hands
+    the binary block mask directly to block_sparse_attention. Default to
+    rf_v3 only for a confirmed A2/A3 device; A5, unverified devices, and
+    probe failures fall back to rf_v2. An explicit sparse_type from the
+    caller still wins.
+    """
+    return "rf_v3" if _probe_rf_v3_device() is True else "rf_v2"
+
+
 @dataclass(frozen=True)
 class RainFusionConfig:
     """Resolved RainFusion controls for one attention layer.
@@ -115,17 +145,27 @@ class RainFusionConfig:
     start_step: int = 0
     end_step: int = 0
     precision: str = "bf16"
-    sparse_type: str = "rf_v2"
+    sparse_type: str | None = None
     bsa_backend: str | None = None
     parallel: MindIEParallelConfig | None = None
     skip_layers: frozenset[int] = frozenset()
     inner_precise: int | None = None
     grouped: bool = False
 
+    def __post_init__(self) -> None:
+        sparse_type = self.sparse_type
+        if sparse_type is None:
+            sparse_type = _default_sparse_type()
+        if sparse_type not in ("rf_v2", "rf_v3"):
+            raise ValueError("RainFusion sparse_type must be rf_v2 or rf_v3")
+        object.__setattr__(self, "sparse_type", sparse_type)
+
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
         bk = backend_kwargs or {}
-        sparse_type = bk.get("sparse_type", "rf_v2")
+        sparse_type = bk.get("sparse_type")
+        if sparse_type is None:
+            sparse_type = _default_sparse_type()
         if sparse_type not in ("rf_v2", "rf_v3"):
             raise ValueError("RainFusion sparse_type must be rf_v2 or rf_v3")
         precision = str(bk.get("precision", "bf16"))

@@ -59,7 +59,74 @@ def test_rainfusion_algorithm_roundtrip(sparse_type):
     kwargs = spec.backend_kwargs()
     assert "inner_precise" not in kwargs
     assert kwargs.get("sparse_type") == sparse_type
-    assert RainFusionConfig.from_backend_kwargs(kwargs).sparse_type == (sparse_type or "rf_v2")
+    expected_sparse_type = sparse_type or rainfusion_attn._default_sparse_type()
+    assert RainFusionConfig.from_backend_kwargs(kwargs).sparse_type == expected_sparse_type
+
+
+@pytest.mark.parametrize(
+    "device_name,probe_result,expected",
+    [
+        ("A2", True, "rf_v3"),
+        ("A3", True, "rf_v3"),
+        ("A5", False, "rf_v2"),
+        ("Duo", None, "rf_v2"),
+        ("UNDEFINED", None, "rf_v2"),
+    ],
+)
+def test_default_sparse_type_probes_confirmed_a2_a3_only(monkeypatch, device_name, probe_result, expected):
+    npu_device = SimpleNamespace(A2="A2", A3="A3", A5="A5")
+    platform = SimpleNamespace(NPUDevice=npu_device, get_npu_device=lambda: device_name)
+    mindiesd = SimpleNamespace(utils=SimpleNamespace(get_platform=platform))
+    monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
+    monkeypatch.setitem(sys.modules, "mindiesd.utils", mindiesd.utils)
+    monkeypatch.setitem(sys.modules, "mindiesd.utils.get_platform", platform)
+    assert rainfusion_attn._probe_rf_v3_device() is probe_result
+    assert rainfusion_attn._default_sparse_type() == expected
+
+
+@pytest.mark.parametrize(
+    "platform_module",
+    [
+        pytest.param(SimpleNamespace(), id="missing-symbols"),
+        pytest.param(
+            SimpleNamespace(
+                NPUDevice=SimpleNamespace(A2="A2", A3="A3", A5="A5"),
+                get_npu_device=lambda: (_ for _ in ()).throw(RuntimeError("npU query failed")),
+            ),
+            id="query-error",
+        ),
+    ],
+)
+def test_default_sparse_type_falls_back_when_probe_unavailable(monkeypatch, platform_module):
+    mindiesd = SimpleNamespace(utils=SimpleNamespace(get_platform=platform_module))
+    monkeypatch.setitem(sys.modules, "mindiesd", mindiesd)
+    monkeypatch.setitem(sys.modules, "mindiesd.utils", mindiesd.utils)
+    monkeypatch.setitem(sys.modules, "mindiesd.utils.get_platform", platform_module)
+    assert rainfusion_attn._probe_rf_v3_device() is None
+    assert rainfusion_attn._default_sparse_type() == "rf_v2"
+    assert RainFusionConfig.from_backend_kwargs({}).sparse_type == "rf_v2"
+
+
+@pytest.mark.parametrize("probe,expected", [(True, "rf_v3"), (False, "rf_v2"), (None, "rf_v2")])
+def test_sparse_type_default_and_dataclass_stay_consistent(monkeypatch, probe, expected):
+    monkeypatch.setattr(rainfusion_attn, "_probe_rf_v3_device", lambda: probe)
+    assert RainFusionConfig.from_backend_kwargs({}).sparse_type == expected
+    assert RainFusionConfig(sparsity=0.8).sparse_type == expected
+
+
+@pytest.mark.parametrize("sparse_type", ["rf_v2", "rf_v3"])
+def test_explicit_sparse_type_skips_device_probe(monkeypatch, sparse_type):
+    def unexpected_probe():
+        raise AssertionError("explicit sparse_type must not probe the device")
+
+    monkeypatch.setattr(rainfusion_attn, "_probe_rf_v3_device", unexpected_probe)
+    assert RainFusionConfig.from_backend_kwargs({"sparse_type": sparse_type}).sparse_type == sparse_type
+    assert RainFusionConfig(sparse_type=sparse_type).sparse_type == sparse_type
+
+
+def test_explicit_none_sparse_type_uses_device_default(monkeypatch):
+    monkeypatch.setattr(rainfusion_attn, "_probe_rf_v3_device", lambda: True)
+    assert RainFusionConfig.from_backend_kwargs({"sparse_type": None}).sparse_type == "rf_v3"
 
 
 @pytest.mark.parametrize("value", [True, False, float("nan"), float("inf")])
@@ -117,7 +184,11 @@ def test_mix_precision_reaches_single_output_h3_path(monkeypatch, backend):
 def test_shared_dispatch_preserves_strict_sdk_and_padding(monkeypatch, use_spans):
     """Neither legacy layout should receive GQA, LSE or sink options."""
     impl = RainFusionAttentionImpl(
-        num_heads=8, head_size=128, softmax_scale=0.125, qkv_layout="BSND", backend_kwargs={"sparsity": 0.8}
+        num_heads=8,
+        head_size=128,
+        softmax_scale=0.125,
+        qkv_layout="BSND",
+        backend_kwargs={"sparsity": 0.8, "sparse_type": "rf_v2"},
     )
     spans = [{"start": 6, "latent_shape": [2, 2, 2]}]
     plan = RainFusionPlan(14, video_spans=spans) if use_spans else RainFusionPlan(14, 6, [2, 2, 2])
