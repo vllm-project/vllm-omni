@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
-from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -83,7 +82,6 @@ from vllm_omni.utils.device_copy import to_device_nonblocking
 from vllm_omni.worker.sampling_utils import get_tts_local_seed
 
 if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
 # Voice used when a request names no speaker. Matches the reference
@@ -311,6 +309,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         if self.model_stage == "thinker":
             spec_config = vllm_config.speculative_config
             if spec_config is not None:
+                duplex = getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
                 if spec_config.method in ("eagle3", "extract_hidden_states"):
                     raise ValueError("Qwen3-Omni auxiliary hidden-state speculation only supports DFlash")
                 if self.is_staged_run and getattr(vllm_config.model_config, "async_chunk", False):
@@ -321,19 +320,21 @@ class Qwen3OmniMoeForConditionalGeneration(
                             "Qwen3-Omni async_chunk speech supports only DFlash and ngram_gpu speculation, "
                             f"got method={spec_config.method!r}; disable async_chunk or use a supported method"
                         )
-                    if (
-                        spec_config.method == "ngram_gpu"
-                        and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
-                    ):
+                    if spec_config.method == "ngram_gpu" and duplex:
                         raise ValueError(
                             "Qwen3-Omni ngram_gpu with async_chunk does not support session_mode=duplex; "
                             "use session_mode=turn or disable speculation"
                         )
                 if spec_config.method == "dflash":
-                    if getattr(vllm_config.model_config, "session_mode", "turn") == "duplex":
+                    self.early_duplex_sample = duplex
+                    if duplex and not (
+                        self.is_staged_run
+                        and getattr(vllm_config.model_config, "use_v2_model_runner", False)
+                        and getattr(vllm_config.model_config, "async_chunk", False)
+                        and not vllm_config.scheduler_config.async_scheduling
+                    ):
                         raise ValueError(
-                            "Qwen3-Omni DFlash does not support session_mode=duplex; "
-                            "use session_mode=turn or disable DFlash"
+                            "Qwen3-Omni DFlash duplex requires staged MRv2 with synchronous async-chunk scheduling"
                         )
                     if vllm_config.parallel_config.pipeline_parallel_size > 1:
                         raise ValueError(
@@ -346,11 +347,6 @@ class Qwen3OmniMoeForConditionalGeneration(
                         raise ValueError("Qwen3-Omni DFlash requires non-empty dflash_config.target_layer_ids")
             self.use_async_omni_output = True
             self.supports_speculative_payload = True
-            # MRv2: the Talker's prompt ends with the first generated token's
-            # embedding; publishing it with the prefill output lets the first
-            # Thinker->Talker chunk leave one decode step earlier.
-            # Speculative sampling can change the token width between steps.
-            # Keep the existing capture-stream handoff for the entire request.
             self.publishes_sampled_embeddings = self.is_staged_run and vllm_config.speculative_config is None
             # MRv2: every Thinker output row is on the token axis before
             # sampling, so prefix-cache hits can be merged from cached rows.
@@ -684,15 +680,6 @@ class Qwen3OmniMoeForConditionalGeneration(
                 return buf.device
             return torch.device("cpu")
 
-    @cached_property
-    def sampler(self):
-        """Get sampler from active model."""
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def get_language_model(self) -> torch.nn.Module:
         """Delegate to the active stage's language model for upstream MoE resolution."""
         if hasattr(self.model, "get_language_model"):
@@ -764,6 +751,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             prompt_lens=prompt_lens,
             vocab_size=vocab_size,
             consumed_input_span=consumed_input_span,
+            early_sample=getattr(self, "early_duplex_sample", False),
             embed_input_ids=lambda input_ids: self.thinker.embed_input_ids(input_ids=input_ids),
         )
 
@@ -817,7 +805,7 @@ class Qwen3OmniMoeForConditionalGeneration(
         generate_audio: bool = True,
         voice_type: str = DEFAULT_SPEAKER,
         codec: torch.Tensor | None = None,
-        sampling_metadata: SamplingMetadata | None = None,
+        sampling_metadata: object | None = None,
         logits_index: int | None = None,
         runtime_additional_information: list[dict[str, Any]] | None = None,
         **kwargs: object,
@@ -1442,9 +1430,8 @@ class Qwen3OmniMoeForConditionalGeneration(
         # Read thinker outputs for prefill. Every copy here is H2D from the
         # connector payload; pageable copies would stall the whole Talker batch.
         talker_device = self._module_device(self.talker)
-        thinker_sequence_embeds = to_device_nonblocking(embed["prefill"], talker_device).to(
-            torch.bfloat16
-        )  # Tensor [P,H]
+        talker_dtype = self.vllm_config.model_config.dtype
+        thinker_sequence_embeds = to_device_nonblocking(embed["prefill"], talker_device).to(talker_dtype)
         # Token ids stay on CPU too: prefill parsing reads them on the host.
         thinker_sequences_cpu = None if ids.get("all") is None else _cpu_long(ids["all"])
         thinker_chatml_ids_cpu = None if ids.get("prompt") is None else _cpu_long(ids["prompt"])
@@ -1456,7 +1443,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             hidden_output = hs.get("output")
             thinker_hidden_states = None
             if hidden_output is not None:
-                thinker_hidden_states = to_device_nonblocking(hidden_output, talker_device).to(torch.bfloat16)  # [K,H]
+                thinker_hidden_states = to_device_nonblocking(hidden_output, talker_device).to(talker_dtype)  # [K,H]
         thinker_sequences = (
             None if thinker_sequences_cpu is None else to_device_nonblocking(thinker_sequences_cpu, talker_device)
         )
@@ -1464,9 +1451,9 @@ class Qwen3OmniMoeForConditionalGeneration(
             None if thinker_chatml_ids_cpu is None else to_device_nonblocking(thinker_chatml_ids_cpu, talker_device)
         )
 
-        tts_bos_thinker = to_device_nonblocking(embed["tts_bos"], talker_device).to(torch.bfloat16)
-        tts_eos_thinker = to_device_nonblocking(embed["tts_eos"], talker_device).to(torch.bfloat16)
-        tts_pad_thinker = to_device_nonblocking(embed["tts_pad"], talker_device).to(torch.bfloat16)
+        tts_bos_thinker = to_device_nonblocking(embed["tts_bos"], talker_device).to(talker_dtype)
+        tts_eos_thinker = to_device_nonblocking(embed["tts_eos"], talker_device).to(talker_dtype)
+        tts_pad_thinker = to_device_nonblocking(embed["tts_pad"], talker_device).to(talker_dtype)
 
         if thinker_sequence_embeds is None or thinker_hidden_states is None:
             raise ValueError(
@@ -1571,10 +1558,11 @@ class Qwen3OmniMoeForConditionalGeneration(
                 update_dict.setdefault("embed", {})["cached_decode"] = thinker_decode_embeds
             else:
                 talker_device = self._module_device(self.talker)
+                talker_dtype = self.vllm_config.model_config.dtype
                 cached_thinker_decode_embeds = to_device_nonblocking(cached_thinker_decode_embeds, talker_device).to(
-                    torch.bfloat16
+                    talker_dtype
                 )
-                thinker_decode_embeds = to_device_nonblocking(thinker_decode_embeds, talker_device).to(torch.bfloat16)
+                thinker_decode_embeds = to_device_nonblocking(thinker_decode_embeds, talker_device).to(talker_dtype)
                 update_dict.setdefault("embed", {})["cached_decode"] = torch.cat(
                     [cached_thinker_decode_embeds, thinker_decode_embeds], dim=0
                 )
@@ -1675,10 +1663,8 @@ class Qwen3OmniMoeForConditionalGeneration(
             # A projected chatml with no user/assistant segments (e.g. system-only
             # prompt) leaves both lists empty, and torch.cat([]) raises. Return empty
             # talker inputs shaped consistently with _get_talker_user_parts.
-            talker_input_embed = torch.empty(
-                (0, self.config.talker_config.text_config.hidden_size),
-                device=input_ids.device,
-                dtype=torch.bfloat16,
+            talker_input_embed = thinker_embed.new_empty(
+                (0, self.config.talker_config.text_config.hidden_size), device=input_ids.device
             )
             talker_input_id = torch.empty((0,), dtype=torch.long, device=input_ids.device)
 
@@ -1748,7 +1734,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             return self.tts_eos_embed.to(device)
 
         update_dict.setdefault("embed", {})["decode"] = None
-        return self.talker.text_projection(thinker_embed).to(device)
+        return self.talker.text_projection(thinker_embed.to(self.vllm_config.model_config.dtype)).to(device)
 
     def _next_thinker_decode_text_step(
         self,
@@ -1784,11 +1770,12 @@ class Qwen3OmniMoeForConditionalGeneration(
             return self.tts_eos_embed.to(device)
         pending = to_device_nonblocking(pending, device)
         embed_update["cached_decode"] = pending[1:] if pending.shape[0] > 1 else None
+        talker_dtype = self.vllm_config.model_config.dtype
         if projection_key is None:
-            return self.talker.text_projection(pending[:1]).to(device)
+            return self.talker.text_projection(pending[:1].to(talker_dtype)).to(device)
         value = self._projected_text.get(projection_key)
         if value is None:
-            value = self.talker.text_projection(pending[:1]).to(device)
+            value = self.talker.text_projection(pending[:1].to(talker_dtype)).to(device)
             cache_bytes = self._text_cache_bytes + value.untyped_storage().nbytes()
             if cache_bytes <= self._text_cache_max_bytes:
                 self._projected_text[projection_key] = value.detach()
@@ -1796,7 +1783,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             self._text_cache_misses += 1
         else:
             if getattr(self, "_text_cache_verify_remaining", 0) > 0:
-                direct = self.talker.text_projection(pending[:1]).to(device)
+                direct = self.talker.text_projection(pending[:1].to(talker_dtype)).to(device)
                 if not torch.equal(direct, value):
                     raise RuntimeError(f"Cached Talker text projection disagrees for embedding {projection_key}")
                 self._text_cache_verify_remaining -= 1
@@ -1873,17 +1860,9 @@ class Qwen3OmniMoeForConditionalGeneration(
         segment_end_index = clamped
         seg_len = segment_end_index - im_start_index
         if seg_len <= 0:
-            return torch.empty(
-                (0, self.config.talker_config.text_config.hidden_size),
-                device=thinker_hidden.device,
-                dtype=torch.bfloat16,
-            )
+            return thinker_hidden.new_empty((0, self.config.talker_config.text_config.hidden_size))
 
-        user_talker_part = torch.empty(
-            (seg_len, self.config.talker_config.text_config.hidden_size),
-            device=thinker_hidden.device,
-            dtype=torch.bfloat16,
-        )
+        user_talker_part = thinker_hidden.new_empty((seg_len, self.config.talker_config.text_config.hidden_size))
 
         user_mm_mask = multimodal_mask[im_start_index:segment_end_index]
         if user_mm_mask.device.type == "cpu":
@@ -1891,7 +1870,7 @@ class Qwen3OmniMoeForConditionalGeneration(
             # (the common TTS case) needs no masked gather at all.
             if not bool(user_mm_mask.any()):
                 user_thinker_embed = thinker_embed[im_start_index:segment_end_index]
-                return self.talker.text_projection(user_thinker_embed).to(thinker_hidden.device, torch.bfloat16)
+                return self.talker.text_projection(user_thinker_embed).to(thinker_hidden)
             mm_index = to_device_nonblocking(torch.nonzero(user_mm_mask).flatten(), thinker_hidden.device)
             text_index = to_device_nonblocking(torch.nonzero(~user_mm_mask).flatten(), thinker_hidden.device)
             segment_hidden = thinker_hidden[im_start_index:segment_end_index]
@@ -1948,16 +1927,10 @@ class Qwen3OmniMoeForConditionalGeneration(
             ),
             tts_pad_embed.device,
         )
-        embed_input_ids = self.talker.embed_input_ids(codec_special_tokens).to(
-            device=tts_pad_embed.device, dtype=torch.bfloat16
-        )
+        embed_input_ids = self.talker.embed_input_ids(codec_special_tokens).to(assistant_hidden)
         assistant_codec_hidden = torch.cat(
             (
-                torch.zeros(
-                    (3, self.config.talker_config.text_config.hidden_size),
-                    device=tts_pad_embed.device,
-                    dtype=torch.bfloat16,
-                ),
+                assistant_hidden.new_zeros((3, assistant_hidden.shape[1])),
                 embed_input_ids,
             ),
             dim=0,
@@ -2019,7 +1992,7 @@ class Qwen3OmniMoeForConditionalGeneration(
 
     # ==================== Logits and Sampling ====================
 
-    def _warn_talker_sampling_temperature(self, sampling_metadata: SamplingMetadata):
+    def _warn_talker_sampling_temperature(self, sampling_metadata: object):
         warning_parts = []
         if sampling_metadata.temperature is None:
             warning_parts.append(
@@ -2045,7 +2018,7 @@ class Qwen3OmniMoeForConditionalGeneration(
     def compute_logits(
         self,
         hidden_states: torch.Tensor | OmniOutput,
-        sampling_metadata: SamplingMetadata = None,
+        sampling_metadata: object = None,
     ) -> torch.Tensor | None:
         """Compute logits from hidden states."""
         # Handle OmniOutput type
@@ -2061,20 +2034,19 @@ class Qwen3OmniMoeForConditionalGeneration(
 
         # Use active model for logits computation
         logits = self.model.compute_logits(hidden_states)  # V, d
-        # Talker: suppress tokens by setting their probability to ~1e-9 (finite very small),
-        # implemented by assigning their logits to log(1e-9).
 
         if getattr(self, "model_stage", None) == "talker" and isinstance(logits, torch.Tensor):
             # Move mask to device once (lazy), then reuse every step
             if self.suppressed_tokens.device != logits.device:
                 self.suppressed_tokens = self.suppressed_tokens.to(logits.device)
-            logits.masked_fill_(self.suppressed_tokens.unsqueeze(0), -1e9)
+            mask_value = max(-1e9, torch.finfo(logits.dtype).min)
+            logits.masked_fill_(self.suppressed_tokens.unsqueeze(0), mask_value)
         return logits
 
     def sample(
         self,
         logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
+        sampling_metadata: object,
     ) -> SamplerOutput | None:
         """Sample from logits."""
         return self.model.sample(logits, sampling_metadata)

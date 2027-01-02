@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ssl
 import time
 import wave
 
@@ -34,6 +35,7 @@ class QwenAsrCalibration:
         self.model = model
         self.timeout_s = timeout_s
         self.slots = asyncio.Semaphore(max_concurrency)
+        self._httpx_verify = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT) if url.lower().startswith("http://") else True
 
     async def __call__(self, snapshot: HeardTextSnapshot) -> int | None:
         started = phase_started = time.monotonic()
@@ -60,7 +62,9 @@ class QwenAsrCalibration:
             async with self.slots:
                 timings[phase] = time.monotonic() - phase_started
                 phase, phase_started = "http", time.monotonic()
-                async with httpx.AsyncClient(timeout=self.timeout_s, trust_env=False) as client:
+                async with httpx.AsyncClient(
+                    timeout=self.timeout_s, trust_env=False, verify=self._httpx_verify
+                ) as client:
                     response = await client.post(
                         self.url,
                         data={"model": self.model, "response_format": "json"},

@@ -125,12 +125,14 @@ class FluxKontextPipeline(
             model,
             subfolder="text_encoder",
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
 
         self.text_encoder_2 = T5EncoderModel.from_pretrained(
             model,
             subfolder="text_encoder_2",
             local_files_only=local_files_only,
+            use_kernels=False,
         ).to(self._execution_device)
 
         self.tokenizer = CLIPTokenizer.from_pretrained(
@@ -156,7 +158,7 @@ class FluxKontextPipeline(
         self.transformer = FluxKontextTransformer2DModel(**transformer_kwargs)
 
         self.vae_scale_factor = 2 ** (len(self.vae.config.block_out_channels) - 1) if getattr(self, "vae", None) else 8
-        self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor * 2)
+        self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor * 2, do_convert_rgb=True)
         self.tokenizer_max_length = (
             self.tokenizer.model_max_length if hasattr(self, "tokenizer") and self.tokenizer is not None else 77
         )

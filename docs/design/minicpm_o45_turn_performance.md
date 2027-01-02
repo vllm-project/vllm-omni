@@ -37,6 +37,48 @@ reference-affine Code2Wav routing and FP16 CFM. Split Turn Talker replicas
 reuse a 256-token graph for short single-request decode and qualify compact
 batches of 9–15 rows against the reference path.
 
+Turn Thinker prefill uses the model runner's graph dispatcher. There is no
+per-length graph cache or request-time qualification. Decode-only mode
+leaves prefill on the regular forward path. With native full graphs, the
+attention builder supplies live sequence lengths, page tables and slot
+mappings. Shapes outside the configured graph capacities use the runner's
+regular fallback. Talker prefill retains its own KV and output checks.
+
+The two-device NPU Turn profile uses FULL graphs for the Thinker.
+Single-device Turn defaults to FULL_DECODE_ONLY. Duplex keeps its own
+graph policy, including the FULL prefill buckets 80, 96, 160, 240, 320
+and 400 on eligible colocated 910B1 deployments.
+
+Only the Turn Thinker automatically separates multiples of 16 from
+shorter rows in each tile when using FULL. Rounding an unaligned batch up to an aligned
+shape can change BF16 projections and leave different KV values in
+the prefix cache. This profile limits prefill graphs to 256 scheduled
+tokens per batch, without reducing the 40960-token context. With a
+sparse or separate prefill grid, a batch that would cross an alignment
+boundary falls back instead of adding more capture sizes. Dense shared
+grids keep the 8-token bucket only if truncation frees a capture slot.
+FULL uses the same token-keyed table for decode, even with separate
+decode request sizes. With DP=1, the default policy removes larger
+buckets from both paths when any bucket fits the cap. For example, a 512-token decode then runs eager.
+If every bucket exceeds 256, the runner warns, preserves the original
+table for decode and runs prefill eagerly.
+
+When `compile_sizes` covers every shared capture size, including through
+`["cudagraph_capture_sizes"]`, the runner preserves the compiled grid.
+Decode keeps its original buckets. Prefill uses eager execution for
+unsafe padding and for buckets above 256 tokens.
+
+With `data_parallel_size > 1`, prefill bypasses replay because cross-rank
+padding can change the local shape. The decode grid stays unchanged.
+MRv2 requires
+`prefill_context_parallel_size=1` and rejects larger values at startup.
+Longer prefills use the regular forward path. A long prompt sharing a batch with
+decode uses eager execution even for a short final chunk. All-visual
+prefills with `minicpmo_visual_a16_prefill` also bypass graph replay.
+The retired `minicpmo_prefill_graph_startup` option emits a warning.
+Set stage 0 `compilation_config.cudagraph_mode` to `FULL_DECODE_ONLY`
+to disable prefill graphs.
+
 Turn shares the two-device layout and connector settings with Duplex.
 Its stage 2 `additional_config` replaces the Duplex map so reference routing
 uses the runtime defaults for graph limits and scheduling. Nesting that
@@ -59,7 +101,6 @@ The Ascend encoder graph cache defaults to four entries. Set
 `encoder_max_npu_graphs: 0` to disable it. Existing configurations with an
 explicit `encoder_enable_npu_graph: false` still disable capture.
 
-On Ascend, Thinker validates exact-length prefill graphs on real requests.
 On both one-card and two-card deployments, Talker groups eligible single-request
 prefills of 7–64 tokens into 32- and 64-token graphs and validates each live length
 before direct replay. Padding stays inside the request's own KV pages, and the
@@ -327,7 +368,13 @@ and `model_type: qwen3` to `Qwen3DSparkModel`. Drafters that read Thinker
 layers use the Thinker MRv2 auxiliary-hidden-state interface.
 CUDA turn sessions support DSpark with greedy text and speech output. Ascend
 MRv2 also supports DSpark for ordinary chat, including chat served by a duplex
-deployment. Native duplex requests keep their own sampler and skip drafts.
+deployment. For native duplex DSpark, use a dedicated endpoint with
+synchronous MRv2 scheduling on the Thinker. The duplex sampler verifies
+deterministic proposals in order and advances its sampling state only for
+committed tokens. When a batch includes action capture, it commits one
+target draw per request so the capture record covers the whole step.
+Mixed ordinary and native duplex batches skip drafts before scheduling
+counters advance.
 Greedy text can differ from decoding without drafts at near-tied tokens.
 
 The default single-card and two-card Ascend YAMLs use synchronous MRv2
@@ -335,13 +382,13 @@ with seven Ngram draft tokens for greedy Thinker requests. The scheduler
 drafts from committed token history and the NPU verifies the drafts. When
 a Thinker decode batch includes non-greedy sampling, MRv2 scheduler Ngram
 skips drafts for that step so sampled requests use the ordinary sampler.
-Native duplex batches use ordinary decoding so the duplex sampler receives
+With Ngram, native duplex batches use ordinary decoding so the duplex sampler receives
 one logit row per request. Ascend profiles use the scheduler `ngram` proposer.
 
 The CUDA profile also enables Thinker Ngram. In a duplex deployment, ordinary
 chat requests retain the stock rejection sampler alongside the duplex sampler;
 verification is required for both CUDA worker drafts and Ascend scheduler
-drafts. On every platform, a batch containing native duplex requests drops
+drafts. With Ngram, a batch containing native duplex requests drops
 its drafts before the scheduler accounts for the scheduled tokens.
 
 The MiniCPM-o 4.5 Ascend profile enables `ngram_single_token_graphs` by

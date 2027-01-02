@@ -27,7 +27,54 @@ last_reviewed: 2026-12-15
 The `vllm_omni/diffusion/weight_management/` package owns the unified startup
 transaction, replica-wide coordination, implementation selector, error hierarchy,
 and shared interfaces for the unified Loader, Host Weight Manager, and Offloader
-(RFC #9536 / RFC #9874).
+(RFC #9536, startup RFC #9874 and loader RFC #9875).
+
+## Structure construction and checkpoint reads
+
+`StructureContext` is a process-wide, single-use context. Entering it installs
+parameter registration and module transfer hooks. Registered parameters retain
+their identity, ties and attributes on the meta device. Buffers remain real.
+Constructors can still allocate temporary tensors before registration.
+The unified loader rejects vLLM `SharedWeightParameter` before registration,
+including on meta. Its separately stored partitions are invisible to the
+catalog and writer. Use the legacy backend for models requiring this container.
+Nested constructors must reuse the outer context. Enter after worker creation.
+Do not hold a context across fork. On platforms with `os.register_at_fork`,
+the child restores inherited hooks and starts without an active context or
+trusted reader scope.
+
+`seal()` restores module hooks while keeping the checkpoint read guard active.
+Previously captured module methods follow the current construction phase.
+Retained readers, handles and slices use the active startup’s trust scope.
+Readers may inspect safetensors headers. Only a thread inside `trap.trusted()`
+may read checkpoint payloads through the guarded APIs. Call `check_violations()`
+at phase boundaries to catch reads even when a constructor swallowed the
+original exception. `close()` restores hooks, releases the context and returns
+up to 64 recent blocked reads (API, caller location, thread ID and status).
+Allowed calls are not logged. Cleanup preserves the original exception.
+
+An import can bind a reader during module creation and change it during
+execution. The guard tracks the final reader, preserves unrelated assignments
+and deletions, and hands off execution to the active guard if a new startup
+begins while the module is being created.
+
+Outside a context the guard does not restrict reads. Inside it, the guarded
+APIs and their module-level aliases include the following.
+
+- `torch.load`, `torch.serialization.load` and, during construction, real
+  tensors passed to `nn.Module.load_state_dict`.
+- `safetensors.torch.load` and `load_file`. Both `safetensors.safe_open`
+  and `safetensors.torch.safe_open` permit `keys`, `metadata`, `offset_keys`
+  and slice shape/dtype inspection. `get_tensor`, `get_tensors` and indexing
+  the result of `get_slice` require trust.
+- `from_pretrained` on Transformers `PreTrainedModel` and `_BaseAutoModelClass`,
+  Diffusers `ModelMixin` and `DiffusionPipeline`, and `from_single_file` on
+  `FromOriginalModelMixin`, including subclass overrides.
+
+The guard cannot prevent arbitrary file I/O.
+
+See `tests/diffusion/weight_management/loader/test_context.py`,
+`test_context_gpu.py` and `test_trap.py` for lifecycle and read enforcement.
 
 ## Backend selection and runtime ownership
 
@@ -39,6 +86,135 @@ A successful unified startup returns a `WeightRuntime`. The runner owns it
 until `close_weight_runtime()` releases the model, catalog and offload runtime.
 Startup errors derive from `WeightManagementError` and use the
 `[weight-management]` prefix. The existing rendezvous keys are unchanged.
+
+## Component ownership and tensor manifests
+
+`declare_components()` describes component roots on a pipeline. In the absence
+of declarations, `build_catalog()` uses the pipeline's discovery methods and
+conventional module attributes. It walks parameters and buffers, carves nested
+roots out of their parents, and groups aliases of the same tensor. A rank with
+no local tensors for a component omits that component from its entries.
+
+Tensor sources follow object identity across aliases. Quantization must cover
+all bindings of a replaced tensor. Repeated blocks and fixed adapter targets
+belong to their declaring component after carving. An explicit LoRA scan
+root can span multiple owners without taking ownership of their weights.
+
+Call `require_complete()` before allocation to reject missing or ambiguous
+owners and incompatible dtypes together. `catalog(pipeline)` retrieves the
+registered catalog. In unified mode, component and repeated-block queries
+use that catalog. In legacy mode they evaluate the caller's original callback.
+The registry uses weak keys so its lifetime follows the pipeline. Pipelines
+must support weak references, as standard `nn.Module` instances do.
+A catalog is a snapshot. Call `invalidate_catalog(pipeline)` before structural
+edits outside planned loading, then rebuild it. Each `build_catalog()` retires
+the previous snapshot before validation, preserving component declarations.
+A retired catalog cannot produce a new expected manifest.
+
+Aliases require the same tensor object. Distinct views sharing storage have
+separate records. All source paths for an object must agree on its binding.
+Quantization outputs must name the canonical replacement module. An FP8 weight
+and its FP32 scale can coexist. `require_complete()` checks reported dtype
+violations, without requiring a uniform component or tensor-kind dtype.
+Layout digests sort entries by canonical name and use the qualified PyTorch
+dtype spelling, such as `torch.float8_e4m3fn`.
+
+`expected_manifest()` describes the layout before allocation. A strided
+tensor's storage span includes gaps and is zero for an empty dimension.
+Write groups describe which tensors must be written together. Digests compare
+metadata without reading tensor payloads. A `FinalManifest` also carries live
+tensor references and cannot be serialized.
+
+See `tests/diffusion/weight_management/loader/test_catalog.py`,
+`test_query_api.py` and `test_manifest.py` for ownership, lookup and layout cases.
+
+## Host layout planning
+
+`host.build_layout()` combines an expected manifest with the placement
+plan's `HostRequest` before allocating weight storage. Each requested tensor
+must have a canonical name, one transfer unit and the same component in
+both inputs. Aliases refer to the canonical extent.
+
+Local files group tensors by component and dtype. Their headers record
+strides and aliases alongside the data offsets. The local layout fingerprint
+excludes capacity estimates and shard coordinates. A fingerprint alone
+cannot establish that workers hold the same weight values or can share
+memory. Unknown final shapes, finalization replacements or unsupported
+local dtypes make local storage private.
+
+For sharded units, `flatten_shard_unit()` divides each dtype group into
+equal whole-element segments, padding the last segment as needed. Host
+groups start on page boundaries. The layout reports pages touched by
+the local segment separately from cold-start, staging and transient
+requirements. A thin load writes only owned ranges and requires fixed
+tensor layouts. A full load reserves space for all segments before trimming.
+Group binding checks the planned rank and size against the process group.
+
+## Host storage
+
+`PrivateHostStorage` maps local files and exposes tensor views into them.
+A declared local replacement can require rebuilding every private file.
+Admission counts the original mappings and a second set of page-rounded
+mappings, allowing one additional page per declared replacement for
+changes in dtype grouping. Transient demand also covers the combined
+page-rounded replacement tensors. Before allocating the second set,
+sealing verifies both limits, the original aliases and the live bindings.
+
+`ShardHostStorage` reports tensor-relative write intervals for thin loads.
+For a full load, sealing checks the finalized layout and discards pages
+outside the owned ranges. Only pages completely outside an owned range
+can be discarded.
+
+Mappings use Linux fork protection. File descriptors held by the host
+storage layer are released in forked children. The memory report separates
+mapped bytes by storage type from the process's proportional set size
+(PSS). Summing mapped bytes across ranks can count shared pages repeatedly.
+
+These APIs leave backend selection unchanged. See
+[RFC #9876, section 4](https://github.com/vllm-project/vllm-omni/issues/9876)
+and `tests/diffusion/weight_management/host/`.
+
+## Host descriptor handoff
+
+`host.protocol` exchanges versioned messages over Linux Unix-domain
+`SOCK_SEQPACKET` sockets. The sender retains its file descriptors. The
+receiver owns newly received descriptors and must close them when done.
+A handoff or producer grant uses ordered batches of up to 64 files. Invalid
+batches release partial results. Forked children close their inherited copies.
+The transport does not elect a writer, verify file contents or map weights.
+
+See `tests/diffusion/weight_management/host/test_protocol.py`.
+
+## Host ownership and admission
+
+Workers exchange local capacity, deployment identity and rank coordinates
+before allocation. Rank zero proposes a fresh startup ID for each replica.
+Workers with matching local kernel identities, content and layouts form
+sharing sets. A representative elects a writer for each set. If a tensor
+parallel write spans multiple sets, the ranks agree on a common startup
+owner before assigning producers. Ineligible local files use private storage.
+Sharded files retain their rank-local intervals.
+
+The host manager counts shared files once per host and includes private
+files, shard pages, cold-start space, staging and transient demand. It uses
+the lowest available capacity reported on that host. With no usable
+observation it logs a warning and skips the capacity check. The replica
+must confirm admission before workers allocate weight storage.
+
+The coordinator distributes disjoint producer grants and seals the local
+files after all assigned writes complete. Waiters validate the final
+manifest and map sealed files read-only. The current owner releases
+listeners, descriptors and mappings on failure or shutdown. If owner
+cleanup fails, subsequent startup in that process is rejected.
+
+For pre-sharded checkpoint binding, callers may supply the selected keys
+and files. If an encoder cannot use those bindings, the DiT retry keeps
+the same choices.
+
+These changes leave the legacy default and CLI unchanged. See
+[RFC #9876, sections 5–11](https://github.com/vllm-project/vllm-omni/issues/9876)
+and the host tests for admission, coupled elections, producer grants and
+multiprocess cleanup.
 
 ## Candidate invariants
 
@@ -92,3 +268,15 @@ precedence, translation and schema checks.
 The [JSON schema](../../../user_guide/diffusion/diffusion-offload-policy.schema.json)
 describes policy documents. The runtime parser also enforces Python integer
 types for counts, where JSON Schema accepts integral floats.
+
+## Host identity and capacity
+
+`host.record.read_local_record()` samples one rank without allocating weights.
+The boot ID, network and PID namespace identities, memory cgroup identity and
+effective UID form a local key only when the kernel can seal a memory file.
+Missing identity evidence disables sharing for that record.
+
+Capacity is a separate observation. The sampler takes the smallest readable
+headroom among visible cgroup ancestors with finite limits, accounting for
+reclaimable file pages. Without a usable limit it tries MemAvailable. Missing
+capacity remains unknown. See `tests/diffusion/weight_management/host/test_record.py`.

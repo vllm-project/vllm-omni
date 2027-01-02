@@ -177,6 +177,7 @@ def test_step_error_mapping_matches_rfc_table():
         "point0_topology": GroupConfirmationError,
         "point1_fingerprints": GroupConfirmationError,
         "confirm": GroupConfirmationError,
+        "point1_cohorts": GroupConfirmationError,
         "point1_elections": GroupConfirmationError,
         "admit": GroupConfirmationError,
         "point2_ready": GroupConfirmationError,

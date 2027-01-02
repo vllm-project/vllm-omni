@@ -104,6 +104,9 @@ EXCLUDED_MODELS = [
     # Requires camera/action assets and persistent AR state; covered by its
     # dedicated CPU contract tests and manual real-checkpoint smoke tests instead.
     "ABotWorldCausalPipeline",
+    # Native scene checkpoints and RGB geometry chunks have no tiny builder;
+    # covered by tests/diffusion/models/matrix_game4 and benchmark_matrix_game4.py.
+    "MatrixGame4Pipeline",
     # Requires full MiniMax-H3 FL2VA weights, the TaoMate LoRA, and AR sessions;
     # covered by tests/diffusion/models/taomate_h3 and manual real-checkpoint E2E.
     "TaoMateH3Pipeline",
@@ -114,6 +117,8 @@ EXCLUDED_MODELS = [
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.
     "Magi2Pipeline",
+    # The released checkpoint needs multiple GPUs. See tests/diffusion/models/magi2/.
+    "Magi2VideoPipeline",
     # Native checkpoint (no Diffusers layout) loaded from three Hub repos; covered by
     # tests/diffusion/models/kyutai_aura and the reference parity run in the recipe.
     "KyutaiAuraPipeline",
@@ -149,6 +154,7 @@ EXCLUDED_MODELS = [
     "Gr00tN1d7Pipeline",
     "Alpamayo2EdgePipeline",
     "Alpamayo2SuperPipeline",
+    "DM1FlashPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     "SanaWmPipeline",

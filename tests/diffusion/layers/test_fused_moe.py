@@ -123,7 +123,7 @@ class TestFusedMoEFactory:
             SimpleNamespace(FusedMoEFactory=mock_vllm_fused_moe),
         )
 
-        result = fused_moe.FusedMoE(prefix="test", a=1, reduce_results=True)
+        result = fused_moe.FusedMoE(prefix="test", a=1, reduce_results=True, local_weights=None)
 
         assert result is mock_runner
         mock_platform.prepare_diffusion_op_runtime.assert_called_once_with("fused_moe")

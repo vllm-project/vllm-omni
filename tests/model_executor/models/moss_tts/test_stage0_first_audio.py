@@ -15,14 +15,18 @@ from vllm_omni.model_executor.models.moss_tts.modeling_moss_tts_talker import Mo
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+class _Owner(SimpleNamespace):
+    pass
+
+
 def early_state():
-    owner = SimpleNamespace(
+    owner = _Owner(
         model=SimpleNamespace(audio_pad_token_id=16, audio_assistant_slot_token_id=7),
         vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096, logits_processors=None)),
     )
     state = MossEarlyFirstAudioState(owner, None)
     owner._first_audio_sender = object()
-    return state
+    return state, owner
 
 
 @pytest.mark.parametrize("batch_prefill", [False, True])
@@ -49,7 +53,7 @@ def test_only_completed_prefill_arms_first_audio_including_prefix_hits(
 
 
 def test_owned_first_codes_batch_reorder_and_one_time_promise(mocker):
-    state = early_state()
+    state, _owner = early_state()
     state.record_prefill("b", SamplingParams(max_tokens=10), prompt_len=4)
     publish = mocker.patch.object(state, "_publish", return_value=["b"])
     codes = torch.tensor([[1, 2], [3, 4], [5, 6]])
@@ -81,7 +85,7 @@ def test_owned_first_codes_batch_reorder_and_one_time_promise(mocker):
     [([16, 16], 7, False), ([1, 2], 9, False), ([1, 2], 7, True), ([16, 16], None, False), ([1, 2], None, True)],
 )
 def test_stop_and_non_audio_tokens_do_not_promise_pcm(codes, token, valid, mocker):
-    state = early_state()
+    state, _owner = early_state()
     state.record_prefill("a", SamplingParams(max_tokens=10), prompt_len=4)
     publish = mocker.patch.object(state, "_publish", return_value=["a"])
     state.after_mtp(["a"], torch.tensor([codes]), None if token is None else torch.tensor([token]))
@@ -90,7 +94,7 @@ def test_stop_and_non_audio_tokens_do_not_promise_pcm(codes, token, valid, mocke
 
 
 def test_rejected_route_and_cancel_keep_regular_path(mocker):
-    state = early_state()
+    state, _owner = early_state()
     state.record_prefill("a", SamplingParams(max_tokens=10), prompt_len=4)
     publish = mocker.patch.object(state, "_publish", return_value=[])
     state.after_mtp(["a"], torch.tensor([[1, 2]]), torch.tensor([7]))
@@ -102,7 +106,7 @@ def test_rejected_route_and_cancel_keep_regular_path(mocker):
 
 
 def test_cap_one_and_unbound_route_do_not_arm_first_audio():
-    state = early_state()
+    state, _owner = early_state()
     state.record_prefill("a", SamplingParams(max_tokens=1), prompt_len=4)
     state.owner._first_audio_sender = None
     state.record_prefill("b", SamplingParams(max_tokens=10), prompt_len=4)
@@ -121,7 +125,7 @@ def test_cap_one_and_unbound_route_do_not_arm_first_audio():
     ],
 )
 def test_first_token_stop_matches_effective_sampling_params(stop_ids, eos, ignore_eos, eligible, mocker):
-    state = early_state()
+    state, _owner = early_state()
     params = SamplingParams(max_tokens=10, stop_token_ids=stop_ids, ignore_eos=ignore_eos)
     params.update_from_generation_config({}, eos_token_id=eos)
     state.record_prefill("a", params, prompt_len=4)
@@ -134,7 +138,7 @@ def test_first_token_stop_matches_effective_sampling_params(stop_ids, eos, ignor
 
 @pytest.mark.parametrize("prompt_len,eligible", [(4094, True), (4095, False)])
 def test_context_limit_leaves_first_frame_on_regular_path(prompt_len, eligible):
-    state = early_state()
+    state, _owner = early_state()
     state.record_prefill("a", SamplingParams(max_tokens=10), prompt_len=prompt_len)
     assert ("a" in state.waiting) == eligible
 
@@ -153,20 +157,20 @@ def test_context_limit_leaves_first_frame_on_regular_path(prompt_len, eligible):
     ],
 )
 def test_constrained_requests_keep_regular_delivery(overrides):
-    state = early_state()
+    state, _owner = early_state()
     state.record_prefill("a", SamplingParams(max_tokens=10, **overrides), prompt_len=4)
     assert not state.waiting
 
 
 def test_custom_logits_processors_keep_regular_delivery():
-    state = early_state()
+    state, _owner = early_state()
     state.owner.vllm_config.model_config.logits_processors = ["custom.Processor"]
     state.record_prefill("a", SamplingParams(max_tokens=10), prompt_len=4)
     assert not state.waiting
 
 
 def test_mixed_batch_only_publishes_unconstrained_request(mocker):
-    state = early_state()
+    state, _owner = early_state()
     for request_id, stops in [("stop", [7]), ("normal", [9])]:
         state.record_prefill(request_id, SamplingParams(max_tokens=10, stop_token_ids=stops), prompt_len=4)
     publish = mocker.patch.object(state, "_publish", side_effect=lambda ids, *_: ids)
