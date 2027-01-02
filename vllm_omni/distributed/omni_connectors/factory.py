@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import os
 from collections.abc import Callable
@@ -15,8 +15,8 @@ except ImportError:
     import sys
 
     sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-    from omni_connectors.connectors.base import OmniConnectorBase
-    from omni_connectors.utils.config import ConnectorSpec
+    from omni_connectors.connectors.base import OmniConnectorBase  # type: ignore[no-redef]
+    from omni_connectors.utils.config import ConnectorSpec  # type: ignore[no-redef]
 
 logger = get_connector_logger(__name__)
 
@@ -64,7 +64,11 @@ def _create_mooncake_store_connector(config: dict[str, Any]) -> OmniConnectorBas
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.mooncake_store_connector import MooncakeStoreConnector
+        from omni_connectors.connectors.mooncake_store_connector import (
+            MooncakeStoreConnector as _MooncakeStoreConnector,
+        )
+
+        return _MooncakeStoreConnector(config)
     return MooncakeStoreConnector(config)
 
 
@@ -89,7 +93,9 @@ def _create_yuanrong_connector(config: dict[str, Any]) -> OmniConnectorBase:
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.yuanrong_connector import YuanrongConnector
+        from omni_connectors.connectors.yuanrong_connector import YuanrongConnector as _YuanrongConnector
+
+        return _YuanrongConnector(config)
     return YuanrongConnector(config)
 
 
@@ -112,7 +118,11 @@ def _create_mooncake_transfer_engine_connector(config: dict[str, Any]) -> OmniCo
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.mooncake_transfer_engine_connector import MooncakeTransferEngineConnector
+        from omni_connectors.connectors.mooncake_transfer_engine_connector import (
+            MooncakeTransferEngineConnector as _MooncakeTransferEngineConnector,
+        )
+
+        return _MooncakeTransferEngineConnector(config)
     return MooncakeTransferEngineConnector(config)
 
 
@@ -123,8 +133,25 @@ def _create_mori_transfer_engine_connector(config: dict[str, Any]) -> OmniConnec
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.mori_transfer_engine_connector import MoriTransferEngineConnector
+        from omni_connectors.connectors.mori_transfer_engine_connector import (
+            MoriTransferEngineConnector as _MoriTransferEngineConnector,
+        )
+
+        return _MoriTransferEngineConnector(config)
     return MoriTransferEngineConnector(config)
+
+
+def _create_rust_shm_connector(config: dict[str, Any]) -> OmniConnectorBase:
+    try:
+        from .connectors.rust_shm_connector import RustShmConnector
+    except ImportError:
+        import sys
+
+        sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
+        from omni_connectors.connectors.rust_shm_connector import RustShmConnector as _RustShmConnector
+
+        return _RustShmConnector(config)
+    return RustShmConnector(config)
 
 
 def _create_nixl_connector(config: dict[str, Any]) -> OmniConnectorBase:
@@ -134,7 +161,9 @@ def _create_nixl_connector(config: dict[str, Any]) -> OmniConnectorBase:
         import sys
 
         sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-        from omni_connectors.connectors.nixl_connector import NixlConnector
+        from omni_connectors.connectors.nixl_connector import NixlConnector as _NixlConnector
+
+        return _NixlConnector(config)
     return NixlConnector(config)
 
 
@@ -142,6 +171,7 @@ def _create_nixl_connector(config: dict[str, Any]) -> OmniConnectorBase:
 OmniConnectorFactory.register_connector("MooncakeStoreConnector", _create_mooncake_store_connector)
 OmniConnectorFactory.register_connector("MooncakeTransferEngineConnector", _create_mooncake_transfer_engine_connector)
 OmniConnectorFactory.register_connector("SharedMemoryConnector", _create_shm_connector)
+OmniConnectorFactory.register_connector("RustShmConnector", _create_rust_shm_connector)
 OmniConnectorFactory.register_connector("YuanrongConnector", _create_yuanrong_connector)
 OmniConnectorFactory.register_connector("YuanrongTransferEngineConnector", _create_yuanrong_transfer_engine_connector)
 OmniConnectorFactory.register_connector("MoriTransferEngineConnector", _create_mori_transfer_engine_connector)

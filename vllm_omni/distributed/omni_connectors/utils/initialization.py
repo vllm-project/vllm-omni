@@ -3,6 +3,7 @@
 
 """Utilities for OmniConnector configuration and validation."""
 
+import hashlib
 import json
 import os
 import uuid
@@ -81,6 +82,99 @@ def compute_connector_zmq_port(
     return port
 
 
+_RUST_SHM_ROLE_MAP = {
+    "sender": "writer",
+    "writer": "writer",
+    "receiver": "reader",
+    "reader": "reader",
+}
+
+
+def validate_rust_shm_stage_edges(connectors: dict[tuple[str, str], ConnectorSpec], stage_id: int | str) -> None:
+    """Reject unsupported middle-stage or branched/multi-writer RustShmConnector topologies."""
+    target_stage = str(stage_id)
+    incoming = [spec for (_, to_stage), spec in connectors.items() if to_stage == target_stage]
+    outgoing = [spec for (from_stage, _), spec in connectors.items() if from_stage == target_stage]
+    if not any(spec.name == "RustShmConnector" for spec in (*incoming, *outgoing)):
+        return
+    if incoming and outgoing:
+        raise ValueError(
+            f"RustShmConnector does not support middle stage {stage_id} with both incoming and outgoing edges"
+        )
+    if len(incoming) > 1 or len(outgoing) > 1:
+        raise ValueError(f"RustShmConnector does not support branched or multi-writer edges for stage {stage_id}")
+
+
+def compute_rust_shm_name(
+    *,
+    wakeup_scope: str,
+    from_stage: int | str,
+    to_stage: int | str,
+    channel: Literal["stage", "kv"],
+    replica_id: int = 0,
+    rank: int = 0,
+) -> str:
+    """Return a deterministic POSIX SHM name for one RustShmConnector edge."""
+    if not isinstance(wakeup_scope, str) or not wakeup_scope:
+        raise ValueError("RustShmConnector requires a non-empty wakeup_scope")
+    if channel not in {"stage", "kv"}:
+        raise ValueError(f"Unsupported RustShmConnector channel: {channel!r}")
+    from_id = int(from_stage)
+    to_id = int(to_stage)
+    rep = int(replica_id)
+    rk = int(rank)
+    if from_id < 0 or to_id < 0 or rep < 0 or rk < 0:
+        raise ValueError(
+            f"RustShmConnector ids must be non-negative: "
+            f"from_stage={from_id}, to_stage={to_id}, replica_id={rep}, rank={rk}"
+        )
+    if channel == "stage" and rk != 0:
+        raise ValueError(f"RustShmConnector stage channel supports leader rank 0 only, got rank={rk}")
+    canonical = json.dumps([wakeup_scope, from_id, to_id, channel, rep, rk], separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+    return f"/omni_rshm_{digest}"
+
+
+def _resolve_rust_shm_spec(
+    extra: dict[str, Any],
+    *,
+    role: str | None,
+    purpose: ConnectorPurpose,
+    local_rank: int,
+    replica_id: int,
+) -> ConnectorSpec:
+    raw_role = role if role is not None else extra.get("role")
+    norm_role = _RUST_SHM_ROLE_MAP.get(str(raw_role).lower()) if raw_role is not None else None
+    if norm_role is None:
+        raise ValueError(f"RustShmConnector requires role in sender/receiver/writer/reader, got {raw_role!r}")
+    extra["role"] = norm_role
+    channel: Literal["stage", "kv"] = "kv" if purpose == "kv_transfer" else "stage"
+    extra["channel"] = channel
+    if channel == "kv":
+        raw_rank_mapping = extra.get("rank_mapping")
+        rank_mapping: dict[str, Any] = raw_rank_mapping if isinstance(raw_rank_mapping, dict) else {}
+        from_tp = int(extra.pop("from_tp", rank_mapping.get("from_tp", 1)))
+        to_tp = int(extra.pop("to_tp", rank_mapping.get("to_tp", 1)))
+        if from_tp != to_tp:
+            raise ValueError(f"RustShmConnector KV channel requires equal TP, got from_tp={from_tp}, to_tp={to_tp}")
+    elif local_rank != 0:
+        raise ValueError(f"RustShmConnector stage channel supports leader rank 0 only, got local_rank={local_rank}")
+    if not extra.get("shm_name"):
+        from_stage = extra.get("from_stage")
+        to_stage = extra.get("to_stage")
+        if from_stage is None or to_stage is None:
+            raise ValueError("RustShmConnector requires from_stage and to_stage to derive shm_name")
+        extra["shm_name"] = compute_rust_shm_name(
+            wakeup_scope=str(extra.get("wakeup_scope") or ""),
+            from_stage=from_stage,
+            to_stage=to_stage,
+            channel=channel,
+            replica_id=replica_id,
+            rank=local_rank,
+        )
+    return ConnectorSpec(name="RustShmConnector", extra=extra)
+
+
 def resolve_connector_spec(
     spec: ConnectorSpec,
     *,
@@ -95,6 +189,14 @@ def resolve_connector_spec(
     extra["stage_id"] = stage_id
     if role is not None:
         extra["role"] = role
+    if spec.name == "RustShmConnector":
+        return _resolve_rust_shm_spec(
+            extra,
+            role=role,
+            purpose=purpose,
+            local_rank=local_rank,
+            replica_id=replica_id,
+        )
     if spec.name not in TRANSFER_ENGINE_CONNECTOR_NAMES:
         return ConnectorSpec(name=spec.name, extra=extra)
 
@@ -173,12 +275,12 @@ def create_connectors_from_config(
     for edge_key, connector_spec in connectors_config.items():
         from_stage, to_stage = edge_key
         try:
-            if connector_spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES:
+            if connector_spec.name in TRANSFER_ENGINE_CONNECTOR_NAMES or connector_spec.name == "RustShmConnector":
                 extra = dict(connector_spec.extra) if connector_spec.extra else {}
                 try:
                     from_stage_id = int(from_stage)
                 except (TypeError, ValueError) as exc:
-                    raise ValueError(f"Transfer-engine stage id must be an integer, got {from_stage!r}") from exc
+                    raise ValueError(f"Edge stage id must be an integer, got {from_stage!r}") from exc
 
                 is_orchestrator = str(caller_stage_id) == "orchestrator"
                 local_rank = 0 if is_orchestrator else get_connector_local_rank()
@@ -206,7 +308,9 @@ def create_connectors_from_config(
                 )
                 connector = OmniConnectorFactory.create_connector(resolved_spec)
             else:
-                connector = OmniConnectorFactory.create_connector(connector_spec)
+                connector = OmniConnectorFactory.create_connector(
+                    ConnectorSpec(name=connector_spec.name, extra=dict(connector_spec.extra or {}))
+                )
             connectors[edge_key] = connector
             logger.info(
                 "Created connector for %s -> %s: %s",
@@ -452,7 +556,7 @@ def load_omni_transfer_config(
     # extra still wins. A caller with no scope keeps one UUID for this load.
     wakeup_scope = deployment_scope or uuid.uuid4().hex
     for spec in connectors.values():
-        if spec.name == "SharedMemoryConnector":
+        if spec.name in {"SharedMemoryConnector", "RustShmConnector"}:
             spec.extra.setdefault("wakeup_scope", wakeup_scope)
     config = OmniTransferConfig(connectors=connectors)
 
@@ -594,6 +698,8 @@ def resolve_omni_kv_config_for_stage(
     omni_from = None
     omni_to = None
 
+    validate_rust_shm_stage_edges(transfer_cfg.connectors, stage_id)
+
     # Prioritize outgoing (Sender) if exists, else check incoming (Receiver).
     # Inject direction-specific role so the connector initializes correctly.
     if outgoing:
@@ -607,6 +713,9 @@ def resolve_omni_kv_config_for_stage(
         to_s, spec = outgoing[0]
         omni_conn_cfg = {"type": spec.name, **(spec.extra or {})}
         omni_conn_cfg.setdefault("role", "sender")
+        if spec.name == "RustShmConnector":
+            omni_conn_cfg["from_stage"] = int(stage_id_str)
+            omni_conn_cfg["to_stage"] = int(to_s)
         omni_from = stage_id_str
         omni_to = str(to_s)
     elif incoming:
@@ -615,6 +724,9 @@ def resolve_omni_kv_config_for_stage(
         from_s, spec = incoming[0]
         omni_conn_cfg = {"type": spec.name, **(spec.extra or {})}
         omni_conn_cfg.setdefault("role", "receiver")
+        if spec.name == "RustShmConnector":
+            omni_conn_cfg["from_stage"] = int(from_s)
+            omni_conn_cfg["to_stage"] = int(stage_id_str)
         omni_from = str(from_s)
         omni_to = stage_id_str
 

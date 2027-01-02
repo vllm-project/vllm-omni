@@ -864,9 +864,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
         Returns list of request IDs successfully enqueued.
         """
-        if self._omni_connector is None:
-            logger.debug("[Stage-%s] send_full_payload_outputs: connector is None, skip", self._stage_id)
-            return []
         if not self.is_data_transfer_rank():
             logger.debug(
                 "[Stage-%s] send_full_payload_outputs: not data_transfer_rank (rank=%s), skip",
@@ -874,6 +871,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 self._local_rank,
             )
             return list(outputs.keys())
+        if self._omni_connector is None:
+            logger.debug("[Stage-%s] send_full_payload_outputs: connector is None, skip", self._stage_id)
+            return []
         sent_ids: list[str] = []
         next_stage_id = self._next_stage_id
         for req_id, value in outputs.items():
@@ -1030,11 +1030,11 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         ``connector.put()`` is done by the background save thread.
         Non-KV data is identical across TP ranks; only rank 0 sends.
         """
+        if not self.is_data_transfer_rank():
+            return True
         if self._omni_connector is None:
             logger.warning("[Stage-%s] send_chunk: connector is None", self._stage_id)
             return False
-        if not self.is_data_transfer_rank():
-            return True
         raw_req_id = getattr(request, "request_id", None) or getattr(request, "req_id", None)
         if not isinstance(raw_req_id, str):
             logger.warning("[Stage-%s] send_chunk: missing request_id", self._stage_id)
@@ -2109,10 +2109,12 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         D2H copies across requests. Models without one retain the scalar
         builder contract.
         """
-        if not entries or self._omni_connector is None:
+        if not entries:
             return 0
         if not self.is_data_transfer_rank():
             return len(entries)
+        if self._omni_connector is None:
+            return 0
 
         batch_func = getattr(self, "_custom_process_batch_func", None)
         if batch_func is None:

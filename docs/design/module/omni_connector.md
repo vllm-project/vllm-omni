@@ -75,3 +75,27 @@ from a request disappearing from the active batch.
   continuation of the same request, not a fresh retry.
 
 Lifecycle regressions live in `tests/worker/test_full_payload_lifecycle.py`.
+
+## Opt-in RustShmConnector
+
+`RustShmConnector` is registered lazily in `OmniConnectorFactory` as an opt-in
+Linux local SHM backend (`SharedMemoryConnector` remains the default).
+
+- **Deterministic naming & topology bounds:** `resolve_connector_spec` maps
+  `sender`/`receiver` to internal `writer`/`reader` and derives `/omni_rshm_<sha256[:24]>`
+  from `(wakeup_scope, from_stage, to_stage, channel, replica_id, rank)`. Stage
+  transport supports leader rank 0 only, and KV transport requires equal TP
+  (`from_tp == to_tp`); middle stages, branched/multi-writer edges, and
+  unequal-TP KV fail closed with `ValueError`.
+- **Visibility, exclusivity, and epoch loss:** Writers create SHM strictly with
+  `O_CREAT | O_EXCL` before acquiring a live exclusive `flock` marker under a
+  `0o700` `/dev/shm` directory keyed by `wakeup_scope`. Readers publish a live
+  exclusive `flock` marker and attach lazily when starting before the writer.
+  Staged writers refuse `put()` when the peer marker is absent or dead, and
+  readers fail closed on epoch loss (requiring a fresh `wakeup_scope` on
+  restart).
+- **Structured zero-copy payloads:** Codec 4 (`_CODEC_STRUCTURED`) encodes
+  nested `OmniPayload` and structured KV dicts via a msgpack skeleton plus
+  64B-aligned raw tensor views, bypassing `OmniSerde` and
+  `KVCacheTransferData.to_bytes()`/`to_gpu_tensor()` while retaining slot pins
+  through `_ShmSliceExporter`.

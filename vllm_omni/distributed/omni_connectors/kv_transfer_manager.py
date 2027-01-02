@@ -23,7 +23,7 @@ from vllm_omni.platforms import current_omni_platform
 from .factory import OmniConnectorFactory
 from .utils.config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec
 from .utils.env import expand_env_int
-from .utils.initialization import KV_RANK_PORT_STRIDE
+from .utils.initialization import KV_RANK_PORT_STRIDE, resolve_connector_spec
 from .utils.kv_utils import (
     KVTPTopology,
     build_rank_aware_recv_keys,
@@ -424,12 +424,19 @@ class OmniKVTransferManager:
 
         self._topo_config: _TransferTopoConfig | None = None
 
-        if config.need_send_cache and config.connector_config:
+        if config.connector_config and (
+            config.need_send_cache
+            or (config.need_recv_cache and config.connector_config.get("type") == "RustShmConnector")
+        ):
             try:
                 _ = self.connector
-                logger.info("Sender connector eagerly initialized")
+                logger.info("Connector eagerly initialized")
+            except ValueError:
+                if config.connector_config.get("type") == "RustShmConnector":
+                    raise
+                logger.warning("Failed to eagerly initialize connector", exc_info=True)
             except Exception as e:
-                logger.warning("Failed to eagerly initialize sender connector: %s", e)
+                logger.warning("Failed to eagerly initialize connector: %s", e)
 
     @property
     def tp_topology(self) -> KVTPTopology:
@@ -498,7 +505,7 @@ class OmniKVTransferManager:
         omni_kv = getattr(config, "omni_kv_config", None)
         if isinstance(omni_kv, dict) and omni_kv.get("stage_id") is None:
             connector = omni_kv.get("connector_config")
-            if isinstance(connector, dict) and connector.get("type") == "SharedMemoryConnector":
+            if isinstance(connector, dict) and connector.get("type") in {"SharedMemoryConnector", "RustShmConnector"}:
                 omni_kv = {**omni_kv, "stage_id": getattr(config, "stage_id", None)}
         has_companion = getattr(config, "cfg_kv_collect_func", None) is not None
         async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=has_companion)
@@ -545,9 +552,45 @@ class OmniKVTransferManager:
             if cfg and (c_type := cfg.get("type")):
                 try:
                     c_extra = {k: v for k, v in cfg.items() if k != "type"}
-                    if c_type == "SharedMemoryConnector" and self.config.stage_id is not None:
+                    spec: ConnectorSpec | None = None
+                    if c_type == "RustShmConnector":
+                        if self._tp_topo.source_tp_size != self._tp_topo.target_tp_size:
+                            raise ValueError(
+                                "RustShmConnector KV transfer requires equal TP, "
+                                f"got from_tp={self._tp_topo.source_tp_size}, to_tp={self._tp_topo.target_tp_size}"
+                            )
+                        from_s, to_s = self.send_stages if self.config.need_send_cache else self.recv_stages
+                        if from_s is not None and str(from_s).isdigit():
+                            c_extra.setdefault("from_stage", int(from_s))
+                        if to_s is not None and str(to_s).isdigit():
+                            c_extra.setdefault("to_stage", int(to_s))
+                        c_extra["from_tp"] = self._tp_topo.source_tp_size
+                        c_extra["to_tp"] = self._tp_topo.target_tp_size
+                        role = (
+                            "sender"
+                            if self.config.need_send_cache
+                            else ("receiver" if self.config.need_recv_cache else c_extra.get("role"))
+                        )
+                        stage_raw = self.config.stage_id
+                        if stage_raw is not None and str(stage_raw).isdigit():
+                            stage_id_int = int(stage_raw)
+                        elif role in {"sender", "writer"} and from_s is not None and str(from_s).isdigit():
+                            stage_id_int = int(from_s)
+                        elif to_s is not None and str(to_s).isdigit():
+                            stage_id_int = int(to_s)
+                        else:
+                            stage_id_int = -1
+                        spec = resolve_connector_spec(
+                            ConnectorSpec(name=c_type, extra=c_extra),
+                            stage_id=stage_id_int,
+                            role=str(role) if role is not None else None,
+                            purpose="kv_transfer",
+                            local_rank=self._tp_topo.local_rank,
+                            replica_id=get_omni_replica_id(),
+                        )
+                    if spec is None and c_type == "SharedMemoryConnector" and self.config.stage_id is not None:
                         c_extra.setdefault("stage_id", self.config.stage_id)
-                    if c_type in TRANSFER_ENGINE_CONNECTOR_NAMES:
+                    if spec is None and c_type in TRANSFER_ENGINE_CONNECTOR_NAMES:
                         base_port = expand_env_int(c_extra.get("zmq_port", 50051), "zmq_port")
                         c_extra["from_stage"] = (
                             str(self.config.from_stage) if self.config.from_stage is not None else "0"
@@ -579,19 +622,26 @@ class OmniKVTransferManager:
                             # the wrong process. Explicit sender_* YAML values
                             # are still preserved for standalone connector use.
 
-                    if c_type == "NixlConnector" and c_extra.get("role") == "receiver":
+                    if spec is None and c_type == "NixlConnector" and c_extra.get("role") == "receiver":
                         # This manager receives on the shared incoming edge;
                         # its YAML zmq_port belongs to the producer. NIXL treats
                         # an explicit zmq_port as a local listener, even for a
                         # receiver. Keep only the request-scoped sender_* endpoint.
                         c_extra.pop("zmq_port", None)
 
+                    final_spec = spec if spec is not None else ConnectorSpec(name=c_type, extra=c_extra)
                     logger.info(
                         "Initializing OmniConnector type=%s role=%s",
                         c_type,
-                        c_extra.get("role", "N/A"),
+                        final_spec.extra.get("role", "N/A"),
                     )
-                    self._connector = OmniConnectorFactory.create_connector(ConnectorSpec(name=c_type, extra=c_extra))
+                    self._connector = OmniConnectorFactory.create_connector(final_spec)
+                except ValueError:
+                    if c_type == "RustShmConnector":
+                        self._connector = False
+                        raise
+                    logger.exception("Failed to initialize OmniConnector")
+                    self._connector = False
                 except Exception:
                     logger.exception("Failed to initialize OmniConnector")
                     self._connector = False
@@ -760,8 +810,27 @@ class OmniKVTransferManager:
             metadata=metadata,
         )
 
+    @staticmethod
+    def _stage_structured_kv_payload(kv_data: KVCacheTransferData) -> dict[str, Any]:
+        layer_blocks = kv_data.layer_blocks
+        return {
+            "request_id": kv_data.request_id,
+            "block_ids": list(kv_data.block_ids),
+            "metadata": dict(kv_data.metadata) if isinstance(kv_data.metadata, dict) else kv_data.metadata,
+            "layer_blocks": {
+                "key_cache": [
+                    None if t is None else t.detach().cpu().contiguous() for t in layer_blocks.get("key_cache", [])
+                ],
+                "value_cache": [
+                    None if t is None else t.detach().cpu().contiguous() for t in layer_blocks.get("value_cache", [])
+                ],
+            },
+        }
+
     def _serialize_transfer_payload(self, kv_data: KVCacheTransferData) -> torch.Tensor | bytes | dict[str, Any]:
         """Serialize KV transfer data using the connector's fastest supported path."""
+        if getattr(self.connector, "supports_structured_kv", False):
+            return self._stage_structured_kv_payload(kv_data)
         if getattr(self.connector, "supports_raw_data", False):
             try:
                 return kv_data.to_gpu_tensor()
@@ -1475,8 +1544,13 @@ class OmniKVTransferManager:
             len(recv_key_pairs),
         )
 
+        get_wakeup_gen = getattr(self.connector, "get_wakeup_generation", None)
+        wait_for_change = getattr(self.connector, "wait_for_change", None)
+        supports_structured_kv = bool(getattr(self.connector, "supports_structured_kv", False))
+
         try:
             while True:
+                wake_gen = get_wakeup_gen() if callable(get_wakeup_gen) and callable(wait_for_change) else None
                 link_start = time.perf_counter()
                 for get_key, from_rank in list(pending_pairs):
                     rank_metadata: dict[str, Any] | None = None
@@ -1502,6 +1576,9 @@ class OmniKVTransferManager:
                         metadata=rank_metadata,
                     )
                     if not result:
+                        if getattr(self.connector, "is_closed", lambda: False)():
+                            logger.error("KV connector closed/lost epoch while receiving %s; aborting", request_id)
+                            return None, 0
                         continue
 
                     raw_data, size = result
@@ -1527,6 +1604,12 @@ class OmniKVTransferManager:
                         else:
                             data = KVCacheTransferData.from_bytes(raw_data.numpy().tobytes())
                     else:
+                        if supports_structured_kv:
+                            if not isinstance(raw_data, dict) or not isinstance(raw_data.get("layer_blocks"), dict):
+                                raise ValueError(f"Invalid structured KV payload for {request_id}")
+                            lb = raw_data["layer_blocks"]
+                            if not isinstance(lb.get("key_cache"), list) or not isinstance(lb.get("value_cache"), list):
+                                raise ValueError(f"Invalid structured KV layer_blocks for {request_id}")
                         data = raw_data
 
                     received_payloads[get_key] = (data, size)
@@ -1577,12 +1660,16 @@ class OmniKVTransferManager:
                     )
                     return payload, total_size
 
-                if time.time() - start_time > timeout:
+                elapsed_wait = time.time() - start_time
+                if elapsed_wait > timeout:
                     logger.error(f"Timeout waiting for KV cache for request {request_id} after {timeout}s")
                     return None, 0
 
-                time.sleep(poll_interval)
-                poll_interval = min(poll_interval * 2, max_poll_interval)
+                if wake_gen is not None and callable(wait_for_change):
+                    wait_for_change(wake_gen, timeout=min(max_poll_interval, max(0.0, timeout - elapsed_wait)))
+                else:
+                    time.sleep(poll_interval)
+                    poll_interval = min(poll_interval * 2, max_poll_interval)
 
         except KVPrefetchConsumeError:
             raise
