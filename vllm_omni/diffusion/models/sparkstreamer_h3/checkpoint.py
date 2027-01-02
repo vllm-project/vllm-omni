@@ -181,31 +181,6 @@ def load_writer_correction(path: str | Path) -> tuple[dict[str, torch.Tensor], d
     return tensors, manifest
 
 
-class _WriterSidecar(nn.Module):
-    def __init__(self, factors: list[tuple[torch.Tensor, torch.Tensor]], scale: float, *, device: torch.device):
-        super().__init__()
-        self.count, self.scale = len(factors), scale
-        for index, (A, B) in enumerate(factors):
-            for key, value in ((f"A{index}", A), (f"B{index}", B)):
-                tensor = value.detach().to(device=device, dtype=torch.bfloat16).contiguous()
-                self.register_parameter(key, nn.Parameter(tensor, requires_grad=False))
-
-    def forward(self, value: torch.Tensor) -> torch.Tensor:
-        buffers = self._parameters
-        value = value.to(buffers["A0"].dtype)
-        if self.count == 1:
-            return F.linear(F.linear(value, buffers["A0"]), buffers["B0"]) * self.scale
-        width = sum(buffers[f"B{index}"].shape[0] for index in range(self.count))
-        out = value.new_empty((*value.shape[:-1], width))
-        offset = 0
-        for index in range(self.count):
-            A, B = buffers[f"A{index}"], buffers[f"B{index}"]
-            stop = offset + B.shape[0]
-            out[..., offset:stop] = F.linear(F.linear(value, A), B)
-            offset = stop
-        return out * self.scale
-
-
 def _writer_hook(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any:
     if not _WRITING.get():
         return output
@@ -215,34 +190,6 @@ def _writer_hook(module: nn.Module, inputs: tuple[Any, ...], output: Any) -> Any
         delta = delta.to(base.dtype)
     result = base + delta
     return (result, *output[1:]) if isinstance(output, tuple) else result
-
-
-def _shard(
-    lora_a: torch.Tensor,
-    lora_b: torch.Tensor,
-    weight: torch.Tensor,
-    in_features: int,
-    blocks: list[int],
-    aggregate_out: int,
-    tp_rank: int,
-    tp_size: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    out_local, in_local = int(weight.shape[0]), int(weight.shape[1])
-    if (out_local, in_local) == (aggregate_out, in_features):
-        return lora_a, lora_b
-    if in_local == in_features and out_local * tp_size == aggregate_out:
-        parts, offset = [], 0
-        for width in blocks:
-            local = width // tp_size
-            parts.append(lora_b[offset + tp_rank * local : offset + (tp_rank + 1) * local])
-            offset += width
-        return lora_a, torch.cat(parts, 0).contiguous()
-    if out_local == aggregate_out and in_local * tp_size == in_features:
-        return lora_a[:, tp_rank * in_local : (tp_rank + 1) * in_local].contiguous(), lora_b
-    raise ValueError(
-        f"SGF+ writer correction cannot shard a {tuple(weight.shape)} weight for a "
-        f"{aggregate_out}x{in_features} module (blocks {blocks})"
-    )
 
 
 def install_writer_correction(
@@ -255,23 +202,13 @@ def install_writer_correction(
     rank = int(manifest["rank"])
     alpha = int(manifest.get("alpha", rank))
     scale = alpha / rank
-    tp_size = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
-    tp_rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-    try:
-        from vllm.distributed import get_tp_group
-
-        tp = get_tp_group()
-        tp_size, tp_rank = tp.world_size, tp.rank_in_group
-    except (ImportError, AssertionError):
-        pass
-
     modules = dict(transformer.named_modules())
     total_blocks = len(getattr(transformer, "blocks", ()))
     host_prefixes = tuple(f"blocks.{index}." for index in range(max(0, total_blocks - host_blocks), total_blocks))
-    pending: dict[str, list[tuple[str, torch.Tensor, torch.Tensor, int, list[int]]]] = {}
+    pending: dict[str, list[tuple[str, torch.Tensor, torch.Tensor]]] = {}
     for prefix, count in BLOCK_COUNTS:
         for index in range(count):
-            for suffix, (in_features, out_features) in TARGET_DIMS.items():
+            for suffix in TARGET_DIMS:
                 target = f"{prefix}.{index}.{suffix}"
                 key_a, key_b = f"{target}.lora_A.weight", f"{target}.lora_B.weight"
                 if key_a not in tensors:
@@ -283,7 +220,6 @@ def install_writer_correction(
                     "transformer_blocks.", "blocks."
                 )
                 slot = "plain"
-                blocks = [out_features]
                 if ".attn.to_" in native and native.rsplit(".", 1)[-1] in ("to_q", "to_k", "to_v"):
                     native, slot = native.rsplit(".", 1)
                     native += ".qkv_proj"
@@ -293,12 +229,11 @@ def install_writer_correction(
                     native, slot = native.removesuffix(".ff.net.0.proj") + ".mlp.fc1", "plain"
                     up, gate = B.chunk(2, 0)
                     B = torch.cat((gate, up), 0)
-                    blocks = [out_features // 2, out_features // 2]
                 elif native.endswith(".ff.net.2"):
                     native, slot = native.removesuffix(".ff.net.2") + ".mlp.fc2", "plain"
                 else:
                     raise ValueError(f"unsupported SparkStreamer target: {target}")
-                pending.setdefault(native, []).append((slot, A, B, out_features, blocks))
+                pending.setdefault(native, []).append((slot, A, B))
 
     installations = []
     for name, factors in pending.items():
@@ -310,19 +245,16 @@ def install_writer_correction(
         if module is None or not isinstance(weight, torch.Tensor) or hasattr(module, "sparkstreamer_writer"):
             raise ValueError(f"SparkStreamer native projection missing or already corrected: {name}")
         factors.sort(key=lambda item: {"to_q": 0, "to_k": 1, "to_v": 2, "plain": 0}[item[0]])
-        in_features = factors[0][1].shape[1]
-        aggregate_out = sum(out for _, _, _, out, _ in factors)
-        sharded = [
-            _shard(A, B, weight, in_features, blocks, aggregate_out, tp_rank, tp_size)
-            for _, A, B, _out, blocks in factors
-        ]
-        width = sum(B.shape[0] for _, B in sharded)
-        if width != int(weight.shape[0]):
-            raise ValueError(f"SGF+ writer correction covers {width} of {int(weight.shape[0])} output rows at {name}")
+        sharded, reduce_partial = _shard_factors(name, module, [(A, B) for _, A, B in factors])
+        rows, cols = getattr(module, "_packed_weight_shape", None) or weight.shape
+        if sum(B.shape[0] for _, B in sharded) != rows or any(A.shape[1] != cols for A, _ in sharded):
+            raise ValueError(f"SGF+ writer correction does not match logical shape {(rows, cols)} at {name}")
         device = torch.device("cpu") if host_blocks > 0 and name.startswith(host_prefixes) else weight.device
-        installations.append((module, sharded, device))
-    for module, factors, device in installations:
-        module.add_module("sparkstreamer_writer", _WriterSidecar(factors, scale, device=device))
+        installations.append((module, sharded, device, reduce_partial))
+    for module, factors, device, reduce_partial in installations:
+        module.add_module(
+            "sparkstreamer_writer", _StaticLoRASidecar(factors, scale, device=device, reduce_partial=reduce_partial)
+        )
         module.register_forward_hook(_writer_hook)
     return len(installations)
 

@@ -337,15 +337,14 @@ class SparkStreamerConfig:
         )
 
         if single_card:
-            updates: dict[str, Any] = dict(_SINGLE_CARD_DEFAULTS)
+            updates = {k: v for k, v in _SINGLE_CARD_DEFAULTS.items() if f"sparkstreamer_{k}" not in cfg}
             forced_fast = resolved.fast
             updates["fast"] = False
             if cfg.get("sparkstreamer_kv_offload") in (None, ""):
                 updates["kv_offload"] = "auto"
             resolved = replace(resolved, **updates)
             logger.info(
-                "[single-card] fast path off; DiT blocks streamed=%s mode=%s "
-                "adaln=host vae=layerwise encoder=layerwise kv=%s%s",
+                "[single-card] fast path off; DiT blocks streamed=%s mode=%s kv=%s%s",
                 resolved.offload_blocks,
                 resolved.offload_mode,
                 resolved.kv_offload,
@@ -392,7 +391,7 @@ def configure_single_card(model_config: Mapping[str, Any] | None = None) -> dict
     for field_name, target_value in _SINGLE_CARD_DEFAULTS.items():
         key = f"sparkstreamer_{field_name}"
         previous = cfg.get(key)
-        if previous != target_value:
+        if key not in cfg:
             applied[key] = {"from": previous, "to": target_value}
     if cfg.get("sparkstreamer_kv_offload") in (None, ""):
         applied["sparkstreamer_kv_offload"] = {"from": None, "to": "auto"}
@@ -416,3 +415,4 @@ def apply_runtime_config(cfg: SparkStreamerConfig) -> None:
     rope_prope.apply_runtime_config(cfg)
     block_sparse.apply_runtime_config(cfg)
     quantization.set_qat_gemm_backend(cfg.qat_gemm)
+    quantization.set_qat_triton_enabled(cfg.qat_triton)
