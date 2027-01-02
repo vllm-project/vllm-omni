@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import asdict
-from typing import Any
+from typing import Any, NamedTuple
 
 import msgspec
 import numpy as np
@@ -411,3 +411,100 @@ def test_from_params_preserves_nested_attention_schedule_alongside_flat_extra_ar
 
     assert converted.attention_schedule == expected.attention_schedule
     assert converted.extra_args == {"pipeline_specific": "kept"}
+
+
+class _Point(NamedTuple):
+    x: Any
+    y: Any
+
+
+class _OtherPoint(NamedTuple):
+    x: Any
+    y: Any
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "equal_bool_dict",
+        "equal_single_elem_tensor_dict",
+        "equal_multi_elem_tensor_list",
+        "equal_nested_dict_with_tensor_list",
+        "equal_tuple_with_tensor_and_dict",
+        "equal_namedtuple_with_tensor",
+        "equal_empty_containers",
+    ],
+)
+def test_from_params_accepts_equal_structured_container_extra_args(kind: str) -> None:
+    t_single = torch.tensor([1])
+    t_multi = torch.arange(2)
+    if kind == "equal_bool_dict":
+        nested_val: Any = {"enabled": True}
+        flat_val: Any = {"enabled": True}
+    elif kind == "equal_single_elem_tensor_dict":
+        nested_val = {"mask": t_single}
+        flat_val = {"mask": t_single.clone()}
+    elif kind == "equal_multi_elem_tensor_list":
+        nested_val = [t_multi]
+        flat_val = [t_multi.clone()]
+    elif kind == "equal_nested_dict_with_tensor_list":
+        nested_val = {"a": [t_multi]}
+        flat_val = {"a": [t_multi.clone()]}
+    elif kind == "equal_tuple_with_tensor_and_dict":
+        nested_val = (t_multi, {"k": [1, True]})
+        flat_val = (t_multi.clone(), {"k": [1, True]})
+    elif kind == "equal_namedtuple_with_tensor":
+        nested_val = _Point(t_multi, True)
+        flat_val = _Point(t_multi.clone(), True)
+    else:
+        nested_val = {"empty_list": [], "empty_tuple": ()}
+        flat_val = {"empty_list": [], "empty_tuple": ()}
+
+    nested = {"custom": nested_val}
+    params = _sampling_params(extra_args={"extra_args": nested, "custom": flat_val})
+
+    converted = OmniDiffusionSamplingParams.from_params(params)
+
+    assert list(converted.extra_args.keys()) == ["custom"]
+    assert list(nested.keys()) == ["custom"]
+    assert nested["custom"] is nested_val
+
+
+@pytest.mark.parametrize(
+    ("nested_val", "flat_val"),
+    [
+        ({"enabled": True}, {"enabled": 1}),
+        ({"enabled": 1}, {"enabled": True}),
+        ({"enabled": False}, {"enabled": 0}),
+        ({True: "x"}, {1: "x"}),
+        ({1: "x"}, {True: "x"}),
+        ({False: "x"}, {0: "x"}),
+        ({"mask": torch.tensor([1])}, {"mask": 1}),
+        ({"mask": 1}, {"mask": torch.tensor([1])}),
+        ({"mask": torch.tensor(1)}, {"mask": 1}),
+        ({"mask": torch.tensor(True)}, {"mask": True}),
+        ([torch.arange(2)], [torch.arange(2) + 1]),
+        ({"noise": torch.arange(2)}, {"noise": torch.arange(2) + 1}),
+        ({"a": [torch.arange(2)]}, {"a": [torch.arange(2) + 1]}),
+        ({"a": 1}, {"a": 1, "b": 2}),
+        ({"a": 1}, [("a", 1)]),
+        ([1, 2], (1, 2)),
+        ((1, 2), [1, 2]),
+        ([torch.arange(2)], torch.arange(2)),
+        (torch.arange(2), [torch.arange(2)]),
+        (_Point(1, 2), (1, 2)),
+        ((1, 2), _Point(1, 2)),
+        (_Point(1, True), _Point(1, 1)),
+        (_Point(1, 2), _OtherPoint(1, 2)),
+        ({"deep": {"items": [1, {"flag": True}]}}, {"deep": {"items": [1, {"flag": 1}]}}),
+        (
+            {"deep": {"items": [1, {"mask": torch.tensor([1])}]}},
+            {"deep": {"items": [1, {"mask": 1}]}},
+        ),
+    ],
+)
+def test_from_params_rejects_conflicting_structured_container_extra_args(nested_val: Any, flat_val: Any) -> None:
+    params = _sampling_params(extra_args={"extra_args": {"custom": nested_val}, "custom": flat_val})
+
+    with pytest.raises(ValueError, match="conflicting 'custom' values in extra_args"):
+        OmniDiffusionSamplingParams.from_params(params)

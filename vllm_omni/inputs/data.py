@@ -509,6 +509,31 @@ class OmniDiffusionSamplingParams:
         return cls(**params)
 
 
+def _mapping_contains_matching_key(mapping: Mapping[Any, Any], key: Any) -> bool:
+    """Check whether ``mapping`` contains ``key`` without conflating bool and numeric keys."""
+    if key not in mapping:
+        return False
+    if isinstance(key, (str, bytes, type(None), torch.Tensor, np.ndarray)):
+        return True
+    try:
+        matches_bool = key in (True, False)
+    except Exception:
+        return True
+    if not matches_bool:
+        return True
+    key_is_bool = isinstance(key, bool)
+    for candidate in mapping:
+        if isinstance(candidate, (torch.Tensor, np.ndarray)):
+            continue
+        try:
+            is_equal = bool(candidate == key)
+        except Exception:
+            continue
+        if is_equal and isinstance(candidate, bool) == key_is_bool:
+            return True
+    return False
+
+
 def _extra_args_values_equal(existing_val: Any, value: Any) -> bool:
     """Compare duplicate ``extra_args`` values safely without evaluating tensors/arrays as bool."""
     if isinstance(existing_val, bool) != isinstance(value, bool):
@@ -541,6 +566,40 @@ def _extra_args_values_equal(existing_val: Any, value: Any) -> bool:
         if existing_val.shape != value.shape or existing_val.dtype != value.dtype:
             return False
         return bool(np.array_equal(existing_val, value))
+    existing_is_mapping = isinstance(existing_val, Mapping)
+    value_is_mapping = isinstance(value, Mapping)
+    if existing_is_mapping or value_is_mapping:
+        if not (existing_is_mapping and value_is_mapping):
+            return False
+        if len(existing_val) != len(value):
+            return False
+        for key, existing_item in existing_val.items():
+            if not _mapping_contains_matching_key(value, key):
+                return False
+            if not _extra_args_values_equal(existing_item, value[key]):
+                return False
+        return True
+    existing_is_list = isinstance(existing_val, list)
+    value_is_list = isinstance(value, list)
+    if existing_is_list or value_is_list:
+        if not (existing_is_list and value_is_list):
+            return False
+        if len(existing_val) != len(value):
+            return False
+        return all(_extra_args_values_equal(a, b) for a, b in zip(existing_val, value))
+    existing_is_tuple = isinstance(existing_val, tuple)
+    value_is_tuple = isinstance(value, tuple)
+    if existing_is_tuple or value_is_tuple:
+        if not (existing_is_tuple and value_is_tuple):
+            return False
+        existing_is_namedtuple = hasattr(existing_val, "_fields")
+        if existing_is_namedtuple != hasattr(value, "_fields"):
+            return False
+        if existing_is_namedtuple and type(existing_val) is not type(value):
+            return False
+        if len(existing_val) != len(value):
+            return False
+        return all(_extra_args_values_equal(a, b) for a, b in zip(existing_val, value))
     return bool(existing_val == value)
 
 
