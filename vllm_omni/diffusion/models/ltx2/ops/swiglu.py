@@ -17,8 +17,8 @@ from ._numerics import mul_rn_f32, round_bf16_to_fp32
 _POINTWISE_BLOCK = 1024
 _BASE_TILE_ROWS = 16384
 _MAX_TILE_HIDDEN_ELEMENTS = _BASE_TILE_ROWS * 4 * 2048
-_FAILED_KEYS: set[tuple[int | None, int, int, int, int]] = set()
-_VERIFIED_KEYS: set[tuple[int | None, int, int, int, int]] = set()
+_FAILED_KEYS: set[tuple[int | None, int, int, tuple[int, ...]]] = set()
+_VERIFIED_KEYS: set[tuple[int | None, int, int, tuple[int, ...]]] = set()
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +108,21 @@ def _reference_tile(
     )
 
 
+def _tile_spans(rows: int, tile_rows: int) -> list[tuple[int, int]]:
+    """Split rows into ``_BASE_TILE_ROWS``-aligned bulk tiles plus any partial tail.
+
+    Merging a non-aligned remainder into a larger tile changes the tail GEMM row
+    count relative to Diffusers' 16384-row tiling, which can change cuBLAS's
+    BF16 reduction schedule on SM120.
+    """
+
+    aligned_rows = (rows // _BASE_TILE_ROWS) * _BASE_TILE_ROWS
+    spans = [(start, min(start + tile_rows, aligned_rows)) for start in range(0, aligned_rows, tile_rows)]
+    if aligned_rows < rows:
+        spans.append((aligned_rows, rows))
+    return spans
+
+
 def _launch(
     hidden_states: torch.Tensor,
     gate_weight: torch.Tensor,
@@ -118,10 +133,11 @@ def _launch(
     hidden = gate_weight.shape[0]
     flat = hidden_states.reshape(-1, dim)
     tile_rows = _tile_rows(flat.shape[0], hidden)
+    spans = _tile_spans(flat.shape[0], tile_rows)
+    workspace_rows = max(end - start for start, end in spans)
     output = torch.empty_like(flat)
-    workspace_gate = torch.empty((tile_rows, hidden), device=flat.device, dtype=flat.dtype)
-    for start in range(0, flat.shape[0], tile_rows):
-        end = min(start + tile_rows, flat.shape[0])
+    workspace_gate = torch.empty((workspace_rows, hidden), device=flat.device, dtype=flat.dtype)
+    for start, end in spans:
         tokens = end - start
         tile = flat[start:end]
         gate = workspace_gate[:tokens]
@@ -145,9 +161,12 @@ def _verify_edge_tiles(
     flat = hidden_states.reshape(-1, dim)
     actual = output.reshape(-1, dim)
     tile_rows = _tile_rows(flat.shape[0], gate_weight.shape[0])
-    starts = {0, ((flat.shape[0] - 1) // tile_rows) * tile_rows}
-    for start in starts:
-        end = min(start + tile_rows, flat.shape[0])
+    seen_sizes: set[int] = set()
+    for start, end in _tile_spans(flat.shape[0], tile_rows):
+        size = end - start
+        if size in seen_sizes:
+            continue
+        seen_sizes.add(size)
         # Match upstream's token tiling, not the optimized GEMM shape: changing
         # the matmul row count can change its reduction order and BF16 output.
         for reference_start in range(start, end, _SWIGLU_TILE_SIZE):
@@ -172,12 +191,12 @@ def try_swiglu_tiled_exact(
         return None
     rows = hidden_states.numel() // hidden_states.shape[-1]
     tile_rows = _tile_rows(rows, gate_weight.shape[0])
+    span_sizes = tuple(sorted({end - start for start, end in _tile_spans(rows, tile_rows)}))
     runtime_key = (
         hidden_states.device.index,
         hidden_states.shape[-1],
         gate_weight.shape[0],
-        tile_rows,
-        (rows - 1) % tile_rows + 1,
+        span_sizes,
     )
     if runtime_key in _FAILED_KEYS:
         return None
