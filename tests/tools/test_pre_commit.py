@@ -47,6 +47,39 @@ def test_gate_passes_on_current_tree():
     assert check_tts_adapter.main([]) == 0
 
 
+def test_denoise_progress_scheduler_typing(tmp_path: Path) -> None:
+    mypy = pytest.importorskip("mypy.api")
+    source = REPO_ROOT / "vllm_omni" / "diffusion" / "forward_context.py"
+    probe = tmp_path / "scheduler_probe.py"
+    probe.write_text(
+        """\
+from typing_extensions import assert_type
+from vllm_omni.diffusion.forward_context import DenoiseProgressMixin
+
+class Scheduler: ...
+
+class Pipeline(DenoiseProgressMixin):
+    def __init__(self) -> None:
+        self.scheduler = Scheduler()
+
+assert_type(Pipeline().scheduler, Scheduler)
+DenoiseProgressMixin().record_denoise_step(None)
+""",
+        encoding="utf-8",
+    )
+    out, err, status = mypy.run(
+        [
+            "--config-file=",
+            "--follow-imports=skip",
+            "--ignore-missing-imports",
+            f"--cache-dir={tmp_path}",
+            str(source),
+            str(probe),
+        ]
+    )
+    assert status == 0, out + err
+
+
 def test_budgets_are_not_exceeded():
     serving = REPO_ROOT / "vllm_omni" / "entrypoints" / "openai" / "serving_speech.py"
     assert (
