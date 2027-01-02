@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+import torch
 import torch.nn as nn
 from vllm.logger import init_logger
 
@@ -130,10 +131,18 @@ class ModelHook:
 
 @dataclass
 class _WrappedForward:
-    """Wrapper that intercepts forward calls and dispatches to hooks."""
+    """Wrapper that intercepts forward calls and dispatches to hooks.
+
+    ``torch.compiler.disable`` keeps hook dispatch outside Dynamo graphs.
+    Without it, regional ``torch.compile`` of repeated DiT blocks guards on
+    each child wrapper's object id (e.g. MixFusion on ``img_mod.forward``) and
+    burns through ``recompile_limit`` after a handful of blocks, leaving the
+    rest eager.
+    """
 
     module: nn.Module
 
+    @torch.compiler.disable
     def __call__(self, *args: Any, **kwargs: Any):
         registry: HookRegistry | None = getattr(self.module, "_hook_registry", None)
         if registry is None or not registry._hooks:
