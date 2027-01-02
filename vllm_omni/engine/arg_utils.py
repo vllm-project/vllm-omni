@@ -407,6 +407,7 @@ class OmniEngineArgs(EngineArgs):
     # Engine admission is the single source of truth for per-stage pools of
     # model-owned streaming state (codec, decoder, and similar resources).
     duplex_max_sessions: int = 1
+    enable_whisper_paged_kv: bool = False
     omni_kv_config: dict | None = None
     dit_load_aware_config: dict[str, Any] | None = None
     quantization_config: Any | None = None
@@ -416,6 +417,7 @@ class OmniEngineArgs(EngineArgs):
     scheduling_metadata_adapter: str | None = None
     scheduler_window_policy: str | None = None
     supports_local_pd_rotation: bool | None = None
+    supports_parallel_graph_warmup: bool = False
     # Dotted path of a per-stage pooling-output decoder applied worker-side.
     pooling_output_decoder: str | None = None
     task_type: str | None = None
@@ -764,12 +766,14 @@ class OmniEngineArgs(EngineArgs):
             supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
             duplex_max_sessions=self.duplex_max_sessions,
+            enable_whisper_paged_kv=self.enable_whisper_paged_kv,
             model_stage=self.model_stage,
             model_arch=self.model_arch,
             worker_type=self.worker_type,
             scheduling_metadata_adapter=self.scheduling_metadata_adapter,
             scheduler_window_policy=self.scheduler_window_policy,
             supports_local_pd_rotation=self.supports_local_pd_rotation,
+            supports_parallel_graph_warmup=self.supports_parallel_graph_warmup,
             pooling_output_decoder=self.pooling_output_decoder,
             engine_output_type=self.engine_output_type,
             final_output=self.final_output,
@@ -968,6 +972,8 @@ class OrchestratorArgs:
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = 64
     dlo_resident_layers: int = 0
+    mh_moe_num_head_groups: int = 0
+    mh_moe_prefetch_overlap_layers: int = 0
     host_weight_runtime_mode: str = "disabled"
     host_weight_runtime_root: str | None = None
     dlo_host_registration_limit_gib: float = 0.0

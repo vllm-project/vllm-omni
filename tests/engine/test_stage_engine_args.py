@@ -98,6 +98,7 @@ _OMNI_ONLY_LLM_STAGE_ENGINE_FIELDS = frozenset(
         "dit_load_aware_config",
         "enable_broadcast_weight_load",
         "enable_multithread_weight_load",
+        "enable_whisper_paged_kv",
         "env",
         "has_sampling_extra_args",
         "log_stats",

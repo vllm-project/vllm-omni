@@ -94,6 +94,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="video",
         default_attention_backends=((None, "TORCH_SDPA"),),
     ),
+    "MatrixGame4Pipeline": DiffusionModelMetadata(supports_multimodal_inputs=True, final_output_type="video"),
     "ViduS3Pipeline": DiffusionModelMetadata(
         final_output_type="video",
         default_attention_backends=(("npu", "FLASH_ATTN"), (None, "TORCH_SDPA")),
@@ -101,6 +102,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
+    "DM1FlashPipeline": DiffusionModelMetadata(final_output_type="actions"),
     "Praxis1Pipeline": DiffusionModelMetadata(final_output_type="actions"),
     "HyNomasPipeline": DiffusionModelMetadata(final_output_type="video"),
     "HyNomasModularPipeline": DiffusionModelMetadata(final_output_type="video"),

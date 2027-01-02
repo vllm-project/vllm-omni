@@ -873,6 +873,11 @@ def assert_result(
         raise AssertionError(
             f"Request failures exist: {result['completed']}/{num_prompt} completed. First request error: {first_error}"
         )
+    if params.get("require_audio_coverage"):
+        from vllm_omni.benchmarks.validation import coverage_errors
+
+        errors = coverage_errors(result, num_prompt, require_audio=True)
+        assert not errors, "\n".join(errors)
     if params.get("result_validation") is not None:
         errors = result.get("validation_errors")
         assert isinstance(errors, list), "Dataset validation diagnostics are missing"
@@ -1163,6 +1168,7 @@ def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pyte
         _MIN_SEED_TTS_MEAN_UTMOS,
         "require_speculative_stage",
         "require_seed_tts_sim_coverage",
+        "require_audio_coverage",
         "name",
         "enable_negative_prompt",
         "random_request_config",

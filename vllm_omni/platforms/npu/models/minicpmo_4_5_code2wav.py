@@ -13,7 +13,7 @@ from weakref import WeakKeyDictionary
 import torch
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.minicpmo_4_5.config import resolve_prefill_graph_startup, stage_connector_extra
+from vllm_omni.model_executor.models.minicpmo_4_5.config import stage_connector_extra
 from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
 logger = init_logger(__name__)
@@ -368,7 +368,11 @@ def _patched_build_backend(self) -> None:
         )
 
     config = _graph_config(self)
-    resolve_prefill_graph_startup(config, "code2wav")
+    if "minicpmo_prefill_graph_startup" in config:
+        logger.warning_once(
+            "MiniCPM-o Code2Wav ignores the retired minicpmo_prefill_graph_startup option. "
+            "Remove it from additional_config."
+        )
     if "code2wav_fused_qkv_norm" in config:
         logger.warning_once(
             "MiniCPM-o NPU additional_config.code2wav_fused_qkv_norm has been removed and is ignored, "

@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 import torch.distributed as dist
 
 from tests.diffusion.weight_management.fakes import (
     FakeHostLayout,
+    FakeHostWeightManager,
+    FakeLoader,
     FakeMemoryPools,
     FakePlacementPlan,
     FakeRuntimeFactory,
@@ -22,9 +26,35 @@ from vllm_omni.diffusion.weight_management.interfaces import (
     RankFingerprints,
     Topology,
 )
-from vllm_omni.diffusion.weight_management.startup import run_unified_startup
+from vllm_omni.diffusion.weight_management.loader.manifest import WriteGroup
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+def test_startup_forwards_declared_write_groups_to_host_planning(monkeypatch):
+    """The existing fingerprint round carries actual Loader groups to host scheduling."""
+    groups = (WriteGroup("layer", ("0.weight",), "tp"),)
+    preflight = FakeLoader.preflight
+    share_plan = FakeHostWeightManager.share_plan
+    observed = []
+
+    def declared(loader, catalog, plan):
+        """Supply Loader-owned output metadata at its public preflight seam."""
+        result = preflight(loader, catalog, plan)
+        return replace(result, expected_manifest=replace(result.expected_manifest, write_groups=groups))
+
+    def observe(manager, topology, fingerprints):
+        """Observe the point-one payload through the host's public scheduling seam."""
+        observed.append(fingerprints[0].write_groups)
+        return share_plan(manager, topology, fingerprints)
+
+    monkeypatch.setattr(FakeLoader, "preflight", declared)
+    monkeypatch.setattr(FakeHostWeightManager, "share_plan", observe)
+    handle = run_startup(make_startup_context(), factory=FakeRuntimeFactory())
+    try:
+        assert observed == [groups]
+    finally:
+        handle.close()
 
 
 def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):
@@ -70,11 +100,17 @@ def test_unified_startup_happy_path_states_pools_and_close(monkeypatch):
     assert factory.offloader.slot_closed == 1
 
 
-def test_unavailable_loader_reports_legacy_fix():
+def test_default_entry_point_factory_reports_missing_modules_and_legacy_fix(monkeypatch):
+    from vllm_omni.diffusion.weight_management import loader
+    from vllm_omni.diffusion.weight_management.startup import run_unified_startup
+
+    monkeypatch.delattr(loader, "create_loader", raising=False)
     ctx = make_startup_context(stage_id=2)
     with pytest.raises(BackendUnavailableError) as exc_info:
         run_unified_startup(ctx)
     message = str(exc_info.value)
     assert "[stage 2][rank 0/1][construct_modules]" in message
-    assert "weight_management.loader" in message
+    assert "create_loader" in message
+    assert "create_host_weight_manager" not in message
+    assert "create_offloader" not in message
     assert "--weight-backend legacy" in message
