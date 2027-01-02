@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::ipc::ipc_page_bytes;
 use super::stream_tests::block_stream;
-use super::tests::{Call, fake_backend, fake_core_api, fake_d2d_api, with_fake};
+use super::tests::{Call, fake_backend, fake_core_api, fake_optional_apis, with_fake};
 use super::{CopySpan, CudaBackend, CudaRuntime, EventHandle, Handle, LibMissing, MemHandle};
 use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 
@@ -196,14 +196,10 @@ fn ipc_abi_overflow_peer_704_and_unacked_drop_safety() {
             detail: "missing".into(),
         })
     };
-    let rt_no_ipc = CudaRuntime::from_api(
-        fake_core_api(),
-        Ok(fake_d2d_api()),
-        Err(miss()),
-        Err(miss()),
-        None,
-    )
-    .unwrap();
+    let mut opt = fake_optional_apis();
+    opt.ipc_mem = Err(miss());
+    opt.ipc_event = Err(miss());
+    let rt_no_ipc = CudaRuntime::from_api(fake_core_api(), opt, None).unwrap();
     let b_no_ipc = CudaBackend::from_runtime(rt_no_ipc);
     let c = b_no_ipc.caps(d0).unwrap();
     assert!(c.supports(Capability::Streams) && c.supports(Capability::D2d));

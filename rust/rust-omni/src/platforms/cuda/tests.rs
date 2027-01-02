@@ -9,7 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use super::scope::DeviceScope;
 use super::{
     CoreApi, CudaBackend, CudaRuntime, D2dApi, EventHandle, Handle, IpcEventApi, IpcMemApi,
-    MemHandle,
+    MemHandle, OptionalApis, PinnedApi,
 };
 use crate::platforms::{Capability, DeviceBackend, DeviceError, DeviceId};
 
@@ -45,6 +45,12 @@ pub(super) struct FakeState {
     pub(super) ipc_open_ev_null: bool,
     pub(super) ipc_closes: Vec<usize>,
     pub(super) memsets: Vec<(usize, c_int, usize)>,
+    pub(super) ro_attr_rc: c_int,
+    pub(super) ro_attr_val: c_int,
+    pub(super) host_reg_rc: c_int,
+    pub(super) host_unreg_rcs: VecDeque<c_int>,
+    pub(super) host_regs: Vec<(usize, usize, c_uint)>,
+    pub(super) host_unregs: Vec<usize>,
 }
 
 thread_local! {
@@ -59,6 +65,7 @@ pub(super) fn reset_fake() {
         *s = FakeState {
             count: 2,
             next_handle: 0x1000,
+            ro_attr_val: 1,
             ..FakeState::default()
         }
     });
@@ -261,14 +268,51 @@ pub(super) fn fake_ipc_event_api() -> IpcEventApi {
     }
 }
 
+pub(super) fn fake_pinned_api() -> PinnedApi {
+    unsafe extern "C" fn host_reg(ptr: Handle, bytes: usize, flags: c_uint) -> c_int {
+        with_fake(|s| {
+            if s.host_reg_rc == 0 {
+                s.host_regs.push((ptr as usize, bytes, flags));
+            }
+            s.host_reg_rc
+        })
+    }
+    unsafe extern "C" fn host_unreg(ptr: Handle) -> c_int {
+        with_fake(|s| {
+            s.host_unregs.push(ptr as usize);
+            s.host_unreg_rcs.pop_front().unwrap_or(0)
+        })
+    }
+    unsafe extern "C" fn get_attr(out: *mut c_int, attr: c_int, _dev: c_int) -> c_int {
+        with_fake(|s| {
+            if attr == 113 {
+                if s.ro_attr_rc == 0 {
+                    unsafe { out.write(s.ro_attr_val) };
+                }
+                return s.ro_attr_rc;
+            }
+            unsafe { out.write(0) };
+            0
+        })
+    }
+    PinnedApi {
+        host_register: host_reg,
+        host_unregister: host_unreg,
+        device_get_attribute: get_attr,
+    }
+}
+
+pub(super) fn fake_optional_apis() -> OptionalApis {
+    OptionalApis {
+        d2d: Ok(fake_d2d_api()),
+        ipc_mem: Ok(fake_ipc_mem_api()),
+        ipc_event: Ok(fake_ipc_event_api()),
+        pinned: Ok(fake_pinned_api()),
+    }
+}
+
 pub(super) fn fake_runtime() -> crate::platforms::DeviceResult<std::sync::Arc<CudaRuntime>> {
-    CudaRuntime::from_api(
-        fake_core_api(),
-        Ok(fake_d2d_api()),
-        Ok(fake_ipc_mem_api()),
-        Ok(fake_ipc_event_api()),
-        None,
-    )
+    CudaRuntime::from_api(fake_core_api(), fake_optional_apis(), None)
 }
 
 pub(super) fn fake_backend() -> CudaBackend {

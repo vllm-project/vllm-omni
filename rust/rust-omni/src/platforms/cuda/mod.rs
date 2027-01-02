@@ -16,6 +16,7 @@ use super::{
 mod copy;
 mod ipc;
 mod memory;
+mod pinned;
 mod scope;
 mod stream;
 
@@ -24,6 +25,8 @@ mod copy_tests;
 #[cfg(test)]
 mod ipc_tests;
 #[cfg(test)]
+mod pinned_tests;
+#[cfg(test)]
 mod stream_tests;
 #[cfg(test)]
 mod tests;
@@ -31,6 +34,7 @@ mod tests;
 pub use copy::CopySpan;
 pub use ipc::{EventHandle, IpcBuffer, Mapping, MemHandle, ProducerEvent, ReaderEvent};
 pub use memory::DeviceBuffer;
+pub use pinned::{Direction, HostMode, Registration};
 pub use stream::{CudaEvent, CudaStream, StreamRef};
 
 pub(super) const CUDA_ERROR_NOT_READY: c_int = 600;
@@ -217,12 +221,45 @@ impl IpcEventApi {
     }
 }
 
+pub(super) struct PinnedApi {
+    pub(super) host_register: unsafe extern "C" fn(Handle, usize, c_uint) -> c_int,
+    pub(super) host_unregister: unsafe extern "C" fn(Handle) -> c_int,
+    pub(super) device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int,
+}
+
+impl PinnedApi {
+    fn load(rt: &Library) -> Result<Self, LibMissing> {
+        unsafe {
+            Ok(Self {
+                host_register: rt
+                    .load_fn(c"cudaHostRegister")
+                    .map_err(LibMissing::from_err)?,
+                host_unregister: rt
+                    .load_fn(c"cudaHostUnregister")
+                    .map_err(LibMissing::from_err)?,
+                device_get_attribute: rt
+                    .load_fn(c"cudaDeviceGetAttribute")
+                    .map_err(LibMissing::from_err)?,
+            })
+        }
+    }
+}
+
+pub(super) struct OptionalApis {
+    pub(super) d2d: Result<D2dApi, LibMissing>,
+    pub(super) ipc_mem: Result<IpcMemApi, LibMissing>,
+    pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
+    pub(super) pinned: Result<PinnedApi, LibMissing>,
+}
+
 pub(super) struct CudaRuntime {
     pub(super) count: u32,
     pub(super) api: CoreApi,
     pub(super) d2d: Result<D2dApi, LibMissing>,
     pub(super) ipc_mem: Result<IpcMemApi, LibMissing>,
     pub(super) ipc_event: Result<IpcEventApi, LibMissing>,
+    pub(super) pinned: Result<PinnedApi, LibMissing>,
+    read_only_host: Vec<bool>,
     poisoned: AtomicBool,
     pub(super) _libs: Option<(Library, Library)>,
 }
@@ -230,9 +267,7 @@ pub(super) struct CudaRuntime {
 impl CudaRuntime {
     pub(super) fn from_api(
         api: CoreApi,
-        d2d: Result<D2dApi, LibMissing>,
-        ipc_mem: Result<IpcMemApi, LibMissing>,
-        ipc_event: Result<IpcEventApi, LibMissing>,
+        opt: OptionalApis,
         libs: Option<(Library, Library)>,
     ) -> DeviceResult<Arc<Self>> {
         let mut raw_count: c_int = 0;
@@ -240,12 +275,34 @@ impl CudaRuntime {
         check_cuda_allow(api.last_error, "cudaGetDeviceCount", rc, 0)?;
         let count =
             u32::try_from(raw_count).map_err(|_| DeviceError::InvalidState("negative count"))?;
+        let mut read_only_host = vec![false; count as usize];
+        if opt.d2d.is_ok()
+            && let Ok(ref pinned) = opt.pinned
+        {
+            for (idx, slot) in read_only_host.iter_mut().enumerate() {
+                let mut val: c_int = 0;
+                let attr_rc = unsafe {
+                    (pinned.device_get_attribute)(
+                        &mut val,
+                        pinned::CUDA_DEV_ATTR_HOST_REGISTER_READ_ONLY_SUPPORTED,
+                        idx as c_int,
+                    )
+                };
+                if attr_rc == 0 {
+                    *slot = val != 0;
+                } else {
+                    let _ = unsafe { (api.last_error)() };
+                }
+            }
+        }
         Ok(Arc::new(Self {
             count,
             api,
-            d2d,
-            ipc_mem,
-            ipc_event,
+            d2d: opt.d2d,
+            ipc_mem: opt.ipc_mem,
+            ipc_event: opt.ipc_event,
+            pinned: opt.pinned,
+            read_only_host,
             poisoned: AtomicBool::new(false),
             _libs: libs,
         }))
@@ -259,6 +316,16 @@ impl CudaRuntime {
     }
     pub(super) fn ipc_event(&self) -> DeviceResult<&IpcEventApi> {
         self.ipc_event.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn pinned(&self) -> DeviceResult<&PinnedApi> {
+        self.pinned.as_ref().map_err(LibMissing::to_error)
+    }
+    pub(super) fn supports_read_only_host(&self, ord: c_int) -> bool {
+        usize::try_from(ord)
+            .ok()
+            .and_then(|i| self.read_only_host.get(i))
+            .copied()
+            .unwrap_or(false)
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -322,10 +389,13 @@ impl CudaBackend {
     pub fn load() -> DeviceResult<Self> {
         let (rt_lib, drv_lib) = (Library::open(CUDART)?, Library::open(DRIVER)?);
         let api = CoreApi::load(&rt_lib, &drv_lib)?;
-        let d2d = D2dApi::load(&rt_lib);
-        let ipc_mem = IpcMemApi::load(&rt_lib);
-        let ipc_event = IpcEventApi::load(&rt_lib);
-        let rt = CudaRuntime::from_api(api, d2d, ipc_mem, ipc_event, Some((rt_lib, drv_lib)))?;
+        let opt = OptionalApis {
+            d2d: D2dApi::load(&rt_lib),
+            ipc_mem: IpcMemApi::load(&rt_lib),
+            ipc_event: IpcEventApi::load(&rt_lib),
+            pinned: PinnedApi::load(&rt_lib),
+        };
+        let rt = CudaRuntime::from_api(api, opt, Some((rt_lib, drv_lib)))?;
         Ok(Self {
             rt,
             _nosend: PhantomData,
@@ -405,6 +475,22 @@ impl CudaBackend {
         unsafe { ReaderEvent::open(Arc::clone(&self.rt), d, h) }
     }
 
+    /// Register an existing host memory range with CUDA for async H2D/D2H transfers.
+    ///
+    /// # Safety
+    /// `base..base+bytes` must refer to a valid host memory mapping that remains mapped
+    /// until [`Registration::close`] succeeds, and its backing pages must satisfy CUDA
+    /// registration requirements for `mode`.
+    pub unsafe fn register_host(
+        &self,
+        d: DeviceId,
+        base: NonNull<u8>,
+        bytes: NonZeroUsize,
+        mode: HostMode,
+    ) -> DeviceResult<Registration> {
+        unsafe { Registration::register(Arc::clone(&self.rt), d, base, bytes, mode) }
+    }
+
     /// Borrow an externally owned explicit CUDA stream without taking ownership.
     ///
     /// # Safety
@@ -449,7 +535,7 @@ impl DeviceBackend for CudaBackend {
     }
 
     fn caps(&self, d: DeviceId) -> DeviceResult<DeviceCaps> {
-        self.rt.ordinal(d)?;
+        let ord = self.rt.ordinal(d)?;
         let mut caps = DeviceCaps::EMPTY
             .with(Capability::Streams)
             .with(Capability::Events);
@@ -457,6 +543,12 @@ impl DeviceBackend for CudaBackend {
             caps = caps.with(Capability::D2d);
             if self.rt.ipc_mem.is_ok() {
                 caps = caps.with(Capability::IpcMemory);
+            }
+            if self.rt.pinned.is_ok() {
+                caps = caps.with(Capability::HostRegister);
+                if self.rt.supports_read_only_host(ord) {
+                    caps = caps.with(Capability::ReadOnlyHost);
+                }
             }
         }
         if self.rt.ipc_event.is_ok() {
