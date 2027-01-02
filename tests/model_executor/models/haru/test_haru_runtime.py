@@ -165,7 +165,7 @@ def test_release_drops_the_conversation_state(runtime: HaruRuntime) -> None:
 
 @pytest.mark.parametrize("teardown", ["finish", "preempt"])
 @pytest.mark.parametrize("arrival", ["queued", "parked"])
-def test_haru_next_frame_after_duplex_row_release(tiny_haru, tmp_path, mocker, monkeypatch, arrival, teardown) -> None:
+def test_haru_next_frame_after_duplex_row_release(tiny_haru, tmp_path, mocker, arrival, teardown) -> None:
     """Reclaim the only runner row, resume the same conversation, then tear it down."""
     sched = make_engine_duplex_scheduler(tmp_path, max_model_len=64, max_num_seqs=1)
     rows = {"s": 0}
@@ -176,9 +176,11 @@ def test_haru_next_frame_after_duplex_row_release(tiny_haru, tmp_path, mocker, m
     runner.model_state._mtp_state = mocker.Mock()
     buffer = OmniIntermediateBuffer(max_num_reqs=1)
     runner.model_state.intermediate_buffer = buffer
-    runner.req_states = SimpleNamespace(req_id_to_index=rows)
-    runner.pooling_runner = runner.speculator = None
-    monkeypatch.setattr(runner, "_remove_request", rows.pop)
+    runner.req_states = SimpleNamespace(req_id_to_index=rows, remove_request=rows.pop)
+    runner.pooling_runner = runner.speculator = runner.pp_handler = None
+    runner.encoder_cache = runner.prompt_logprobs_worker = None
+    runner.draft_tokens_handler = mocker.Mock()
+    runner.lora_state = mocker.Mock()
 
     def complete_frame(step) -> None:
         sched.update_from_output(
@@ -232,6 +234,7 @@ def test_haru_next_frame_after_duplex_row_release(tiny_haru, tmp_path, mocker, m
     assert last.preempted_req_ids == ({"s"} if teardown == "preempt" else set())
     runner.finish_requests(last)
     assert not rows
+    assert not buffer.req_id_to_index
     assert "s" not in tiny_haru.runtime._conversations
 
 
