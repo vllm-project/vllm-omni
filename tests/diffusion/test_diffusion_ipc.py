@@ -80,13 +80,13 @@ def _result_queue_worker(connection: Connection, rank: int) -> None:
         connection.close()
 
 
-def test_lingbot_ring_rgb_owns_bytes_after_queue_slot_reuse() -> None:
+def test_inline_ring_array_owns_bytes_after_queue_slot_reuse() -> None:
     writer = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0], max_chunks=1)
     reader = MessageQueue.create_from_handle(writer.export_handle(), 0)
     held = []
     try:
         for chunk, frames in enumerate((9, 12, 12)):
-            rgb = np.full((frames, 480, 832, 3), chunk, dtype=np.uint8).view(diffusion_ipc.LingBotRingRGB)
+            rgb = np.full((frames, 480, 832, 3), chunk, dtype=np.uint8).view(diffusion_ipc.InlineRingArray)
             result = DiffusionOutput(output={"payload": {"video": rgb}, "metadata": {"chunk_index": chunk}})
             pack_diffusion_output_shm(result)
             assert np.shares_memory(result.output["payload"]["video"], rgb)
@@ -105,11 +105,26 @@ def test_lingbot_ring_rgb_owns_bytes_after_queue_slot_reuse() -> None:
         writer.shutdown()
 
 
-@pytest.mark.parametrize("shape", [(8, 480, 832, 3), (12, 480, 832, 4)])
-def test_lingbot_ring_rgb_rejects_unexpected_geometry(shape) -> None:
-    invalid = np.empty(shape, dtype=np.uint8).view(diffusion_ipc.LingBotRingRGB)
-    with pytest.raises(ValueError, match="Unexpected LingBot ring RGB"):
-        _pack_value_if_large(invalid)
+@pytest.mark.parametrize("shape, dtype", [((8, 480, 832, 3), np.uint8), ((2, 4, 6, 4), np.float32)])
+def test_inline_ring_array_stays_inline_for_any_producer_geometry(shape, dtype) -> None:
+    """The transport does not know which chunk shapes a model supports."""
+    marked = np.zeros(shape, dtype=dtype).view(diffusion_ipc.InlineRingArray)
+    created: list[dict] = []
+    packed = _pack_value_if_large({"video": marked}, created=created)["video"]
+    assert type(packed) is np.ndarray and np.shares_memory(packed, marked)
+    assert created == []
+
+
+@pytest.mark.parametrize("layout", ["strided", "fortran", "object"])
+def test_inline_ring_array_rejects_untransportable_layout(layout) -> None:
+    if layout == "strided":
+        invalid = np.zeros((4, 8, 8, 6), dtype=np.uint8)[..., ::2]
+    elif layout == "fortran":
+        invalid = np.asfortranarray(np.zeros((4, 8, 8, 3), dtype=np.uint8))
+    else:
+        invalid = np.empty((2, 2), dtype=object)
+    with pytest.raises(ValueError, match="Inline ring arrays must be C-contiguous raw bytes"):
+        _pack_value_if_large(invalid.view(diffusion_ipc.InlineRingArray))
 
 
 def test_per_worker_result_queues_release_nested_numpy_shm_and_processes() -> None:

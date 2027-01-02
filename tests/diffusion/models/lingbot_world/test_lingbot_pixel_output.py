@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""CPU contracts for final pixel assembly; device/full-model gates are separate."""
+"""CPU contracts for LingBot's final pixel policy; the gather itself is covered with the Wan decoder."""
 
-import gc
 import importlib.util
 import sys
-import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
+import numpy as np
 import pytest
 import torch
 
+from vllm_omni.diffusion.distributed.autoencoders import wan_final_pixels
 from vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode import WanStreamingDecoder
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -69,118 +69,6 @@ class DecoderConfig:
     patch_size: tuple[int, ...] | None = None
 
 
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-@pytest.mark.parametrize("split_dim,video_dim,pixel_dim", [("width", 4, 3), ("height", 3, 2)])
-def test_allgather_preserves_source_order_and_trim(pixel_modules, monkeypatch, dtype, split_dim, video_dim, pixel_dim):
-    pixels, _ = pixel_modules
-    shape = (1, 3, 2, 3, 2) if split_dim == "width" else (1, 3, 2, 2, 3)
-    shards = [torch.linspace(-2, 2, 36).reshape(shape).to(dtype) + rank / 32 for rank in range(8)]
-    snapshots = [value.clone() for value in shards]
-    reference = pixels.exact_planar_pixels(torch.cat(shards, dim=video_dim)).narrow(pixel_dim, 0, 14)
-
-    def allgather(target, source, group):
-        for out, shard in zip(target, shards, strict=True):
-            out.copy_(pixels.exact_planar_pixels(shard))
-
-    monkeypatch.setattr(torch.distributed, "all_gather", allgather)
-    for rank in range(8):
-        policy = pixels.PixelOutputPolicy("root_uint8_allgather", object(), rank, 8)
-        out = pixels.gather_final_pixels(shards[rank], policy=policy, split_dim=split_dim, expected_extent=14)
-        assert torch.equal(out, reference) if rank == 0 else out.numel() == 0
-    assert all(torch.equal(value, old) for value, old in zip(shards, snapshots, strict=True))
-
-
-def test_root_batch_receive_order_and_wait(pixel_modules, monkeypatch):
-    pixels, _ = pixel_modules
-    shards = [torch.full((1, 3, 2, 3, 2), rank / 8, dtype=torch.bfloat16) for rank in range(8)]
-    ordered = []
-
-    class Work:
-        def wait(self):
-            ordered.append("wait")
-
-    def op(fn, tensor, peer, group):
-        assert fn is torch.distributed.irecv
-        ordered.append(peer)
-        tensor.copy_(pixels.exact_planar_pixels(shards[peer - 10]))
-        return object()
-
-    policy = pixels.PixelOutputPolicy("root_uint8_p2p", object(), 0, 8)
-    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank + 10)
-    monkeypatch.setattr(torch.distributed, "P2POp", op)
-    monkeypatch.setattr(torch.distributed, "batch_isend_irecv", lambda ops: [Work() for _ in ops])
-    out = pixels.gather_final_pixels(shards[0], policy=policy, split_dim="width", expected_extent=16)
-    assert ordered == list(range(11, 18)) + ["wait"] * 7
-    assert torch.equal(out, pixels.exact_planar_pixels(torch.cat(shards, dim=4)))
-
-
-def test_nonprimary_batch_sends_only_to_group_primary(pixel_modules, monkeypatch):
-    pixels, _ = pixel_modules
-    shard = torch.full((1, 3, 2, 3, 2), 0.25, dtype=torch.bfloat16)
-    old = shard.clone()
-    operations = []
-    waits = []
-
-    class Work:
-        def wait(self):
-            waits.append(True)
-
-    def op(fn, tensor, peer, group):
-        assert fn is torch.distributed.isend and peer == 10
-        assert torch.equal(tensor, pixels.exact_planar_pixels(shard))
-        operations.append((fn, peer, group))
-        return operations[-1]
-
-    policy = pixels.PixelOutputPolicy("root_uint8_p2p", object(), 5, 8)
-    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank + 10)
-    monkeypatch.setattr(torch.distributed, "P2POp", op)
-    monkeypatch.setattr(torch.distributed, "batch_isend_irecv", lambda ops: [Work() for _ in ops])
-    out = pixels.gather_final_pixels(shard, policy=policy, split_dim="width", expected_extent=16)
-    assert out.numel() == 0 and len(operations) == len(waits) == 1
-    assert torch.equal(shard, old)
-
-
-def test_collective_failure_retains_owners_and_propagates_original_error(pixel_modules, monkeypatch):
-    pixels, _ = pixel_modules
-    failure = importlib.import_module(f"{pixels.__package__}.failure")
-    quarantine: list[tuple[object, ...]] = []
-    monkeypatch.setattr(failure, "_QUARANTINE", quarantine)
-    source = torch.zeros(1, 3, 2, 2, 2)
-    references = [weakref.ref(source)]
-    error = RuntimeError("injected pixel collective failure")
-    calls = []
-
-    def failed_collective(received, send, group):
-        calls.append(group)
-        references.extend(weakref.ref(value) for value in (send, *received))
-        raise error
-
-    monkeypatch.setattr(torch.distributed, "all_gather", failed_collective)
-    policy = pixels.PixelOutputPolicy("root_uint8_allgather", object(), 0, 8)
-    with pytest.raises(RuntimeError) as observed:
-        pixels.gather_final_pixels(source, policy=policy, split_dim="width", expected_extent=16)
-    assert observed.value is error and calls == [policy.group]
-    assert len(quarantine) == 1
-    # Prove the owner quarantine, rather than the exception traceback, keeps
-    # source/send/receive storage alive after the failed call has unwound.
-    error.__traceback__ = None
-    del observed, source
-    gc.collect()
-    assert all(reference() is not None for reference in references)
-    quarantine.clear()
-    gc.collect()
-    assert all(reference() is None for reference in references)
-
-
-def test_exhaustive_bf16_pixel_rounding(pixel_modules):
-    pixels, _ = pixel_modules
-    source = torch.arange(65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).reshape(1, 1, 1, 256, 256)
-    source = source.expand(1, 3, 1, 256, 256).clone()
-    expected = source.clamp(-1, 1)
-    expected = ((expected[0] / 2 + 0.5).clamp(0, 1).float() * 255).round().to(torch.uint8)
-    assert torch.equal(expected, pixels.exact_planar_pixels(source))
-
-
 def test_policy_context_resets_after_failure(pixel_modules):
     pixels, _ = pixel_modules
     policy = pixels.PixelOutputPolicy("root_float", object(), 0, 8)
@@ -191,6 +79,39 @@ def test_policy_context_resets_after_failure(pixel_modules):
     assert pixels.current_pixel_output_policy() is None
     with pytest.raises(ValueError):
         pixels.validate_mode("root")
+
+
+@pytest.mark.parametrize("mode", ["root_float", "root_uint8_allgather", "root_uint8_p2p"])
+def test_policy_is_the_gather_the_wan_decoder_reads(pixel_modules, mode):
+    pixels, _ = pixel_modules
+    assert pixels.validate_mode("native") == "native" and pixels.validate_mode(mode) == mode
+    for rank in range(8):
+        policy = pixels.PixelOutputPolicy(mode, object(), rank, 8)
+        assert policy.produce_output is (rank == 0)
+        assert policy.planar_uint8 is (mode != "root_float")
+        with pixels.pixel_output_context(policy):
+            assert wan_final_pixels.current_final_pixel_gather() is policy
+    assert wan_final_pixels.current_final_pixel_gather() is None
+
+
+@pytest.mark.parametrize(
+    "mode, rank, world_size",
+    [("native", 0, 8), ("root", 0, 8), ("root_float", 0, 2), ("root_float", 0, 16), ("root_float", 8, 8)],
+)
+def test_policy_requires_a_non_native_eight_rank_group(pixel_modules, mode, rank, world_size):
+    pixels, _ = pixel_modules
+    with pytest.raises(ValueError):
+        pixels.PixelOutputPolicy(mode, object(), rank, world_size)
+
+
+def test_planar_pixels_reach_the_host_as_interleaved_rgb(pixel_modules):
+    pixels, _ = pixel_modules
+    planar = torch.arange(3 * 2 * 4 * 5, dtype=torch.uint8).reshape(3, 2, 4, 5)
+    frames = pixels.planar_pixels_to_host(planar)
+    assert frames.dtype == np.uint8 and frames.shape == (2, 4, 5, 3) and frames.flags.c_contiguous
+    np.testing.assert_array_equal(frames, planar.permute(1, 2, 3, 0).numpy())
+    with pytest.raises(ValueError, match="invalid planar arena"):
+        pixels.planar_pixels_to_host(planar.float())
 
 
 def test_nonprimary_keeps_temporal_counters_and_cache(pixel_modules):

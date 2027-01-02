@@ -120,6 +120,7 @@ _MAX_PIXEL_AREA = 480 * 832
 # Per request and rank. Covers 4096 source frames at the maximum supported area.
 _MAX_INITIAL_NOISE_BYTES = 512 * 1024 * 1024
 _MAX_SOURCE_IMAGE_PIXELS = 4096 * 4096
+_RING_RGB_SHAPES = ((9, 480, 832, 3), (12, 480, 832, 3))
 _MAX_SEQUENCE_LENGTH = 512
 # Distinct prompts whose text encodes are kept. One entry is a single padded
 # sequence -- a few MiB at 512 tokens -- so a handful covers a session's prompt
@@ -398,9 +399,9 @@ def _uint8_frames(video: torch.Tensor, *, ring: bool = False) -> np.ndarray:
     frames = (video[0] / 2 + 0.5).clamp(0, 1).permute(1, 2, 3, 0)
     frames = frames.float().mul_(255).round_().to(torch.uint8)
     if ring:
-        from vllm_omni.diffusion.ipc import LingBotRingRGB
+        from vllm_omni.diffusion.ipc import InlineRingArray
 
-        return frames.contiguous().cpu().numpy().view(LingBotRingRGB)
+        return frames.contiguous().cpu().numpy().view(InlineRingArray)
     pixels = frames.cpu().numpy()
     frame_count, height, width, channels = pixels.shape
     # A planar GPU result stays planar after the host copy. NumPy's generic
@@ -417,6 +418,13 @@ def _uint8_frames(video: torch.Tensor, *, ring: bool = False) -> np.ndarray:
             contiguous[..., channel] = pixels[..., channel]
         return contiguous
     return np.ascontiguousarray(pixels)
+
+
+def _ring_rgb_chunk(frames: np.ndarray) -> np.ndarray:
+    """Admit only the opening and continuation RGB chunks the LingBot result ring is sized for."""
+    if frames.dtype != np.uint8 or frames.shape not in _RING_RGB_SHAPES:
+        raise ValueError("Unexpected LingBot ring RGB shape or dtype.")
+    return frames
 
 
 @functools.lru_cache(maxsize=1)
@@ -2048,7 +2056,7 @@ class LingBotWorldCausalDMDPipeline(
         if getattr(self, "_sp2_fast_path", False):
             if not self._lingbot_reply_rank:
                 return None
-            return _uint8_frames(video, ring=True)
+            return _ring_rgb_chunk(_uint8_frames(video, ring=True))
         return _uint8_frames(video)
 
     def _streaming_decode_chunk(

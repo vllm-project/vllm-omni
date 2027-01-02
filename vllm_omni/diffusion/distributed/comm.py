@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor
 
+from vllm_omni.diffusion.distributed.in_flight import retain_failure_owners
 from vllm_omni.platforms import current_omni_platform
 
 __all__ = ["all_to_all_4D", "all_to_all_5D", "SeqAllToAll4D", "SeqAllToAll5D", "RingComm"]
@@ -145,8 +146,6 @@ def _owned_reverse_all_to_all(input, destination, group, world_size, use_sync):
         destination.copy_(output.reshape(heads * world_size, tokens, bs, width).transpose(0, 2))
         return destination
     except BaseException:
-        from vllm_omni.diffusion.models.lingbot_world.failure import retain_failure_owners
-
         retain_failure_owners((input, input_t, output, destination, group))
         raise
 

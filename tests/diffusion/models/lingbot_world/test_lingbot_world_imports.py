@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Keep model-local output helpers usable from shared decoder/collective code."""
+"""Keep LingBot's output helpers light, and the shared layers independent of the model."""
 
+import ast
 import importlib.util
 import os
 import subprocess
@@ -41,6 +42,28 @@ for helper in ("failure", "pixels", "pixel_output", "leased_post_attention"):
         timeout=60,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize(
+    "shared_module",
+    [
+        "vllm_omni/diffusion/distributed/comm.py",
+        "vllm_omni/diffusion/distributed/in_flight.py",
+        "vllm_omni/diffusion/distributed/autoencoders/wan_final_pixels.py",
+        "vllm_omni/diffusion/distributed/autoencoders/wan_spatial_shard.py",
+        "vllm_omni/diffusion/ipc.py",
+    ],
+)
+def test_shared_layers_do_not_import_the_model_package(shared_module):
+    """Function-level imports count, because they are how the reverse dependency was hidden."""
+    tree = ast.parse((_REPO_ROOT / shared_module).read_text())
+    imported = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            imported.append(node.module or "")
+        elif isinstance(node, ast.Import):
+            imported.extend(alias.name for alias in node.names)
+    assert [name for name in imported if "lingbot" in name.lower()] == []
 
 
 def test_package_exports_keep_existing_names(monkeypatch):

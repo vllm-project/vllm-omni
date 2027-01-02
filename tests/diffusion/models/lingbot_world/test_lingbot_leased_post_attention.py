@@ -9,10 +9,12 @@ import importlib.util
 import sys
 from contextlib import ExitStack
 from pathlib import Path
-from types import MethodType, ModuleType
+from types import MethodType
 
 import pytest
 import torch
+
+from vllm_omni.diffusion.distributed import in_flight
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -346,6 +348,7 @@ def reverse_exchange_oracle(destination_rank):
         torch=torch,
         dist=dist,
         current_omni_platform=CPUPlatform(),
+        retain_failure_owners=in_flight.retain_failure_owners,
         __name__="cpu_owned_reverse_exchange",
     )
     exec(
@@ -395,10 +398,13 @@ def test_owned_reverse_exchange_rejects_invalid_destination_before_collective(in
 
 
 def test_owned_reverse_exchange_retains_packing_receive_and_target_after_collective_failure(monkeypatch):
+    """The communication layer's own store holds the owners, with the model package blocked."""
     exchange, sources, expected, dist = reverse_exchange_oracle(0)
     target = torch.empty_like(expected)
     submitted: list[torch.Tensor] = []
     failures: list[tuple[object, ...]] = []
+    monkeypatch.setattr(in_flight, "_QUARANTINE", failures)
+    monkeypatch.setitem(sys.modules, "vllm_omni.diffusion.models.lingbot_world.failure", None)
 
     def failed_collective(output, input_, group):
         dist.calls += 1
@@ -406,13 +412,6 @@ def test_owned_reverse_exchange_retains_packing_receive_and_target_after_collect
         raise RuntimeError("injected failure after collective submission")
 
     dist.all_to_all_single = failed_collective
-    fatal_module = ModuleType("vllm_omni.diffusion.models.lingbot_world.failure")
-    monkeypatch.setattr(fatal_module, "retain_failure_owners", failures.append, raising=False)
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm_omni.diffusion.models.lingbot_world.failure",
-        fatal_module,
-    )
     with pytest.raises(RuntimeError, match="after collective submission"):
         exchange(sources[0], 1, 2, group="ulysses", _output_destination=target)
     assert dist.calls == 1 and len(failures) == 1
