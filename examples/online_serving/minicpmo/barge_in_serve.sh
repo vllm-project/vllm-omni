@@ -11,6 +11,6 @@ PORT="${PORT:-8099}"
 
 exec vllm-omni serve "$MODEL" \
     --omni \
-    --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml \
+    --deploy-config minicpmo_4_5.yaml \
     --trust-remote-code \
     --host 0.0.0.0 --port "$PORT"
