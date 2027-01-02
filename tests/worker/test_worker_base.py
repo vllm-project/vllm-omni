@@ -12,7 +12,6 @@ Workers are constructed via ``object.__new__`` with only the attributes each
 method reads; module-level collaborators are monkeypatched. Pure CPU.
 """
 
-import gc
 import math
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -887,15 +886,9 @@ def test_xpu_generation_worker_warmup_skips_kv_cache_and_sampler_warmup(monkeypa
     worker = worker_cls.__new__(worker_cls)
     worker.model_runner = SimpleNamespace(profile_run=lambda: calls.append("profile_run"))
     worker._capture_auxiliary_graphs = lambda: calls.append("capture_auxiliary_graphs")
+    monkeypatch.setattr(module, "freeze_gc_heap", lambda: calls.append("freeze_gc_heap"))
 
-    gc.unfreeze()
-    gc.collect()
-    baseline = gc.get_freeze_count()
-    try:
-        times = worker.compile_or_warm_up_model()
-        assert gc.get_freeze_count() > baseline
-    finally:
-        gc.unfreeze()
+    times = worker.compile_or_warm_up_model()
 
-    assert calls == ["profile_run", "capture_auxiliary_graphs"]
+    assert calls == ["profile_run", "capture_auxiliary_graphs", "freeze_gc_heap"]
     assert times.encoder == 0.0 and times.language_model >= 0.0

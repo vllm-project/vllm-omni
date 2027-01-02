@@ -162,89 +162,18 @@ def _cleanup_after_execution_error(exc: Exception) -> None:
         logger.warning("Failed to release device memory after an execution error", exc_info=True)
 
 
-_gc_freeze_lock = threading.Lock()
-_gc_freeze_depth = 0
-_gc_freeze_probe: list[object] | None = None
-
-
-def _is_gc_object_frozen(target: object) -> bool:
-    """Return whether ``target`` resides in CPython's permanent GC generation.
-
-    Args:
-        target: GC-tracked container to inspect (such as ``gc.__dict__`` or a
-            post-freeze probe list).
-
-    Returns:
-        ``True`` when ``target`` is tracked by the cyclic GC and absent from
-        active generations ``0..2``, ``False`` otherwise. On Python 3.12+,
-        ``gc.get_freeze_count()`` can be non-zero before ``gc.freeze()`` due to
-        immortal bootstrap objects, so active-generation membership provides a
-        version-independent check.
-    """
-    if gc.get_freeze_count() == 0 or not gc.is_tracked(target):
-        return False
-    return not any(obj is target for gen in (0, 1, 2) for obj in gc.get_objects(gen))
-
-
 @contextmanager
 def _freeze_gc_during_startup() -> Iterator[None]:
-    """Freeze the startup heap for a diffusion init, load, or profiling scope.
+    """Freeze the GC heap for a startup phase and unfreeze it on exit.
 
-    Yields:
-        ``None`` while holding a reference-counted startup freeze scope.
-
-    Notes:
-        Nested scopes and concurrent inline stage-initialization threads share
-        ``_gc_freeze_depth`` under ``_gc_freeze_lock`` so only the outermost
-        scope toggles GC state. If a co-located worker (e.g. ``GPUARWorker`` or
-        ``GPUGenerationWorker`` in a ``uni`` host) already froze the heap
-        before entry, or freezes it while this scope is active, that persistent
-        serving freeze is left intact on exit without trapping new diffusion
-        reference cycles in the permanent generation.
+    An inline diffusion worker shares its process with the engine, so the heap
+    must not stay frozen after startup.
     """
-    global _gc_freeze_depth, _gc_freeze_probe
-    entered = False
+    freeze_gc_heap()
     try:
-        with _gc_freeze_lock:
-            was_outermost = _gc_freeze_depth == 0
-            _gc_freeze_depth, entered = _gc_freeze_depth + 1, True
-            if was_outermost:
-                _gc_freeze_probe = None
-                if not _is_gc_object_frozen(gc.__dict__):
-                    pre_probe: list[object] = []
-                    try:
-                        freeze_gc_heap()
-                    except BaseException:
-                        if _is_gc_object_frozen(pre_probe):
-                            gc.unfreeze()
-                        raise
-                    _gc_freeze_probe = []
         yield
     finally:
-        if entered:
-            deferred_exc: BaseException | None = None
-            while True:
-                try:
-                    _gc_freeze_lock.acquire()
-                    break
-                except BaseException as exc:
-                    deferred_exc = exc
-            try:
-                _gc_freeze_depth -= 1
-                if _gc_freeze_depth == 0:
-                    probe = _gc_freeze_probe
-                    _gc_freeze_probe = None
-                    if probe is not None:
-                        should_unfreeze = True
-                        try:
-                            should_unfreeze = not _is_gc_object_frozen(probe)
-                        finally:
-                            if should_unfreeze:
-                                gc.unfreeze()
-            finally:
-                _gc_freeze_lock.release()
-                if deferred_exc is not None:
-                    raise deferred_exc
+        gc.unfreeze()
 
 
 def _all_gather_rank_values(value: Any) -> list[Any]:
@@ -556,6 +485,7 @@ class DiffusionWorker:
 
         return control_runner(self.model_runner, operation, messages)
 
+    @_freeze_gc_during_startup()
     def __init__(
         self,
         local_rank: int,
@@ -595,34 +525,33 @@ class DiffusionWorker:
         self._borrowed_world = BorrowedWorld() if first_owner and inherited_group else None
         device_initialized = False
         try:
-            from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+            world_context: AbstractContextManager = self._borrowed_world or nullcontext()
+            with world_context:
+                from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
-            with _freeze_gc_during_startup():
-                world_context: AbstractContextManager = self._borrowed_world or nullcontext()
-                with world_context:
-                    self.init_device()
-                device_initialized = True
+                self.init_device()
+            device_initialized = True
 
-                model_runner_cls = DiffusionEngine.resolve_model_runner_class(
-                    engine_backend=getattr(self.od_config, "engine_backend", None),
-                    diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
-                )
-                self.model_runner = model_runner_cls(
-                    vllm_config=self.vllm_config,
-                    od_config=self.od_config,
-                    device=self.device,
-                )
-                self.profiler: WorkerProfiler | None = self._create_profiler()
-                if not skip_load_model:
-                    self.load_model(load_format=self.od_config.diffusion_load_format)
-                    self._init_weight_transfer_engine()
-                    # MoE LoRA wrappers are built eagerly here, and constructing a
-                    # ``CustomOp`` (e.g. ``FusedMoEModularMethod``) dispatches its
-                    # forward, which reads the compilation config from the current
-                    # ``VllmConfig``. Publish it for the duration, as the other
-                    # model-touching init steps do.
-                    with set_current_vllm_config(self.vllm_config):
-                        self.init_lora_manager()
+            model_runner_cls = DiffusionEngine.resolve_model_runner_class(
+                engine_backend=getattr(self.od_config, "engine_backend", None),
+                diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
+            )
+            self.model_runner = model_runner_cls(
+                vllm_config=self.vllm_config,
+                od_config=self.od_config,
+                device=self.device,
+            )
+            self.profiler: WorkerProfiler | None = self._create_profiler()
+            if not skip_load_model:
+                self.load_model(load_format=self.od_config.diffusion_load_format)
+                self._init_weight_transfer_engine()
+                # MoE LoRA wrappers are built eagerly here, and constructing a
+                # ``CustomOp`` (e.g. ``FusedMoEModularMethod``) dispatches its
+                # forward, which reads the compilation config from the current
+                # ``VllmConfig``. Publish it for the duration, as the other
+                # model-touching init steps do.
+                with set_current_vllm_config(self.vllm_config):
+                    self.init_lora_manager()
         except BaseException:
             created_group = self._owns_world and torch.distributed.is_initialized()
             created_parallel = self._owns_parallel and model_parallel_is_initialized()
@@ -940,7 +869,6 @@ class DiffusionWorker:
             else nullcontext()
         )
         with (
-            _freeze_gc_during_startup(),
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),
             cutlass_fp8_context,

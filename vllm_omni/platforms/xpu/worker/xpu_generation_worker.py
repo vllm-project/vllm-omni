@@ -33,6 +33,9 @@ class XPUGenerationWorker(OmniWorkerMixin, OmniGPUWorkerBase, XPUWorker):
         self.model_runner.profile_run()
         self._capture_auxiliary_graphs()
         elapsed = time.perf_counter() - start
+        # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
+        # then refreeze so that GC won't scan static objects (model weights, KV caches,
+        # CUDA graphs) during inference.
         gc.unfreeze()
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
