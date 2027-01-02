@@ -1054,17 +1054,26 @@ def test_unreferenced_runtime_closes_replica_connections(monkeypatch, background
 
 
 def test_stalled_audio_replica_times_out_concurrently_without_replaying_or_losing_healthy_result(tmp_path, monkeypatch):
-    from threading import Timer
+    from threading import Barrier, Timer
 
-    healthy_entered = Event()
+    from vllm_omni.distributed.ec_transfer import transport
+
+    both_in_flight = Barrier(2, timeout=5)
     healthy = Mock()
 
     def healthy_call(op, payload):
-        healthy_entered.set()
+        both_in_flight.wait()
         return [torch.ones(1, 2)]
 
     healthy.call.side_effect = healthy_call
     sock, peer = socket.socketpair()
+
+    def receive_while_healthy_runs(channel, deadline=None):
+        if channel is sock:
+            both_in_flight.wait()
+        return receive_message(channel, deadline)
+
+    monkeypatch.setattr(transport, "receive_message", receive_while_healthy_runs)
 
     def connect(path, mc, resources, timeout_s):
         if path == "a":
@@ -1075,7 +1084,7 @@ def test_stalled_audio_replica_times_out_concurrently_without_replaying_or_losin
     with peer, sock, ExitStack() as stack:
         runtime = _two_replicas(duplex_encoder_rpc_timeout_s=0.1)
         stack.callback(runtime.close)
-        watchdog = Timer(3, peer.close)
+        watchdog = Timer(10, peer.close)
         watchdog.start()
         stack.callback(watchdog.cancel)
         bad, good = [_MiniCPMO45Stage0SessionState(session_id=sid) for sid in (2, 1)]
@@ -1083,7 +1092,7 @@ def test_stalled_audio_replica_times_out_concurrently_without_replaying_or_losin
         results = runtime._stage_audio_embeddings_batch(
             [_MiniCPMO45AudioEncodeRequest(features, s) for s in (bad, good)]
         )
-        assert healthy_entered.is_set()
+        assert not both_in_flight.broken, "Audio replicas did not overlap"
         assert results[0] is None and "timed out" in bad.encoder_error
         assert good.encoder_error is None
         torch.testing.assert_close(results[1], torch.ones(1, 2))
