@@ -367,12 +367,21 @@ async def decode_video_url(
             raise
 
     if video_url.startswith(("http://", "https://")):
+        allow_redirects = envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS
         try:
             video_bytes = await download_media_bytes(
                 video_url,
                 max_bytes=MAX_VIDEO_INPUT_BYTES,
                 source="video_reference.video_url",
+                follow_redirects=allow_redirects,
             )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.has_redirect_location and not allow_redirects:
+                raise InvalidInputReferenceError(
+                    "Invalid video_reference.video_url: redirect response was rejected because "
+                    "VLLM_MEDIA_URL_ALLOW_REDIRECTS is disabled."
+                ) from exc
+            raise InvalidInputReferenceError("Invalid video_reference.video_url: failed to download video.") from exc
         except httpx.HTTPError as exc:
             raise InvalidInputReferenceError("Invalid video_reference.video_url: failed to download video.") from exc
         path = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4").name
@@ -415,12 +424,21 @@ async def decode_audio_url(audio_url: str) -> str:
             source="audio_reference.audio_url",
         )
     elif audio_url.startswith(("http://", "https://")):
+        allow_redirects = envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS
         try:
             audio_bytes = await download_media_bytes(
                 audio_url,
                 max_bytes=MAX_AUDIO_INPUT_BYTES,
                 source="audio_reference.audio_url",
+                follow_redirects=allow_redirects,
             )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.has_redirect_location and not allow_redirects:
+                raise InvalidInputReferenceError(
+                    "Invalid audio_reference.audio_url: redirect response was rejected because "
+                    "VLLM_MEDIA_URL_ALLOW_REDIRECTS is disabled."
+                ) from exc
+            raise InvalidInputReferenceError("Invalid audio_reference.audio_url: failed to download audio.") from exc
         except httpx.HTTPError as exc:
             raise InvalidInputReferenceError("Invalid audio_reference.audio_url: failed to download audio.") from exc
     else:

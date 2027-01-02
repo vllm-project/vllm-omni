@@ -27,14 +27,17 @@ from http import HTTPStatus
 from numbers import Integral
 from typing import Any
 
+import httpx
 import numpy as np
 import pybase64 as base64
 from fastapi import HTTPException, Request, UploadFile
 from PIL import Image
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
+from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 from vllm_omni.entrypoints.openai.media_input import (
     MAX_IMAGE_INPUT_BYTES,
     decode_base64_media,
@@ -218,14 +221,23 @@ async def _load_input_images(
 
         # 2. URL
         elif isinstance(inp, str) and inp.startswith("http"):
+            allow_redirects = envs.VLLM_MEDIA_URL_ALLOW_REDIRECTS
             try:
                 image_bytes = await download_media_bytes(
                     inp,
                     max_bytes=MAX_IMAGE_INPUT_BYTES,
                     source="image edit input",
+                    follow_redirects=allow_redirects,
                 )
                 img = open_image(io.BytesIO(image_bytes))
                 images.append(img)
+            except httpx.HTTPStatusError as e:
+                if e.response.has_redirect_location and not allow_redirects:
+                    raise InvalidInputReferenceError(
+                        "Invalid image edit input: redirect response was rejected because "
+                        "VLLM_MEDIA_URL_ALLOW_REDIRECTS is disabled."
+                    ) from e
+                raise ValueError(f"Failed to download image from URL {inp}: {e}") from e
             except Exception as e:
                 raise ValueError(f"Failed to download image from URL {inp}: {e}") from e
 
