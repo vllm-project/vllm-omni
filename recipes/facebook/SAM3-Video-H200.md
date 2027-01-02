@@ -23,10 +23,10 @@ per-object mask videos plug directly into compositing tools.
 | ---- | -------- |
 | Endpoint | `POST /v1/videos/segmentations` ([Video Segmentation API](../../docs/serving/video_segmentation_api.md)); the same server also answers `POST /v1/images/segmentations` |
 | Input | One uploaded video (up to 512 MiB, any container PyAV decodes); every frame is processed in decode order, resized internally to 1008x1008 |
-| Prompts | Up to 16 text concepts per request (`prompt` plus the JSON list `prompts`); objects of different prompts are tracked independently |
+| Prompts | SAM 3: up to 16 text concepts per request (`prompt` plus the JSON list `prompts`); objects of different prompts are tracked independently. SAM 3.1: exactly one text prompt per request, as in the reference multiplex predictor |
 | Output | Per frame, each visible object's id, COCO RLE mask, `[x0, y0, x1, y1]` box and score at the input resolution; optionally one H.264 mask video per object |
-| Checkpoints | Transformers-format `Sam3VideoModel` (`facebook/sam3`, `model.safetensors`). Checkpoints without such tracker weights (Meta's native layout, SAM 3.1 multiplex) serve images only and answer 400 for video |
-| Not covered | Point/box prompts on a chosen frame, interactive refinement, starting from a frame other than the first, the SAM 3.1 multiplex tracker |
+| Checkpoints | Transformers-format `Sam3VideoModel` (`facebook/sam3`, `model.safetensors`). SAM 3.1 serves video from a locally converted safetensors copy of the native `sam3.1_multiplex.pt` that includes the `tracker.model.*` multiplex tracker (`facebook/sam3.1` cannot be served directly; convert it with `tools/convert_sam31_checkpoint.py`; one text prompt per request; validated on AMD Instinct MI300X, not qualified on H200 here). Checkpoints without tracker weights serve images only and answer 400 for video |
+| Not covered | Point/box prompts on a chosen frame, interactive refinement, starting from a frame other than the first |
 
 ## References
 

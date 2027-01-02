@@ -26,6 +26,8 @@ from transformers import CLIPTextConfig, CLIPTextModelWithProjection
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import WeightsMapper
 
+from vllm_omni.diffusion.models.sam3.sam3_rope_kernel import can_use_rope_kernel, rope_pairs
+
 _ACTIVATIONS = {"gelu": nn.GELU, "relu": nn.ReLU}
 
 
@@ -267,6 +269,8 @@ def rotate_pairwise(x: torch.Tensor) -> torch.Tensor:
 
 
 def apply_rotary_pos_emb_2d(q, k, cos, sin):
+    if can_use_rope_kernel(q, cos, sin) and can_use_rope_kernel(k, cos, sin):
+        return rope_pairs(q, cos, sin), rope_pairs(k, cos, sin)
     q_embed, k_embed = q.float(), k.float()
     q_embed = q_embed * cos + rotate_pairwise(q_embed) * sin
     k_embed = k_embed * cos + rotate_pairwise(k_embed) * sin

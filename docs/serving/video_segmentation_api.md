@@ -9,8 +9,14 @@ video segmentation support; other models answer 400.
 
 Supported models: [SAM 3](../models/supported_models.md) (`facebook/sam3`),
 from its Transformers-format `Sam3VideoModel` checkpoint, which carries the
-detector and the memory tracker. Checkpoints without Transformers-format
-tracker weights, such as SAM 3.1's multiplex release, serve
+detector and the memory tracker, and SAM 3.1 (`facebook/sam3.1`) from Meta's
+native checkpoint converted to safetensors. `facebook/sam3.1` ships only
+`sam3.1_multiplex.pt`, which the loader does not read: convert it to a local
+model directory with `tools/convert_sam31_checkpoint.py` (it writes
+`config.json`, the tokenizer files and a safetensors file that holds the
+`tracker.model.*` multiplex tracker tensors next to the detector; loading the
+native `.pt` directly is not supported yet). SAM 3.1 tracks one text prompt per request
+and at most 128 objects at once (new detections beyond that are ignored), and was validated on AMD Instinct MI300X. Checkpoints without tracker weights serve
 [image segmentation](image_segmentation_api.md) only. See the
 [SAM 3 video recipe](gh-file:recipes/facebook/SAM3-Video-H200.md).
 
@@ -76,13 +82,18 @@ Multipart form fields:
 | ----- | ---- | ------- | ----------- |
 | `video` | file | — | Input video upload (required, at most 512 MiB). The endpoint does not fetch remote URLs. |
 | `prompt` | string | `""` | Concept to track, e.g. `"person"`. |
-| `prompts` | JSON string | — | More concepts, e.g. `["car", "bicycle"]`; at most 16 distinct prompts in total. |
+| `prompts` | JSON string | — | More concepts, e.g. `["car", "bicycle"]`; at most 16 distinct prompts in total with SAM 3. SAM 3.1 takes exactly one prompt per request. |
 | `mask_video` | bool | `false` | Also return each object's mask over the whole video as an H.264 MP4. |
 | `model` | string | served model | Must match the served model when given. |
 
-At least one non-empty prompt is required. Every frame of the upload is
-processed in decode order. A video may have at most 2048 frames (about 68 s at
-30 fps); longer videos answer 400, so split them into clips.
+At least one non-empty prompt is required. SAM 3 tracks up to 16 prompts in
+one pass. The SAM 3.1 multiplex tracker follows one text prompt per pass, like
+the reference multiplex predictor, which restarts its session for each new
+prompt; a request with more than one prompt for SAM 3.1 answers 400.
+
+Every frame of the upload is processed in decode order. A video may have at
+most 2048 frames (about 68 s at 30 fps); longer videos answer 400, so split
+them into clips.
 
 ## Response
 
@@ -140,3 +151,8 @@ list of PIL images) and extra prompts in
 `num_frames`, `fps`, `objects` (object id → prompt) and `frames`, where each
 frame has parallel `object_ids`, `scores`, `boxes` and `rle` (COCO counts)
 lists.
+
+## Accuracy check
+
+[`benchmarks/accuracy/video_segmentation`](https://github.com/vllm-project/vllm-omni/tree/main/benchmarks/accuracy/video_segmentation)
+scores this endpoint on DAVIS 2017 (foreground J) for any served model.

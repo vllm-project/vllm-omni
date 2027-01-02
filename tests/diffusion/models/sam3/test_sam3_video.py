@@ -346,3 +346,27 @@ def test_postprocess_hides_removed_objects_and_resolves_overlaps_per_prompt():
     # object 2 is another prompt's concept and keeps its own mask.
     assert not post["masks"][0].any() and post["masks"][1].sum() == 32 and post["masks"][2].sum() == 32
     assert post["boxes"][1].tolist() == [0.0, 0.0, 7.0, 3.0]
+
+
+@pytest.mark.parametrize("autocast", [False, True])
+def test_mask_iou_is_exact_even_under_bf16_autocast(autocast):
+    generator = torch.Generator().manual_seed(0)
+    yy, xx = torch.meshgrid(torch.arange(96), torch.arange(96), indexing="ij")
+
+    def discs(count):
+        cy, cx = (torch.rand(count, 1, 1, generator=generator) * 96 for _ in range(2))
+        radius = 8 + torch.rand(count, 1, 1, generator=generator) * 30
+        return ((yy - cy) ** 2 + (xx - cx) ** 2) < radius**2
+
+    masks_a, masks_b = discs(5), discs(3)
+    flat_a, flat_b = masks_a.flatten(1).unsqueeze(1), masks_b.flatten(1).unsqueeze(0)
+    expected = (flat_a & flat_b).sum(dim=2).float() / (flat_a | flat_b).sum(dim=2).float().clamp(min=1)
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        result = mask_iou(masks_a, masks_b)
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert result.dtype == torch.float32
+
+
+def test_mask_iou_of_empty_masks_is_zero():
+    empty = torch.zeros(2, 8, 8, dtype=torch.bool)
+    assert mask_iou(empty, empty).eq(0).all()
