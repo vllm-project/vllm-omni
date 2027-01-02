@@ -31,6 +31,15 @@ from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, Schedu
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
 
+def _payload_source_metadata(sender_info: Any) -> dict[str, Any] | None:
+    if isinstance(sender_info, dict):
+        host = sender_info.get("host")
+        port = sender_info.get("zmq_port")
+        if host and port:
+            return {"source_host": str(host), "source_port": int(port)}
+    return None
+
+
 def _is_full_payload_row_tensor(key: str, value: Any) -> bool:
     # MiniCPM's validity mask has one entry per codec row. Unlike scalar
     # status metadata, it must grow with codes.audio, including invalid/EOS
@@ -70,6 +79,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     # request_id -> (client_index, reason), drained into OmniConnectorOutput.
     _permanent_send_failures: dict[str, tuple[int, str]]
     _permanent_recv_failures: dict[str, tuple[int, str]]
+    _pending_recv_failure_deliveries: dict[str, tuple[int, str]]
     _recv_waiting_since: dict[str, float]
     _paused_chunk_receivers: set[str]
 
@@ -483,7 +493,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     #  Output aggregation
     # ------------------------------------------------------------------ #
 
-    def get_omni_connector_output(self) -> OmniConnectorOutput:
+    def get_omni_connector_output(self, *, include_recv_failures: bool = True) -> OmniConnectorOutput:
         """Collect and reset transfer results for this execute_model cycle.
 
         ``request_metadata`` carries only lightweight scheduling metadata.
@@ -494,9 +504,9 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             return OmniConnectorOutput()
         drain_lock = getattr(self, "_omni_connector_output_drain_lock", None)
         if drain_lock is None:
-            return self._drain_omni_connector_output()
+            return self._drain_omni_connector_output(include_recv_failures=include_recv_failures)
         with drain_lock:
-            return self._drain_omni_connector_output()
+            return self._drain_omni_connector_output(include_recv_failures=include_recv_failures)
 
     @staticmethod
     def _connector_output_has_signals(output: OmniConnectorOutput) -> bool:
@@ -949,6 +959,19 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
     #  Streaming chunk mode  (recv_chunk / send_chunk)
     # ------------------------------------------------------------------ #
 
+    @classmethod
+    def _same_recv_registration(cls, current: Any, request: Any) -> bool:
+        """A scheduler repark with the same route keeps the in-flight receive."""
+        if current is request:
+            return True
+        if current is None or getattr(current, "external_req_id", None) != getattr(request, "external_req_id", None):
+            return False
+        if cls._task_client_index(current) != cls._task_client_index(request):
+            return False
+        old = getattr(current, "payload_sender_info", None)
+        new = request.payload_sender_info
+        return old is new or _payload_source_metadata(old) == _payload_source_metadata(new)
+
     def register_chunk_recv(self, request: Any) -> None:
         """Register a request for async chunk retrieval by the bg thread.
 
@@ -963,8 +986,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         # otherwise recv keys become `None_<stage>_<chunk>` and collide
         # across requests.
         ext = getattr(request, "external_req_id", None)
-        self._request_ids_mapping[request_id] = ext if ext is not None else request_id
         with self._lock:
+            self._request_ids_mapping[request_id] = ext if ext is not None else request_id
             if request_id in self._stage_recv_req_ids:
                 return
             # Don't re-register if the finish sentinel was already received
@@ -975,7 +998,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 if self.is_data_transfer_rank():
                     self._stage_full_payload_locked(request_id, OmniSerializer.deserialize(request.payload_sender_info))
                 return
-            self._pending_load_reqs[request_id] = request
+            if not self._same_recv_registration(self._pending_load_reqs.get(request_id), request):
+                self._pending_load_reqs[request_id] = request
             # Chunk streams reset their wait in the scheduling coordinator when a
             # chunk arrives. Starting one clock here fails a healthy stream
             # that simply runs longer than the timeout. Full payload has no
@@ -1207,6 +1231,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             self._permanent_recv_failures = failures
         return failures
 
+    def _pending_recv_failure_delivery_map(self) -> dict[str, tuple[int, str]]:
+        deliveries = getattr(self, "_pending_recv_failure_deliveries", None)
+        if deliveries is None:
+            deliveries = {}
+            self._pending_recv_failure_deliveries = deliveries
+        return deliveries
+
     def _recv_wait_since(self) -> dict[str, float]:
         waits = getattr(self, "_recv_waiting_since", None)
         if waits is None:
@@ -1220,6 +1251,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         waits = getattr(self, "_recv_waiting_since", None)
         if waits is not None:
             waits.pop(req_id, None)
+        for name in ("_permanent_recv_failures", "_pending_recv_failure_deliveries"):
+            rows = getattr(self, name, None)
+            if rows is not None:
+                rows.pop(req_id, None)
         super()._clear_recv_delivery_state(req_id)
 
     def _full_payload_recv_deadline(self, req_id: str) -> float | None:
@@ -1247,19 +1282,21 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             return False
         with self._lock:
             started = self._recv_wait_since().get(req_id)
-        if started is None or time.monotonic() - started < timeout_s:
+            request = self._pending_load_reqs.get(req_id)
+        if request is None or started is None or time.monotonic() - started < timeout_s:
             return False
         # The previous poll may have returned before this deadline and left a
         # read claim on this thread. Drop it here; the post-get path only
         # abandons when the get itself observes the deadline.
-        self._abandon_recv_claim(req_id)
+        self._abandon_recv_claim(req_id, request)
         self._record_permanent_recv_failure(
             req_id,
             f"timed out waiting for connector input after {timeout_s:g}s",
+            request,
         )
         return True
 
-    def _remember_recv_claim_key(self, req_id: str, connector_get_key: str | None) -> bool:
+    def _remember_recv_claim_key(self, req_id: str, connector_get_key: str | None, request: Any) -> bool:
         """Save the claim key only if this receive is still pending.
 
         Returns False when runner cleanup already dropped the receive. The
@@ -1269,7 +1306,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         """
         with self._lock:
             pending = getattr(self, "_pending_load_reqs", None)
-            if pending is None or req_id not in pending:
+            if pending is None or pending.get(req_id) is not request:
                 return False
             if connector_get_key:
                 claim_keys = getattr(self, "_active_recv_claim_keys", None)
@@ -1296,18 +1333,20 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             except Exception:
                 logger.debug("abandon_get failed for %s", connector_get_key, exc_info=True)
 
-    def _abandon_recv_claim(self, req_id: str) -> None:
+    def _abandon_recv_claim(self, req_id: str, request: Any) -> None:
         """Drop this thread's unresolved read claim for one request."""
         connector = getattr(self, "_omni_connector", None)
         abandon = getattr(connector, "abandon_get", None)
         if not callable(abandon):
             return
         with self._lock:
+            if self._pending_load_reqs.get(req_id) is not request:
+                return
             connector_get_key = self._active_recv_claim_keys.pop(req_id, None)
+            if not connector_get_key:
+                external_req_id = self._request_ids_mapping.get(req_id, req_id)
+                chunk_id = self._get_req_chunk[req_id]
         if not connector_get_key:
-            request = self._pending_load_reqs.get(req_id)
-            external_req_id = self._request_ids_mapping.get(req_id, req_id)
-            chunk_id = self._get_req_chunk[req_id]
             _from_stage, _to_stage, connector_get_key, _metadata = self._stage_payload_recv_spec(
                 external_req_id,
                 str(self._stage_id - 1),
@@ -1322,14 +1361,37 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         except Exception:
             logger.debug("abandon_get failed for %s", connector_get_key, exc_info=True)
 
-    def _record_permanent_recv_failure(self, req_id: str, reason: str) -> None:
+    def _record_permanent_recv_failure(self, req_id: str, reason: str, request: Any) -> None:
         with self._lock:
-            request = self._pending_load_reqs.pop(req_id, None)
+            if self._pending_load_reqs.get(req_id) is not request:
+                return
+            self._pending_load_reqs.pop(req_id)
             self._recv_wait_since().pop(req_id, None)
+            self._chunk_stream_completed.add(req_id)
             stage_id = getattr(self, "_stage_id", "?")
             message = f"Stage-{stage_id} connector receive failed for request {req_id!r}: {reason}"
-            self._permanent_recv_failure_map().setdefault(req_id, (self._task_client_index(request), message))
+            failure = self._task_client_index(request), message
+            sink = getattr(self, "_omni_connector_output_sink", None)
+            if sink is None:
+                self._permanent_recv_failure_map().setdefault(req_id, failure)
+            else:
+                self._pending_recv_failure_delivery_map()[req_id] = failure
         logger.error("%s", message)
+        if sink is None:
+            return
+        delivered = False
+        try:
+            sink(OmniConnectorOutput(permanent_recv_failures={req_id: failure}))
+            delivered = True
+        except Exception:
+            logger.exception("Connector output sink failed for receive failure %s", req_id)
+        with self._lock:
+            deliveries = self._pending_recv_failure_delivery_map()
+            if deliveries.get(req_id) is not failure:
+                return
+            deliveries.pop(req_id)
+            if not delivered:
+                self._permanent_recv_failure_map().setdefault(req_id, failure)
 
     @staticmethod
     def _task_client_index(request: Any | None) -> int:
@@ -1409,12 +1471,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         handle: dict[str, Any] | None = None,
     ) -> tuple[str, str, str | None, dict[str, Any] | None]:
         """Resolve a connector-independent request key and transfer metadata."""
-        metadata = None
-        if isinstance(sender_info, dict):
-            host = sender_info.get("host")
-            port = sender_info.get("zmq_port")
-            if host and port:
-                metadata = {"source_host": str(host), "source_port": int(port)}
+        metadata = _payload_source_metadata(sender_info)
         if isinstance(handle, dict):
             return (
                 str(handle.get("from_stage", from_stage)),
@@ -1426,6 +1483,16 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
 
     def _poll_single_request(self, req_id: str, *, publish_ready: bool = True) -> bool:
         """Poll connector for one chunk of a request (non-blocking)."""
+        request = self._pending_load_reqs.get(req_id)
+        if request is None:
+            return False
+        try:
+            return self._poll_registered_request(req_id, request, publish_ready=publish_ready)
+        except PermanentTransferError as exc:
+            self._record_permanent_recv_failure(req_id, str(exc), request)
+            return False
+
+    def _poll_registered_request(self, req_id: str, request: Any, *, publish_ready: bool) -> bool:
         connector = self._omni_connector
         if connector is None:
             return False
@@ -1452,7 +1519,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         target_stage_id = self._stage_id - 1
         chunk_id = self._get_req_chunk[req_id]
         external_req_id = self._request_ids_mapping.get(req_id, req_id)
-        request = self._pending_load_reqs.get(req_id)
         from_stage, to_stage, connector_get_key, metadata = self._stage_payload_recv_spec(
             external_req_id,
             str(target_stage_id),
@@ -1464,7 +1530,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         # this thread, and runner cleanup may remove the pending receive before
         # the next poll can recompute the key. Recheck pending under the same
         # lock; if cleanup already won, skip the get entirely.
-        if not self._remember_recv_claim_key(req_id, connector_get_key):
+        if not self._remember_recv_claim_key(req_id, connector_get_key, request):
             return False
 
         if self._async_chunk:
@@ -1488,12 +1554,14 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             if result is None and deadline is not None and time.monotonic() >= deadline and connector_get_key:
                 # The read stopped at the request deadline. Drop its claim so a
                 # later poll cannot publish the buffer after the request fails.
-                self._abandon_recv_claim(req_id)
+                self._abandon_recv_claim(req_id, request)
 
         if result is None:
             return False
 
         with self._lock:
+            if self._pending_load_reqs.get(req_id) is not request:
+                return False
             self._active_recv_claim_keys.pop(req_id, None)
 
         payload_data, _size = result
@@ -1511,7 +1579,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             )
 
         with self._lock:
-            if self._async_chunk and request is not None and req_id not in self._pending_load_reqs:
+            if self._pending_load_reqs.get(req_id) is not request:
                 # A connector get can return after cancellation removed its
                 # receiver. Do not recreate delivery state for that request.
                 return False
@@ -1535,7 +1603,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 payload_consumable = self._payload_is_consumable(payload_data)
 
             with self._lock:
-                if request is not None and req_id not in self._pending_load_reqs:
+                if self._pending_load_reqs.get(req_id) is not request:
                     # Receive may overlap cancellation; do not republish
                     # readiness after the request was torn down.
                     return False
@@ -1614,6 +1682,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             else:
                 engine_inputs = payload_data
             with self._lock:
+                if self._pending_load_reqs.get(req_id) is not request:
+                    return False
                 self._stage_full_payload_locked(req_id, engine_inputs)
             logger.debug(
                 "[Stage-%s] full_payload recv complete: req=%s key=%s payload_type=%s",
@@ -1857,7 +1927,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         self._send_side_request_payload[req_id] = merged
         return cast(OmniPayload, dict(merged))
 
-    def _drain_omni_connector_output(self) -> OmniConnectorOutput:
+    def _drain_omni_connector_output(self, *, include_recv_failures: bool = True) -> OmniConnectorOutput:
         tp_group = self._get_local_tp_group()
         # Stage zero has no upstream payload to fan out. In MRv2 its output
         # is materialized only on the reply rank, so a receive-side collective
@@ -1904,8 +1974,10 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
             stage_payloads, self._run_stage_payloads = self._run_stage_payloads, {}
             permanent_send_failures = dict(self._permanent_send_failure_map())
             self._permanent_send_failures.clear()
-            permanent_recv_failures = dict(self._permanent_recv_failure_map())
-            self._permanent_recv_failures.clear()
+            permanent_recv_failures = {}
+            if include_recv_failures:
+                permanent_recv_failures = dict(self._permanent_recv_failure_map())
+                self._permanent_recv_failures.clear()
 
         output = OmniConnectorOutput(
             chunk_ready_req_ids=set(self._chunk_ready_req_ids),
@@ -1996,8 +2068,6 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     continue
                 if self._poll_single_request(req_id, publish_ready=False):
                     ready.append(req_id)
-            except PermanentTransferError as exc:
-                self._record_permanent_recv_failure(req_id, str(exc))
             except Exception:
                 logger.warning("Error receiving data for %s", req_id, exc_info=True)
         if ready and self._async_chunk:
@@ -2076,7 +2146,7 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         sink = getattr(self, "_omni_connector_output_sink", None)
         if sink is None:
             return False
-        output = self.get_omni_connector_output()
+        output = self.get_omni_connector_output(include_recv_failures=False)
         if not self._connector_output_has_signals(output):
             return False
         sink(output)

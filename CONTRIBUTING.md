@@ -2,6 +2,8 @@
 
 You may find information about contributing to vLLM-Omni on [Contributing](https://vllm-omni.readthedocs.io/en/latest/contributing/).
 
+For the Rust workspace layout, toolchain and build commands, see [Rust development](rust/README.md).
+
 Maintainer triage and merge operations are described in the [PR merge loop](docs/contributing/ci/pr_merge_loop.md).
 
 Before code changes or PR submission, check [review and issue lessons](docs/contributing/ci/lessons.md) and apply the entries relevant to your change, verifying their evidence against the current revision.
