@@ -31,6 +31,7 @@ def enable_cosmos3_seacache(
         residual_order=config.sea_residual_order,
         max_consecutive_cached=config.sea_max_consecutive_cached,
         power_exp=config.sea_power_exp,
+        offload_history=config.sea_offload_history,
     )
     hook = apply_sea_cache_hook(
         transformer,
@@ -44,12 +45,14 @@ def enable_cosmos3_seacache(
         ),
     )
     logger.info(
-        "SeaCache enabled for %s (threshold=%s, residual_order=%d, max_consecutive_cached=%d, power_exp=%s)",
+        "SeaCache enabled for %s (threshold=%s, residual_order=%d, max_consecutive_cached=%d, power_exp=%s, "
+        "offload_history=%s)",
         pipeline.__class__.__name__,
         sea_config.threshold,
         sea_config.residual_order,
         sea_config.max_consecutive_cached,
         sea_config.power_exp,
+        sea_config.offload_history,
     )
     return hook
 
