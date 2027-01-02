@@ -245,3 +245,10 @@ def test_omni_assert_result_finishes_nonbaseline_validation_before_reporting_reg
     result["duplex_session_metrics"] = [{"audio_turn_count": 2}]
     with pytest.raises(PerformanceBaselineRegressionError, match="request_throughput"):
         assert_result(result, params, 1, check_baseline=True)
+
+
+def test_customvoice_throughput_keeps_the_default_ttfp_tolerance() -> None:
+    configs = json.loads((Path(__file__).parent / "test_tts.json").read_text(encoding="utf-8"))
+    customvoice = next(config for config in configs if config["test_name"] == "test_qwen3_tts_customvoice")
+    throughput = next(entry for entry in customvoice["benchmark_params"] if entry["eval_phase"] == "throughput")
+    assert 64 in throughput["max_concurrency"] and "baseline_metric_tolerance" not in throughput

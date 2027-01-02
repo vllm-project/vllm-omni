@@ -166,7 +166,8 @@ labels; a pytest selection marker does not establish physical hardware identity.
 An entry may set `baseline_metric_tolerance` to use a different tolerance for
 named metrics on one hardware label. The Qwen3-TTS two-card H100 cases use 20%
 for mean and median audio TTFP, which varies by more than 10% between runs of the
-same commit. Their throughput, latency and RTF gates stay at 10%.
+same commit. CustomVoice throughput keeps 10% so that its known TTFP slowdown at
+concurrency 64 stays visible. Throughput, latency and RTF gates stay at 10%.
 
 A DFX sweep with `require_audio_coverage: true` checks every measured request
 at each concurrency. Each request must produce positive, finite audio duration,

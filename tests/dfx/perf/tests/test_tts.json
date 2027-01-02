@@ -497,12 +497,6 @@
           "task_type": "CustomVoice"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration,audio_icl,audio_underrun",
-        "baseline_metric_tolerance": {
-          "H100": {
-            "median_audio_ttfp_ms": 0.2,
-            "mean_audio_ttfp_ms": 0.2
-          }
-        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
