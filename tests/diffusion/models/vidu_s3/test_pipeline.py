@@ -3211,7 +3211,7 @@ def test_avatar_rejects_removed_enable_a5_dac(od_config, legacy, dac_device):
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("device_name", ["Ascend910B4", "Ascend910B2"])
+@pytest.mark.parametrize("device_name", ["Ascend910B4", "Ascend910B3", "Ascend910B2"])
 def test_avatar_910b_dac_default(avatar_audio_pipeline, monkeypatch, streaming, split, device_name):
     import sys
 
@@ -3223,7 +3223,7 @@ def test_avatar_910b_dac_default(avatar_audio_pipeline, monkeypatch, streaming, 
     torch_npu = SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: device_name))
     monkeypatch.setitem(sys.modules, "torch_npu", torch_npu)
     pipeline._load_avatar_audio()
-    use_npu = device_name == "Ascend910B4" and not streaming
+    use_npu = device_name in ("Ascend910B3", "Ascend910B4") and not streaming
     assert recorded["dac_device"] == (pipeline.text_encoder_device if use_npu else torch.device("cpu"))
     monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", lambda wave, *a, **kw: wave)
     pipeline._encode_avatar_audio(torch.zeros(1, 2, 24_000), 0.5)
