@@ -53,7 +53,7 @@ from vllm_omni.config.model import load_outer_hf_config
 from vllm_omni.cudagraph.capture_errors import is_recoverable_capture_error
 from vllm_omni.data_entry_keys import Embeddings, HiddenStates, Ids, OmniPayload, OmniPayloadMeta
 from vllm_omni.metrics import definitions as defs
-from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
+from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin, without_owner
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.qwen3_omni.codec_config import talker_first_audio_enabled
 from vllm_omni.model_executor.models.qwen3_omni.quantization import (
@@ -450,7 +450,7 @@ class Qwen3OmniMoeForConditionalGeneration(
                 and not extra.get("talker_first_audio")
             ):
                 self.eager_decode_settled = self._text_exhausted
-                self.eager_settled_text_step = self._pad_step
+                self.eager_settled_text_step = without_owner(self._pad_step, self)
                 self.make_frame_finalizer = self._frame_finalizer
                 logger.info("Compact Talker frame snapshots enabled")
             if (
