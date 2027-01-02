@@ -901,6 +901,15 @@ class Qwen3OmniMoeThinkerProcessingInfo(Qwen2AudioProcessingInfo, Qwen2_5_VLProc
 Qwen3OmniMoeThinkerDummyInputsBuilder = Qwen2_5OmniThinkerDummyInputsBuilder
 
 
+def _compute_video_frame_timestamps(
+    grid_t: int,
+    second_per_grid_t: float,
+    position_id_per_seconds: int | float,
+) -> np.ndarray:
+    """Compute exact floating-point video frame timestamps on the M-RoPE timeline."""
+    return np.arange(grid_t) * second_per_grid_t * position_id_per_seconds
+
+
 class Qwen3OmniMoeThinkerMultiModalProcessor(
     Qwen2_5OmniThinkerMultiModalProcessor,
     _UpstreamQwen3Processor,
@@ -915,7 +924,6 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
         video_grid_thw: list[int] | torch.Tensor,
         video_second_per_grid_t: float,
     ) -> list[int]:
-        shift = 0
         audio_token_id = thinker_config.audio_token_id
         video_token_id = thinker_config.video_token_id
         audio_start_token_id = thinker_config.audio_start_token_id
@@ -926,12 +934,13 @@ class Qwen3OmniMoeThinkerMultiModalProcessor(
         curr_video_grid_thw = next(iter([video_grid_thw]))
         height = curr_video_grid_thw[1] // spatial_merge_size
         width = curr_video_grid_thw[2] // spatial_merge_size
-        video_token_indices = np.arange(curr_video_grid_thw[0]).reshape(-1, 1, 1)
-        video_token_indices = np.broadcast_to(
-            video_token_indices, (video_token_indices.shape[0], height, width)
-        ).reshape(-1)
-        video_token_indices = (
-            (video_token_indices + shift) * next(iter([video_second_per_grid_t])) * position_id_per_seconds
+        video_token_indices = np.repeat(
+            _compute_video_frame_timestamps(
+                curr_video_grid_thw[0],
+                next(iter([video_second_per_grid_t])),
+                position_id_per_seconds,
+            ),
+            height * width,
         )
         video_data_index, audio_data_index = 0, 0
         updates = [audio_start_token_id]
@@ -1733,6 +1742,8 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
                         "grid_h": h // spatial_merge_size,
                         "grid_w": w // spatial_merge_size,
                         "t_factor": second_per_grid_ts * position_id_per_seconds,
+                        "second_per_grid_ts": second_per_grid_ts,
+                        "position_id_per_seconds": position_id_per_seconds,
                         "use_audio_in_video": use_audio_in_video,
                         "audio_feature_length": audio_for_video.get(offset),
                         "placeholder_len": mm_feature.mm_position.length,
@@ -1772,19 +1783,26 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(
         h_index = np.tile(np.arange(grid_h).reshape(1, -1, 1), (grid_t, 1, grid_w)).flatten()
         w_index = np.tile(np.arange(grid_w).reshape(1, 1, -1), (grid_t, grid_h, 1)).flatten()
         t_index_raw = np.arange(grid_t)
-        t_index_scaled = (t_index_raw * t_factor).astype(np.int64)
+        if "second_per_grid_ts" in data and "position_id_per_seconds" in data:
+            t_index_exact = _compute_video_frame_timestamps(
+                grid_t,
+                data["second_per_grid_ts"],
+                data["position_id_per_seconds"],
+            )
+        else:
+            t_index_exact = t_index_raw * t_factor
+        t_index_scaled = t_index_exact.astype(np.int64)
         t_index = np.repeat(t_index_scaled, grid_h * grid_w)
 
         video_pos = np.stack([t_index, h_index, w_index]) + start_idx
         audio_pos = np.broadcast_to(np.arange(audio_len), (3, audio_len)) + start_idx
 
-        video_t_values = video_pos[0]
-        audio_t_values = audio_pos[0]
+        video_t_values = np.repeat(t_index_exact, grid_h * grid_w)
 
         pos_ids_list: list[np.ndarray] = []
         video_idx, audio_idx = 0, 0
         while video_idx < num_video and audio_idx < audio_len:
-            if video_t_values[video_idx] <= audio_t_values[audio_idx]:
+            if video_t_values[video_idx] <= audio_idx:
                 pos_ids_list.append(video_pos[:, video_idx : video_idx + 1])
                 video_idx += 1
             else:
