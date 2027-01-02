@@ -216,8 +216,8 @@ def _npu_sparse_attention_config(od_config: OmniDiffusionConfig) -> RainFusionCo
         raise ValueError(f"{source}: MAGI-2 RainFusion: {exc}") from exc
     if config.sparsity == 0 and config.image_sparsity:
         raise ValueError(f"{source}: MAGI-2 full-block attention requires image_sparsity=0")
-    if config.start_step or config.end_step or od_config.diffusion_attention_schedule is not None:
-        raise ValueError(f"{source}: MAGI-2 RainFusion does not support step scheduling")
+    if od_config.diffusion_attention_schedule is not None:
+        raise ValueError(f"{source}: MAGI-2 RainFusion does not support diffusion_attention_schedule")
     return config
 
 
@@ -476,6 +476,7 @@ class Magi2VideoPipeline(
     process-wide deterministic state.
     """
 
+    _rainfusion: RainFusionConfig | None = None
     supports_step_execution: ClassVar[bool] = True
     denoise_step_updates_state: ClassVar[bool] = True
     supports_request_cancellation: ClassVar[bool] = True
@@ -507,6 +508,7 @@ class Magi2VideoPipeline(
         if not od_config.model:
             raise ValueError("MAGI-2 requires od_config.model")
         self._sequence_parallel_size, rainfusion = _validate_base_topology(od_config)
+        self._rainfusion = rainfusion
         cache_gib = _pipeline_arg(od_config, "magi2_dlo_cache_gib", 0)
         if type(cache_gib) is not int or cache_gib < 0:
             raise ValueError("magi2_dlo_cache_gib must be a non-negative integer per worker")
@@ -1148,6 +1150,7 @@ class Magi2VideoPipeline(
         grid: tuple[int, int, int],
         audio_len: int,
         seed: int,
+        steps: int,
         initial_noise: Future[torch.Tensor] | None = None,
         cfg: Magi2GenerationConfig = MAGI2_GENERATION_CONFIG,
     ) -> tuple[Magi2Sequence, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -1170,6 +1173,7 @@ class Magi2VideoPipeline(
             refs=references,
             device=device,
             world_size=self._sequence_parallel_size,
+            dense_steps=self._rainfusion.dense_indices(steps) if self._rainfusion is not None else frozenset(),
         )
         if self._is_output_rank:
             logger.info("MAGI-2 sequence: %d tokens (%d rows with padding)", sequence.valid, sequence.total)
@@ -1220,7 +1224,7 @@ class Magi2VideoPipeline(
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with self._agree_stage("prepare denoising"):
             sequence, video, audio, first_frame = self._prepare_denoise(
-                conditions, grid=grid, audio_len=audio_len, seed=seed, initial_noise=initial_noise, cfg=cfg
+                conditions, grid=grid, audio_len=audio_len, seed=seed, steps=steps, initial_noise=initial_noise, cfg=cfg
             )
         with self._resident_layers(), self.progress_bar(total=steps) as progress:
             return denoise(
@@ -1232,6 +1236,7 @@ class Magi2VideoPipeline(
                 video_shift=cfg.shift,
                 audio_shift=cfg.audio_shift,
                 on_step=lambda _index: progress.update(),
+                on_step_start=sequence.set_step_index,
                 edit=edit,
             )
 
@@ -1442,7 +1447,7 @@ class Magi2VideoPipeline(
         edit, restore = self._prepare_edit(request.media, grid, audio_len, cfg)
         with self._agree_stage("prepare denoising step"):
             sequence, video, audio, first_frame = self._prepare_denoise(
-                conditions, grid=grid, audio_len=audio_len, seed=request.seed, cfg=cfg
+                conditions, grid=grid, audio_len=audio_len, seed=request.seed, steps=request.steps, cfg=cfg
             )
             schedule = Magi2EulerSchedule.create(request.steps, cfg.shift, cfg.audio_shift, video.device)
             state.timesteps = schedule.video_ts[:-1]
@@ -1466,6 +1471,7 @@ class Magi2VideoPipeline(
         check_request_cancellation()
         if state.step_index == 0:
             step.resident.enter_context(self._resident_layers())
+        step.sequence.set_step_index(state.step_index)
         video, audio = step.schedule.advance(
             lambda *args: step.sequence.forward(self.transformer, *args),
             state.step_index,

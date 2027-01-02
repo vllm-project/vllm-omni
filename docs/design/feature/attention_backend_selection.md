@@ -171,6 +171,15 @@ pipeline resolves a single RainFusionConfig at initialization. The shared
 function delegates RF-v2 and RF-v3 kernel selection to MindIE-SD. Generic
 RainFusion keeps its equal-head input checks and single output.
 
+RainFusion evaluates zero-based `block_sparse.dense_steps` before the
+`start_step` and `end_step` counts. Only an empty selector uses the counts.
+Generic attention keeps its dense fallback. MAGI-2 resolves the selection
+against each request's actual length. Both denoising entry points publish
+the step before the forward, and only request-local metadata changes.
+[Selected steps](../../user_guide/diffusion/attention_backends/rainfusion.md#full-blocks-on-selected-steps)
+use the same grouped kernel, precision and sink with target and reference
+block selection disabled.
+
 ## Model integration contract
 
 Each diffusion attention call declares a stable role and, when appropriate, a

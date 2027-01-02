@@ -17,7 +17,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     VideoTokenLayout,
     VideoTokenSpan,
 )
-from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl
+from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl, RainFusionConfig
 from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation, StrategyAttention
 from vllm_omni.diffusion.data import MindIEParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelResources
@@ -184,7 +184,8 @@ def test_rf_hoist_skips_strategy_attention(mocker):
     assert branch.static_kwargs["video_token_layout"] is layout
 
 
-def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, monkeypatch):
+@pytest.mark.parametrize("schedule,tail_dense", [({"start_step": 1}, False), ({"dense_steps": [0, 2]}, True)])
+def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, monkeypatch, schedule, tail_dense):
     plan = torch.tensor([0, 1, 4, 5, 2, 3, 10, 11, 12, 13, 6, 7, 8, 9])
     root = ModuleType("mindiesd")
     setattr(
@@ -208,8 +209,9 @@ def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, 
     groups = branch.timestep_group_dev.clone()
     model = SimpleNamespace(blocks=[SimpleNamespace(attn=SimpleNamespace(attention=adapter.attention))])
     use_cp(adapter, 4)
-    config = adapter.impl.rainfusion
-    config.enabled, config.skip_layers, config.start_step, config.end_step = True, frozenset(), 1, 0
+    adapter.impl.rainfusion = RainFusionConfig.from_backend_kwargs(
+        {"sparsity": 0.8, "sparse_type": "rf_v3", "parallel": {}, **schedule}
+    )
     adapter.impl.layer_idx = 0
     adapter.impl._resolve_plan = lambda metadata: RainFusionAttentionImpl._resolve_plan(adapter.impl, metadata)
     adapter.impl._resolve_layout_plan = lambda _: None
@@ -240,6 +242,12 @@ def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, 
     ctx.denoise_step_idx = 1
     assert torch.equal(run(adapter, query=q), q + 1)
     assert adapter.calls[0][-1]["pre_rearranged"] is True
+    ctx.denoise_step_idx = 2
+    if tail_dense:
+        assert run(adapter, query=q) is None
+    else:
+        assert torch.equal(run(adapter, query=q), q + 1)
+    assert len(adapter.calls) == (1 if tail_dense else 2)
 
 
 @pytest.mark.parametrize(

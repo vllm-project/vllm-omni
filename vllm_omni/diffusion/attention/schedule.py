@@ -19,15 +19,28 @@ if TYPE_CHECKING:
 _RANGE_FIELDS = frozenset({"start", "end", "profile"})
 
 
-def block_sparse_step_enabled(start_step: int, end_step: int, ctx: "ForwardContext | None") -> bool:
-    """Keep the first ``start_step`` and last ``end_step`` steps dense.
+def is_dense_step(
+    step_index: int | None, total_steps: int | None, *, start_step: int, end_step: int, dense_steps: frozenset[int]
+) -> bool:
+    """A nonempty explicit selection overrides both windows. Missing required progress stays dense."""
+    if step_index is None:
+        return bool(start_step or end_step or dense_steps)
+    if dense_steps:
+        return step_index in dense_steps
+    return step_index < start_step or (end_step > 0 and (total_steps is None or step_index >= total_steps - end_step))
 
-    Fall back to dense attention when a configured boundary cannot be evaluated.
-    """
-    if ctx is None or ctx.denoise_step_idx is None:
-        return not start_step and not end_step
-    step, total = ctx.denoise_step_idx, ctx.total_denoise_steps
-    return step >= start_step and (not end_step or (total is not None and step < total - end_step))
+
+def block_sparse_step_enabled(
+    start_step: int, end_step: int, ctx: "ForwardContext | None", *, dense_steps: frozenset[int] = frozenset()
+) -> bool:
+    """Whether this denoise forward can use block selection."""
+    return not is_dense_step(
+        ctx.denoise_step_idx if ctx is not None else None,
+        ctx.total_denoise_steps if ctx is not None else None,
+        start_step=start_step,
+        end_step=end_step,
+        dense_steps=dense_steps,
+    )
 
 
 class InvalidAttentionScheduleError(OmniClientError):

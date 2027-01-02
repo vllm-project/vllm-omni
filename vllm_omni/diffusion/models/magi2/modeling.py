@@ -76,6 +76,7 @@ if TYPE_CHECKING:
 
 VIDEO, AUDIO, TEXT = 0, 1, 2
 NUM_MODALITY = 3
+_DENSE_STEP_KEY = "magi2_dense_step"
 
 CHECKPOINT_INDEX_FILE = "model.safetensors.index.json"
 # Routed expert banks, head-major ``[num_heads * num_experts, ...]`` in the checkpoint.
@@ -179,6 +180,7 @@ class ForwardContext:
     def __init__(self, modality: torch.Tensor, valid: int, split_sizes: list[int], video_rows: int = 0) -> None:
         self.video_rows = video_rows
         self.video_grid: tuple[int, int, int] | None = None
+        self.dense_step = False
         self.image_spans: list[dict[str, object]] = []
         self.ref_video_spans: list[dict[str, object]] = []
         self.perm = torch.argsort(modality, stable=True)
@@ -532,6 +534,8 @@ class Magi2AttentionKernel(nn.Module):
                 raise ValueError("MAGI-2 RainFusion requires eager BF16 NPU kernels and pure Ulysses")
             from .layers.npu.attention_ops import rainfusion_with_lse
 
+            if attn_metadata.extra.get(_DENSE_STEP_KEY):
+                rainfusion = rainfusion.full_blocks
             grid = attn_metadata.extra.get("magi2_video_grid")
             if (
                 valid
@@ -807,6 +811,7 @@ class Magi2Attention(nn.Module):
                         "magi2_sinks": self.sinks.chunk(self.linear_g.tp_group.world_size)[self.linear_g.tp_group.rank],
                         "magi2_video_rows": ctx.video_rows,
                         "magi2_video_grid": ctx.video_grid,
+                        _DENSE_STEP_KEY: ctx.dense_step,
                         "magi2_image_spans": ctx.image_spans,
                         "magi2_ref_video_spans": ctx.ref_video_spans,
                         "magi2_valid": ctx.valid,

@@ -349,7 +349,8 @@ The following example uses `mix` precision on Ascend 950 and is included in the 
 | --- | --- |
 | `precision` | Use `mix` on Ascend 950 and `bf16` on A2/A3. |
 | `sparsity` | Video block drop rate in [0, 1). Default 0.8. Use 0 for full attention. |
-| `dense_steps` | Zero-based steps that use all blocks. For 16 steps, `[0,1,14,15]` selects the first two and last two. |
+| `dense_steps` | Zero-based steps that use all blocks at the same precision. For 16 steps, `[0,1,14,15]` or `"0-1,14-15"` selects the first two and last two. Out-of-range indices are ignored. |
+| `start_step`, `end_step` | Counts of full-block steps at the start and end of each request. Set both to 2 for a variable step count. A nonempty `dense_steps` overrides both counts. |
 
 ### Optional mHC fusion
 

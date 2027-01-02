@@ -17,6 +17,7 @@ globally.
 | --- | --- | --- |
 | `sparsity` | finite, `[0, 1]` | Nominal dropped-key-block fraction for video; default `0.8` |
 | `image_sparsity` | finite, `[0, 1]` | Reference-image block sparsity for MiniMax-H3 and MAGI-2. Default `0` keeps image blocks dense. See [packet KV](../parallelism/mindiesd.md#minimax-h3-reference-images-and-packet-kv). |
+| `dense_steps` | list of non-negative integers or a selector such as `"0-1,7,14-15"` | Zero-based dense steps. A nonempty selection overrides both counts. Ranges include both ends. |
 | `start_step` | integer, `>= 0` | Number of early denoise steps kept dense |
 | `end_step` | integer, `>= 0` | Number of final denoise steps kept dense (tail fallback) |
 | `precision` | `"bf16"`, `"fp16"`, `"fp8"`, `"mix"`, `"mxfp8"` | Kernel precision mode; default `"bf16"`. The distributed executor supports only the combinations below |
@@ -106,10 +107,27 @@ using the LSE of the same visible keys. This path has no Flash fallback.
 Reference images and clips stay dense by default. With positive
 `sparsity`, setting `image_sparsity` above zero enables separate reference
 grids. Images use that rate and clips use the video rate. Audio and text
-remain protected. MAGI-2 uses one policy for the whole request.
-Leave `start_step` and `end_step` at zero. See the optional RainFusion
-sections in [Ascend 910B](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-910B.md#optional-rainfusion-attention) and
-[Ascend 950DT](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU-950DT.md#optional-rainfusion-attention) for examples.
+remain protected.
+
+### Full blocks on selected steps
+
+For `Magi2VideoPipeline` on Ascend 950, add this option to the serve command.
+
+```bash
+--diffusion-attention-config '{"default":{"backend":"RAINFUSION_ATTN","block_sparse":{"precision":"mix","sparsity":0.8,"dense_steps":[0,1,14,15]}}}'
+```
+
+With 16 steps, `"dense_steps":[0,1,14,15]` and `"start_step":2,"end_step":2`
+both select the first two and last two steps. With 8 steps, the list selects
+only 0 and 1, while the counts select 0, 1, 6 and 7. A nonempty list or
+selector overrides both counts even if every index falls outside the request.
+Omit `dense_steps` or leave it empty to use the counts.
+
+On each selected step MAGI-2 keeps the same RainFusion precision, grouped
+heads and sink correction. It uses all target and reference blocks in original
+token order. These settings apply in both request and step execution.
+The separate `diffusion_attention_schedule` profile API remains unsupported
+for MAGI-2. See the [Ascend recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/SandAI/MAGI-2/MAGI-2-NPU.md#optional-rainfusion-attention).
 
 ## Wan2.2 T2V quantization on Ascend
 

@@ -21,11 +21,13 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     PackedPaddingMetadata,
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
-from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled
+from vllm_omni.diffusion.attention.schedule import block_sparse_step_enabled, is_dense_step
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.data import (
+    DENSE_STEPS_KEY,
     AttentionSpec,
     MindIEParallelConfig,
+    parse_dense_steps,
     resolve_mindie_sparse_backend,
 )
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
@@ -106,8 +108,8 @@ class RainFusionConfig:
 
     ``sparsity`` is the nominal fraction of key blocks dropped per query block.
     The realized sparsity is lower because rf_v2 always keeps the prefix rows and
-    the first-frame blocks. ``start_step`` and ``skip_layers`` are the accuracy
-    knobs: early denoise steps and specific DiT blocks stay dense.
+    the first-frame blocks. Select dense steps by index or by prefix and
+    suffix lengths. Skipped layers stay dense at every step.
     """
 
     sparsity: float = 0.0
@@ -121,6 +123,7 @@ class RainFusionConfig:
     skip_layers: frozenset[int] = frozenset()
     inner_precise: int | None = None
     grouped: bool = False
+    dense_steps: frozenset[int] = frozenset()
 
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
@@ -136,11 +139,14 @@ class RainFusionConfig:
         image_sparsity = float(bk.get("image_sparsity", 0.0))
         if not 0.0 <= image_sparsity <= 1.0:
             raise ValueError("RainFusion image_sparsity must be within [0, 1]")
+        start_step = bk.get("start_step", 0)
+        end_step = bk.get("end_step", 0)
         return cls(
             image_sparsity=image_sparsity,
             sparsity=float(bk.get("sparsity", 0.0)),
-            start_step=int(bk.get("start_step", 0)),
-            end_step=int(bk.get("end_step", 0)),
+            start_step=start_step,
+            end_step=end_step,
+            dense_steps=parse_dense_steps(bk.get(DENSE_STEPS_KEY), start_step, end_step),
             precision=precision,
             sparse_type=sparse_type,
             bsa_backend=backend,
@@ -166,6 +172,19 @@ class RainFusionConfig:
         if mixed and kwargs["sparse_type"] != "rf_v3":
             raise ValueError("RainFusion GQA with mix requires rf_v3")
         return replace(cls.from_backend_kwargs(kwargs), inner_precise=6 if mixed else 0, grouped=True)
+
+    def dense_indices(self, steps: int) -> frozenset[int]:
+        """Resolve the dense steps for this request's actual length."""
+        return frozenset(
+            i
+            for i in range(steps)
+            if is_dense_step(i, steps, start_step=self.start_step, end_step=self.end_step, dense_steps=self.dense_steps)
+        )
+
+    @functools.cached_property
+    def full_blocks(self) -> RainFusionConfig:
+        """Disable target and reference selection while preserving the grouped kernel and precision."""
+        return replace(self, sparsity=0.0, image_sparsity=0.0)
 
     @property
     def enabled(self) -> bool:
@@ -672,7 +691,7 @@ class RainFusionAttentionImpl(AttentionImpl):
         if self.layer_idx is not None and self.layer_idx in rf.skip_layers:
             return None
         ctx = get_forward_context() if is_forward_context_available() else None
-        if not block_sparse_step_enabled(rf.start_step, rf.end_step, ctx):
+        if not block_sparse_step_enabled(rf.start_step, rf.end_step, ctx, dense_steps=rf.dense_steps):
             return None
         return self._resolve_layout_plan(attn_metadata)
 

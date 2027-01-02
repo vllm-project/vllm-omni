@@ -128,6 +128,7 @@ def denoise(
     video_shift: float,
     audio_shift: float,
     on_step: Callable[[int], None] | None = None,
+    on_step_start: Callable[[int], None] | None = None,
     edit: LatentEdit | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Euler from noise ``video`` ``[C, T, H, W]`` / ``audio`` ``[A, 64]``.
@@ -139,6 +140,8 @@ def denoise(
     schedule = Magi2EulerSchedule.create(steps, video_shift, audio_shift, video.device)
     check_request_cancellation()
     for index in range(steps):
+        if on_step_start is not None:
+            on_step_start(index)
         video, audio = schedule.advance(velocity, index, video, audio, first_frame, edit)
         if on_step is not None:
             on_step(index)

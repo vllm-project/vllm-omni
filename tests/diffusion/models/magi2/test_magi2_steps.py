@@ -16,6 +16,7 @@ import pytest
 import torch
 from vllm.config import DeviceConfig, VllmConfig
 
+from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionConfig
 from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
 from vllm_omni.diffusion.data import DiffusionRequestAbortedError, OmniDiffusionConfig
 from vllm_omni.diffusion.models.interface import supports_step_execution
@@ -89,7 +90,19 @@ def _batch(state):
     )
 
 
-def test_video_grid_is_request_local_in_both_modes(pipeline):
+@pytest.mark.parametrize("step_mode", [False, True])
+def test_rf_and_grid_are_request_local(pipeline, monkeypatch, step_mode):
+    from vllm_omni.diffusion.models.magi2 import pipeline as base
+
+    monkeypatch.setattr(base, "_resolve_size", lambda *args: ("1:1", 32, 32))
+    pipeline._rainfusion = RainFusionConfig(
+        precision="mix",
+        sparsity=0.8,
+        inner_precise=6,
+        sparse_type="rf_v3",
+        start_step=2,
+        end_step=2,
+    )
     seen = []
 
     class Probe(torch.nn.Module):
@@ -99,18 +112,27 @@ def test_video_grid_is_request_local_in_both_modes(pipeline):
         def forward(self, x, *args, packed_metadata, video_rows):
             ctx = packed_metadata[0]
             assert np.prod(ctx.video_grid) == ctx.video_rows == video_rows
-            seen.append(ctx)
+            seen.append((ctx, ctx.dense_step))
             return x
 
     pipeline.transformer = Probe()
-    pipeline(_batch(_state()))
-    state = pipeline.prepare_encode(_state(seed=43, refs=True))
-    for _ in range(3):
-        pipeline.denoise_step(InputBatch.make_batch([state]), states=[state])
-    pipeline.post_decode(state)
-    assert len(seen) == 6
-    assert seen[0] is seen[2] and seen[3] is seen[5]
-    assert seen[0] is not seen[3]
+    previous = None
+    for seed, steps in enumerate((16, 2, 16), start=42):
+        state = _state(seed=seed, refs=steps == 2)
+        state.sampling.num_inference_steps = steps
+        if step_mode:
+            pipeline.prepare_encode(state)
+            for _ in range(steps):
+                pipeline.denoise_step(InputBatch.make_batch([state]), states=[state])
+            pipeline.post_decode(state)
+        else:
+            pipeline(_batch(state))
+        assert len(seen) == steps
+        assert [dense for _, dense in seen] == [i < 2 or i >= steps - 2 for i in range(steps)]
+        assert all(ctx is seen[0][0] for ctx, _ in seen)
+        assert seen[0][0] is not previous
+        previous = seen[0][0]
+        seen.clear()
 
 
 @pytest.mark.parametrize("image,refs", [(False, False), (True, False), (True, True)])

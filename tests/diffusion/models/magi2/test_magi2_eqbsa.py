@@ -6,6 +6,7 @@ import inspect
 import math
 import os
 from dataclasses import replace
+from functools import wraps
 
 import pytest
 import torch
@@ -124,14 +125,55 @@ def test_rf_gqa_sink_and_padding(rf, sparsity, monkeypatch):
     torch.testing.assert_close(actual[:valid].float(), expected, rtol=0.01, atol=1e-5)
 
 
+@pytest.mark.usefixtures("rf_api")
+@torch.inference_mode()
+def test_rf_selected_steps_equal_full_blocks(rf, monkeypatch):
+    group = Magi2ParallelGroup(None, 1, 0)
+    kernel = model.Magi2AttentionKernel(BaseParallel(group, group))
+    q = torch.randn(656, 8, 128).bfloat16().npu()
+    k, v = torch.randn(2, 656, 1, 128).bfloat16().npu()
+    meta = AttentionMetadata(
+        extra={
+            "magi2_sinks": torch.linspace(-4, 10, 8).npu(),
+            "magi2_valid": 653,
+            "magi2_video_grid": (5, 8, 16),
+            "magi2_video_rows": 640,
+        }
+    )
+    monkeypatch.setattr(model, "_attention_block", lambda *args: pytest.fail("unexpected attention fallback"))
+    kernel.rainfusion_config = rf
+    dense = kernel(q, k, v, meta)
+    policy = replace(rf, sparsity=0.8, start_step=2, end_step=2)
+    kernel.rainfusion_config = policy
+    calls = []
+    original = mindiesd.sparse_attention
+
+    @wraps(original)
+    def record(*args, **kwargs):
+        assert "bsa_backend" not in kwargs
+        calls.append(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mindiesd, "sparse_attention", record)
+    for index in range(16):
+        meta.extra["magi2_dense_step"] = index in policy.dense_indices(16)
+        actual = kernel(q, k, v, meta)
+        if index in (0, 1, 14, 15):
+            torch.testing.assert_close(actual, dense, rtol=0, atol=0)
+    assert len(calls) == 16
+    for index, call in enumerate(calls):
+        full = index in (0, 1, 14, 15)
+        assert call["inner_precise"] == rf.inner_precise
+        assert call["sparsity"] == (0.0 if full else 0.8)
+        assert (call["video_spans"] is None) == full
+
+
 @pytest.mark.parametrize("route", ["rf_v2", "rf_v3"])
 @pytest.mark.usefixtures("rf_api")
 @torch.inference_mode()
 def test_rainfusion_reference_layout_and_real_kv_heads(rf, route, monkeypatch):
     if route == "rf_v2" and is_a5():
         pytest.skip("RF-v2 CANN BSA requires A2/A3")
-    from functools import wraps
-
     group = Magi2ParallelGroup(None, 1, 0)
     kernel = model.Magi2AttentionKernel(BaseParallel(group, group))
     kernel.rainfusion_config = replace(rf, sparse_type=route, sparsity=0.8)
@@ -171,6 +213,10 @@ def test_rainfusion_reference_layout_and_real_kv_heads(rf, route, monkeypatch):
     assert calls[-1]["video_spans"] == [target, *videos]
     assert calls[-1]["image_spans"] == images and calls[-1]["image_sparsity"] == 0.5
     assert out.shape == q.shape and torch.isfinite(out).all() and not out[1933:].count_nonzero()
+    meta.extra["magi2_dense_step"] = True
+    kernel(q, k, v, meta)
+    assert calls[-1]["sparsity"] == 0 and calls[-1].get("video_spans") is None
+    assert "image_spans" not in calls[-1] and "image_sparsity" not in calls[-1]
 
 
 def test_rf_probe_rejects_old_and_invalid_lse(rf, monkeypatch):
