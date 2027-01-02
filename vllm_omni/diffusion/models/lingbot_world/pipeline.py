@@ -1261,7 +1261,7 @@ class LingBotWorldCausalDMDPipeline(
                 raise ValueError("tensor image values must be in [0, 1], [0, 255], or [-1, 1].")
             if minimum < -1.0 or (minimum < 0.0 and maximum > 1.0):
                 raise ValueError("tensor image values must be in [0, 1], [0, 255], or [-1, 1].")
-            if maximum > 1.0:
+            if image.dtype == torch.uint8 or maximum > 1.0:
                 image_tensor = image_tensor / 255.0
         if image_tensor.min().item() >= 0.0:
             image_tensor = image_tensor * 2.0 - 1.0

@@ -1363,6 +1363,22 @@ def test_pil_and_tensor_images_share_official_bicubic_preprocess() -> None:
     torch.testing.assert_close(tensor_condition, expected)
 
 
+@pytest.mark.parametrize("batched", [False, True])
+def test_dark_uint8_images_use_the_pil_scale_while_unit_floats_stay_normalized(batched: bool) -> None:
+    pipeline = _pipeline(_load_pipeline_module())
+    source = torch.ones(3, 16, 32, dtype=torch.uint8)
+    source[:, ::2, ::2] = 0
+    pil_image = Image.fromarray(source.permute(1, 2, 0).numpy())
+    tensor = source.unsqueeze(0) if batched else source
+
+    pil_condition = pipeline._prepare_image_tensor(pil_image, height=16, width=32)
+    byte_condition = pipeline._prepare_image_tensor(tensor, height=16, width=32)
+    float_condition = pipeline._prepare_image_tensor(tensor.float(), height=16, width=32)
+
+    torch.testing.assert_close(byte_condition, pil_condition)
+    torch.testing.assert_close(float_condition, source.unsqueeze(0).float() * 2 - 1)
+
+
 def test_path_image_decode_error_is_sanitized(monkeypatch) -> None:
     module = _load_pipeline_module()
     unsafe_path = "/private/source/customer-secret.png"
