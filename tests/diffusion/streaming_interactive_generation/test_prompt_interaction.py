@@ -106,7 +106,7 @@ def _make_diffusion_model_runner(
         kv_transfer_config=None,
         cfg_kv_collect_func=None,
     )
-    runner.vllm_config = object()
+    runner.vllm_config = None
     runner.device = torch.device("cpu")
     runner.cache_backend = None
     runner.offload_backend = None

@@ -637,6 +637,7 @@ class DiffusionWorker:
         )
         self.vllm_config = vllm_config
         current_omni_platform.init_diffusion_worker_vllm_config(vllm_config)
+        vllm_config.kernel_config.ir_op_priority.set_default()
 
         # Initialize distributed environment
         with (

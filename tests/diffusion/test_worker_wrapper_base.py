@@ -1255,7 +1255,8 @@ def test_worker_rendezvous_preserves_local_device_rank(
         monkeypatch.setenv(key, "stale")
     monkeypatch.setattr(worker_module, "current_omni_platform", platform)
     monkeypatch.setattr(worker_module, "create_diffusion_vllm_config", Mock(return_value=config))
-    monkeypatch.setattr(worker_module, "_resolve_ir_op_priority", Mock(return_value=[]))
+    priority = Mock()
+    monkeypatch.setattr(worker_module, "_resolve_ir_op_priority", Mock(return_value=priority))
     monkeypatch.setattr(worker_module, "set_forward_context", lambda **kwargs: nullcontext())
     monkeypatch.setattr(worker_module, "set_current_vllm_config", lambda config: nullcontext())
     monkeypatch.setattr(worker_module, "init_distributed_environment", rendezvous)
@@ -1270,6 +1271,7 @@ def test_worker_rendezvous_preserves_local_device_rank(
         local_rank=local_rank,
     )
     platform.get_torch_device.assert_called_once_with(local_rank)
+    priority.set_default.assert_called_once_with()
     assert os.environ["MASTER_ADDR"] == expected_addr
     assert os.environ["MASTER_PORT"] == expected_port
     assert os.environ["LOCAL_RANK"] == str(local_rank)

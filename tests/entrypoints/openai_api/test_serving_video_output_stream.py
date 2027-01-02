@@ -23,6 +23,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pytest_mock import MockerFixture
 from starlette.testclient import TestClient
 
+from tests.entrypoints.test_async_omni import get_async_omni_instance
 from tests.helpers.media import generate_synthetic_image
 from vllm_omni.entrypoints.openai import video_api_utils
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
@@ -1954,6 +1955,72 @@ async def test_disconnect_between_metadata_and_bytes_stops_writes(mocker: Mocker
         "video.chunk_metadata",
     ]
     assert aborted.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "expected_error"),
+    [(WebSocketDisconnect(code=1001), None), (RuntimeError("original failure"), "original failure")],
+    ids=["disconnect", "send_failure"],
+)
+async def test_unsent_output_closes_the_engine_iterator_and_its_reservations(
+    mocker: MockerFixture, failure, expected_error
+):
+    """An ordinary stream that ends with a chunk half sent leaves nothing behind in ``AsyncOmni``."""
+    submitted: list[str] = []
+    aborted: list[str] = []
+    sending = asyncio.Event()
+    abort_seen = asyncio.Event()
+
+    async def add_request(*, request_id, **_kwargs):
+        submitted.append(request_id)
+        omni._interaction_reservations[(request_id, "prompt-1")] = 1.0
+
+    async def abort_request(request_ids, timeout=None):
+        aborted.extend(request_ids)
+        abort_seen.set()
+        return [SimpleNamespace(request_id=request_id) for request_id in request_ids]
+
+    async def results(request_id, *_args):
+        for index in range(3):
+            output = OmniRequestOutput.from_diffusion(
+                request_id=request_id, images=[_fake_video_frames(2)], final_output_type="image", finished=False
+            )
+            output._multimodal_output = {"metadata": {"stream": {"output_chunk_index": index}}}
+            yield output
+
+    omni = get_async_omni_instance(add_request, abort_request)
+    omni._interaction_reservations = {("other-request", "prompt-1"): 1.0}
+    omni._process_orchestrator_results = results
+    rpc = mocker.patch.object(omni, "_engine_core_rpc", new=mocker.AsyncMock())
+    closed = mocker.patch.object(omni, "_record_request_failure_once")
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=omni.generate)
+    engine.abort = omni.abort
+    receive_start = ws.receive_text
+
+    async def receive_text():
+        if not ws.sent or expected_error is not None:
+            return await receive_start()
+        await sending.wait()
+        raise WebSocketDisconnect(code=1001)
+
+    async def send_bytes(_data):
+        sending.set()
+        if expected_error is None:
+            await abort_seen.wait()
+        raise failure
+
+    mocker.patch.object(ws, "receive_text", receive_text)
+    mocker.patch.object(ws, "send_bytes", send_bytes)
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    assert len(submitted) == 1 and set(aborted) == set(submitted)
+    closed.assert_any_call(submitted[0], reason="client_disconnect")
+    assert not omni.request_states
+    assert omni._interaction_reservations == {("other-request", "prompt-1"): 1.0}
+    rpc.assert_not_awaited()
+    errors = [message["message"] for message in ws.sent_json if message["type"] == "error"]
+    assert errors == ([] if expected_error is None else [expected_error])
 
 
 @pytest.mark.asyncio

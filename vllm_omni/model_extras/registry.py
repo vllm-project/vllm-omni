@@ -8,7 +8,9 @@ from typing import Any, Literal, Protocol
 
 from PIL import Image
 
+from vllm_omni.diffusion.interaction.live_input import LiveInput
 from vllm_omni.diffusion.interaction.proxy import ProxyStreamSpec
+from vllm_omni.diffusion.models.vidu_s3.live_input import vidu_s3_live_input
 from vllm_omni.model_executor.stage_input_processors.glm_image import (
     compute_max_tokens as glm_image_ar_max_tokens,
 )
@@ -329,6 +331,9 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "proxy_stream_spec_resolver": invoker_render_proxy_stream_spec,
     },
+    "ViduS3Pipeline": {
+        "live_input_resolver": vidu_s3_live_input,
+    },
     "HeliosPyramidPipeline": {
         "extra_body_params": HELIOS_EXTRA_BODY_PARAMS,
         "extra_output_params": HELIOS_EXTRA_OUTPUT_PARAMS,
@@ -568,6 +573,13 @@ def get_transformer_config_subfolder(
 def get_proxy_stream_spec_resolver(model_class_name: str | None) -> Callable[[str], ProxyStreamSpec] | None:
     spec = _get_spec(model_class_name)
     return spec.get("proxy_stream_spec_resolver") if spec else None
+
+
+def get_live_input_resolver(
+    model_class_name: str | None,
+) -> Callable[[Mapping[str, object]], type[LiveInput]] | None:
+    spec = _get_spec(model_class_name)
+    return spec.get("live_input_resolver") if spec else None
 
 
 def should_preserve_reference_image_size(
