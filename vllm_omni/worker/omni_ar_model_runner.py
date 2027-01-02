@@ -473,12 +473,12 @@ class OmniARModelRunner(OmniGPUModelRunner):
             )
         sampler_output = sampling_output.sampler_output
         num_sampled, num_rejected = sampling_output.num_sampled, sampling_output.num_rejected
-        if (
-            draft_inputs is not None
-            and isinstance(hidden_states, torch.Tensor)
-            and self._defers_postprocess_to_sample()
-        ):
-            self.model_state.run_postprocess(hidden_states, input_batch, num_rejected=num_rejected)
+        if isinstance(hidden_states, torch.Tensor) and self._defers_postprocess_to_sample():
+            self.model_state.run_postprocess(
+                hidden_states,
+                input_batch,
+                num_rejected=num_rejected if draft_inputs is not None else None,
+            )
         if sampling_output.multimodal_outputs is not None:
             multimodal_outputs = sampling_output.multimodal_outputs
         finalize_pooler_payload = None
@@ -638,7 +638,11 @@ class OmniARModelRunner(OmniGPUModelRunner):
         taker_fn = getattr(self.kv_connector, "transfer_results_taker", None)
         take_kv_transfer_results = taker_fn() if callable(taker_fn) else None
         num_computed_tokens_gpu: torch.Tensor | None = None
-        if draft_inputs is not None and not async_chunk and need_pooler:
+        if (
+            (getattr(self, "num_speculative_steps", 0) > 0 or draft_inputs is not None)
+            and not async_chunk
+            and need_pooler
+        ):
             computed_field = getattr(getattr(self, "req_states", None), "num_computed_tokens", None)
             computed_gpu = getattr(computed_field, "gpu", None)
             idx_mapping = getattr(input_batch, "idx_mapping", None)
@@ -1456,89 +1460,51 @@ def _slice_pooler_value(
     audio_deltas: bool = False,
 ) -> Any:
     """Slice a validated batch value, preserving local axes inside request lists."""
-    if isinstance(value, list) and req_index is not None:
-        # Only the outer list has a batch axis. Its items have local axes
-        # even when their lengths happen to match the token or batch count.
-        value = value[req_index]
-        req_index = None
-        request_scoped = True
-    if isinstance(value, torch.Tensor):
-        if req_index is not None and value.ndim and value.shape[0] in (total_tokens, padded_total_tokens):
-            sliced = value[start:end].contiguous()
-            return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
-        kept_tokens = max(0, end - start)
-        if (
-            request_scoped
-            and scheduled_tokens is not None
-            and kept_tokens < scheduled_tokens
-            and value.ndim
-            and value.shape[0] == scheduled_tokens
-            and (
-                field_path in _REQUEST_TOKEN_ROW_KEYS
-                or field_path.startswith(("hidden_states.layers.", "hidden_states.layer_"))
-                or (field_path == "meta.codec_frame_valid" and value.ndim == 1)
-                or (field_path == "codes.audio" and audio_deltas)
-            )
-        ):
-            value = value[:kept_tokens]
-        if owned_snapshot and req_index is None:
-            return owned_tensors.claim(value) if owned_tensors is not None else value
-        return value.clone()
-    if isinstance(value, dict):
-        return {
-            key: _slice_pooler_value(
-                item,
-                req_index=req_index,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-                scheduled_tokens=scheduled_tokens,
-                request_scoped=request_scoped,
-                audio_deltas=audio_deltas,
-                field_path=f"{field_path}.{key}" if field_path else str(key),
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            _slice_pooler_value(
-                item,
-                req_index=None,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-                scheduled_tokens=scheduled_tokens,
-                request_scoped=request_scoped,
-                audio_deltas=audio_deltas,
-                field_path=field_path,
-            )
-            for item in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            _slice_pooler_value(
-                item,
-                req_index=req_index,
-                start=start,
-                end=end,
-                total_tokens=total_tokens,
-                padded_total_tokens=padded_total_tokens,
-                owned_snapshot=owned_snapshot,
-                owned_tensors=owned_tensors,
-                scheduled_tokens=scheduled_tokens,
-                request_scoped=request_scoped,
-                audio_deltas=audio_deltas,
-                field_path=field_path,
-            )
-            for item in value
-        )
-    return value
+    kept_tokens = max(0, end - start)
+
+    def _slice(cur: Any, *, cur_req_index: int | None, scoped: bool, path: str) -> Any:
+        if isinstance(cur, list) and cur_req_index is not None:
+            cur = cur[cur_req_index]
+            cur_req_index = None
+            scoped = True
+        if isinstance(cur, torch.Tensor):
+            if cur_req_index is not None and cur.ndim and cur.shape[0] in (total_tokens, padded_total_tokens):
+                sliced = cur[start:end].contiguous()
+                return owned_tensors.claim(sliced) if owned_tensors is not None else sliced
+            if (
+                scoped
+                and scheduled_tokens is not None
+                and kept_tokens < scheduled_tokens
+                and cur.ndim
+                and cur.shape[0] == scheduled_tokens
+                and (
+                    path in _REQUEST_TOKEN_ROW_KEYS
+                    or path.startswith(("hidden_states.layers.", "hidden_states.layer_"))
+                    or (path == "meta.codec_frame_valid" and cur.ndim == 1)
+                    or (path == "codes.audio" and audio_deltas)
+                )
+            ):
+                cur = cur[:kept_tokens]
+            if owned_snapshot and cur_req_index is None:
+                return owned_tensors.claim(cur) if owned_tensors is not None else cur
+            return cur.clone()
+        if isinstance(cur, dict):
+            return {
+                key: _slice(
+                    item,
+                    cur_req_index=cur_req_index,
+                    scoped=scoped,
+                    path=f"{path}.{key}" if path else str(key),
+                )
+                for key, item in cur.items()
+            }
+        if isinstance(cur, list):
+            return [_slice(item, cur_req_index=None, scoped=scoped, path=path) for item in cur]
+        if isinstance(cur, tuple):
+            return tuple(_slice(item, cur_req_index=cur_req_index, scoped=scoped, path=path) for item in cur)
+        return cur
+
+    return _slice(value, cur_req_index=req_index, scoped=request_scoped, path=field_path)
 
 
 def _merge_hidden_state_payloads(model_runner_output: Any, payloads: dict[str, torch.Tensor]) -> None:

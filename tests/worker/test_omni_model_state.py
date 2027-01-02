@@ -6,7 +6,6 @@ graph/eager paths with per-request seed independence, async snapshot ownership."
 from collections import namedtuple
 from contextlib import nullcontext
 from dataclasses import replace
-from functools import partial, wraps
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -2209,11 +2208,18 @@ def test_run_postprocess_excludes_rejected_draft_rows(batched: bool, use_gpu_qsl
         torch.testing.assert_close(seen_slices[1], hidden[5:7])
         torch.testing.assert_close(seen_slices[2], hidden[9:10])
 
+    empty_batch = _DummyInputBatch([], req_ids=[])
+    empty_batch.num_scheduled_tokens = []
+    empty_batch.query_start_loc_np = np.array([0], dtype=np.int32)
+    assert state._request_token_spans(empty_batch) == []
+    state.run_postprocess(hidden[:0], empty_batch)
+
 
 @pytest.mark.cpu
-def test_compacted_speculative_decode_skips_span_read_when_hook_ignores_spans(mocker) -> None:
+def test_compacted_speculative_decode_skips_span_read_when_model_opts_out(mocker) -> None:
     from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import CosyVoice3Model
 
+    assert CosyVoice3Model.requires_request_token_spans is False
     state = _make_state(max_num_reqs=2, have_multimodal_outputs=True)
     _fill_buffers(state, "r0", "r1")
     cosy = object.__new__(CosyVoice3Model)
@@ -2254,25 +2260,6 @@ def test_compacted_speculative_decode_skips_span_read_when_hook_ignores_spans(mo
     state.postprocess_model_output(hidden, batch, SimpleNamespace())
     span_spy.assert_called_once_with(batch)
     assert observed_spans == [[(0, 1), (1, 4)]]
-
-    def _consume_dict(h: torch.Tensor, kw: dict[str, object]) -> OmniOutput:
-        spans = kw["request_token_spans"]
-        assert isinstance(spans, list)
-        observed_spans.append(spans)
-        return OmniOutput(text_hidden_states=h, multimodal_outputs={})
-
-    @wraps(cosy.make_omni_output)
-    def _delegating_consumer(h: torch.Tensor, **kwargs: object) -> OmniOutput:
-        return _consume_dict(h, kwargs)
-
-    state.model = SimpleNamespace(
-        make_omni_output=partial(_delegating_consumer, request_token_spans=None),
-        requires_request_sample_eligibility=False,
-        postprocess_requires_multimodal_outputs=False,
-    )
-    state.postprocess_model_output(hidden, batch, SimpleNamespace())
-    assert span_spy.call_count == 2
-    assert observed_spans == [[(0, 1), (1, 4)], [(0, 1), (1, 4)]]
 
 
 @pytest.mark.parametrize("mrope_inputs", [False, True])

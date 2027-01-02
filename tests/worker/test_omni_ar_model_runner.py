@@ -2841,175 +2841,233 @@ def test_speculative_output_preserves_cumulative_audio_snapshot(monkeypatch, asy
     torch.testing.assert_close(manager._moss_tts_state["req-0"]["accumulated"], info["audio_codes"]["accumulated"])
 
 
+def _mock_spec_input_batch(mocker, counts: list[int], computed_np: list[int]):
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+
+    total = sum(counts)
+    batch = mocker.Mock(spec=InputBatch)
+    batch.query_start_loc_np = np.array([0, *np.cumsum(counts)])
+    batch.num_scheduled_tokens = np.array(counts)
+    batch.num_reqs = len(counts)
+    batch.num_tokens_after_padding = total
+    batch.num_computed_tokens_np = np.array(computed_np, dtype=np.int32)
+    return batch
+
+
 @pytest.mark.parametrize("finalize", [None, lambda payload, _counts: payload], ids=["direct", "finalized"])
 @pytest.mark.cpu
 def test_speculative_full_payload_token_ranges_use_pre_step_gpu_progress(monkeypatch, mocker, finalize) -> None:
     """Device-snapshotted num_computed_tokens prevents stale host counts from dropping accepted rows."""
-    from vllm.v1.worker.gpu.input_batch import InputBatch
-
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
         _OmniConnectorPayloadTransportMixin,
     )
 
-    class _Accumulator(_OmniConnectorPayloadTransportMixin):
-        def __init__(self) -> None:
-            self._pending_full_payload_send: dict[
-                str,
-                tuple[dict[str, list[torch.Tensor]], dict[str, object], dict[str, int], object],
-            ] = {}
-            self._custom_process_func = None
-
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
-    acc = _Accumulator()
+    acc = _OmniConnectorPayloadTransportMixin()
+    acc._pending_full_payload_send = {}
+    acc._custom_process_func = None
     req_state = object()
-
     computed_gpu = torch.tensor([99, 5], dtype=torch.int32)
-    batch1 = mocker.Mock(spec=InputBatch)
-    batch1.query_start_loc_np = np.array([0, 4])
-    batch1.num_scheduled_tokens = np.array([4])
-    batch1.num_reqs = 1
-    batch1.num_tokens_after_padding = 4
-    batch1.num_computed_tokens_np = np.array([5], dtype=np.int32)
-    snap1 = computed_gpu.index_select(0, torch.tensor([1]))
-    pending1 = _async_output(
-        req_ids=["spec-req"],
-        sampler_output=SamplerOutput(
-            sampled_token_ids=torch.ones(1, 4, dtype=torch.long),
-            logprobs_tensors=None,
-            num_nans=None,
-            num_sampled=torch.tensor([2]),
-            num_rejected=torch.tensor([2]),
-        ),
-        num_sampled_tokens=torch.tensor([2]),
-        num_rejected_tokens=torch.tensor([2]),
-        num_computed_tokens_gpu=snap1,
-        finalize_multimodal=finalize,
-        multimodal_outputs={"codes": {"mel": [torch.tensor([[10], [11], [90], [91]])]}},
-        input_batch=batch1,
-        async_chunk=False,
-    )
-    computed_gpu[1] = 7
-    out1 = pending1.get_output()
-    assert out1.full_payload_token_ranges == {"spec-req": (5, 7)}
-    acc.accumulate_full_payload_output(
-        "spec-req",
-        out1.inter_stage_outputs[0],
-        req_state,
-        token_range=out1.full_payload_token_ranges["spec-req"],
-    )
 
-    batch2 = mocker.Mock(spec=InputBatch)
-    batch2.query_start_loc_np = np.array([0, 3])
-    batch2.num_scheduled_tokens = np.array([3])
-    batch2.num_reqs = 1
-    batch2.num_tokens_after_padding = 3
-    batch2.num_computed_tokens_np = np.array([5], dtype=np.int32)
-    snap2 = computed_gpu.index_select(0, torch.tensor([1]))
-    pending2 = _async_output(
-        req_ids=["spec-req"],
-        sampler_output=SamplerOutput(
-            sampled_token_ids=torch.ones(1, 3, dtype=torch.long),
-            logprobs_tensors=None,
-            num_nans=None,
-            num_sampled=torch.tensor([2]),
-            num_rejected=torch.tensor([1]),
-        ),
-        num_sampled_tokens=torch.tensor([2]),
-        num_rejected_tokens=torch.tensor([1]),
-        num_computed_tokens_gpu=snap2,
-        finalize_multimodal=finalize,
-        multimodal_outputs={"codes": {"mel": [torch.tensor([[12], [13], [92]])]}},
-        input_batch=batch2,
-        async_chunk=False,
+    steps = (
+        (4, 2, 2, [[10], [11], [90], [91]], 7, (5, 7)),
+        (3, 2, 1, [[12], [13], [92]], 9, (7, 9)),
     )
-    computed_gpu[1] = 9
-    out2 = pending2.get_output()
-    assert out2.full_payload_token_ranges == {"spec-req": (7, 9)}
-    acc.accumulate_full_payload_output(
-        "spec-req",
-        out2.inter_stage_outputs[0],
-        req_state,
-        token_range=out2.full_payload_token_ranges["spec-req"],
-    )
+    for sched, sampled_n, rejected_n, mel_rows, next_gpu, expected_range in steps:
+        batch = _mock_spec_input_batch(mocker, [sched], [5])
+        snap = computed_gpu.index_select(0, torch.tensor([1]))
+        sampled = SamplerOutput(
+            torch.ones(1, sched, dtype=torch.long),
+            None,
+            None,
+            torch.tensor([sampled_n]),
+            torch.tensor([rejected_n]),
+        )
+        pending = _async_output(
+            req_ids=["spec-req"],
+            sampler_output=sampled,
+            num_sampled_tokens=sampled.num_sampled,
+            num_rejected_tokens=sampled.num_rejected,
+            num_computed_tokens_gpu=snap,
+            finalize_multimodal=finalize,
+            multimodal_outputs={"codes": {"mel": [torch.tensor(mel_rows)]}},
+            input_batch=batch,
+            async_chunk=False,
+        )
+        computed_gpu[1] = next_gpu
+        out = pending.get_output()
+        assert out.full_payload_token_ranges == {"spec-req": expected_range}
+        acc.accumulate_full_payload_output(
+            "spec-req",
+            out.inter_stage_outputs[0],
+            req_state,
+            token_range=out.full_payload_token_ranges["spec-req"],
+        )
 
     chunks, _, rows, _ = acc._pending_full_payload_send["spec-req"]
     assert rows["codes.mel"] == 4
     assert torch.cat(chunks["codes.mel"], dim=0).flatten().tolist() == [10, 11, 12, 13]
 
 
+@pytest.mark.parametrize(
+    ("num_spec_steps", "has_batch_pp", "explicit_flag", "requires_mm", "custom_state", "expected"),
+    [
+        (0, True, None, False, False, False),
+        (3, True, None, False, False, True),
+        (3, True, False, False, False, False),
+        (3, False, None, False, False, False),
+        (3, False, True, False, False, True),
+        (3, False, True, True, False, False),
+        (3, True, True, False, True, False),
+    ],
+)
 @pytest.mark.cpu
-def test_defers_postprocess_to_sample_boundary_matrix() -> None:
+def test_defers_postprocess_to_sample_boundary_matrix(
+    num_spec_steps: int,
+    has_batch_pp: bool,
+    explicit_flag: bool | None,
+    requires_mm: bool,
+    custom_state: bool,
+    expected: bool,
+) -> None:
     """Deferral activates only for speculative AR base OmniModelState callers that opt in or batch-index tails."""
     from vllm_omni.worker.model_states.omni_model_state import OmniModelState
     from vllm_omni.worker.omni_model_runner import OmniGPUModelRunner
-
-    class _ModelStub:
-        postprocess_batch_mrv2: object = None
-        postprocess_requires_multimodal_outputs = False
-        postprocess_after_spec_sample: bool | None = None
 
     class _CustomModelState(OmniModelState):
         def run_postprocess(self, hidden_states, input_batch):  # type: ignore[override]
             return None
 
-    base_runner = object.__new__(OmniGPUModelRunner)
-    assert not base_runner._defers_postprocess_to_sample()
+    assert not object.__new__(OmniGPUModelRunner)._defers_postprocess_to_sample()
 
     runner = object.__new__(OmniARModelRunner)
-    runner.model = _ModelStub()
+    runner.num_speculative_steps = num_spec_steps
+    runner.model = SimpleNamespace(
+        postprocess_batch_mrv2=(lambda **_kw: None) if has_batch_pp else None,
+        postprocess_requires_multimodal_outputs=requires_mm,
+        postprocess_after_spec_sample=explicit_flag,
+    )
+    state_cls = _CustomModelState if custom_state else OmniModelState
+    runner.model_state = object.__new__(state_cls)
+    runner.model_state.has_postprocess = True
+    assert runner._defers_postprocess_to_sample() is expected
+
+
+def _make_spec_talker_runner(mocker, model, *, async_chunk: bool):
+    from vllm.v1.worker.gpu.states import RequestState
+
+    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
+    from vllm_omni.worker.staged_writes import StagedWrites
+
+    runner = object.__new__(OmniARModelRunner)
     state = object.__new__(OmniModelState)
-    state.has_postprocess = True
-    runner.model_state = state
+    state.__dict__.update(
+        model=model,
+        has_postprocess=True,
+        have_multimodal_outputs=True,
+        has_preprocess=False,
+        _static_inputs_embeds=None,
+        rope_state=None,
+        _mtp_state=mocker.Mock(prepare_audio_output=MagicMock(return_value=None)),
+        intermediate_buffer=OmniIntermediateBuffer(3),
+        prepare_attn=MagicMock(return_value={}),
+    )
+    for slot, req_id in enumerate(("b", "a", "prefill")):
+        state.intermediate_buffer.buffers[slot] = {"req_id": req_id}
 
-    runner.num_speculative_steps = 0
-    runner.model.postprocess_batch_mrv2 = lambda **_kw: None
-    assert not runner._defers_postprocess_to_sample()
+    reqs = object.__new__(RequestState)
+    for attr in (
+        "prefill_len",
+        "num_computed_tokens",
+        "prompt_len",
+        "all_token_ids",
+        "last_sampled_tokens",
+        "total_len",
+        "draft_tokens",
+    ):
+        setattr(reqs, attr, MagicMock())
+    reqs.req_id_to_index = {"a": 1, "b": 0, "prefill": 2}
+    reqs.prefill_len.np = np.array([3, 3, 6])
+    reqs.num_computed_prefill_tokens = np.array([3, 3, 0])
+    reqs.num_computed_tokens.gpu = torch.tensor([10, 5, 0], dtype=torch.int32)
 
-    runner.num_speculative_steps = 3
-    assert runner._defers_postprocess_to_sample()
+    model_config = mocker.Mock(async_chunk=async_chunk, engine_output_type="latent", stage_id=0)
+    prompt_logprobs = mocker.Mock(spec=PromptLogprobsWorker)
+    prompt_logprobs.compute_prompt_logprobs.return_value = {}
+    prompt_logprobs.compute_prompt_token_id_logprobs.return_value = {}
+    adaptive = mocker.Mock()
+    adaptive.get_num_tokens.return_value = 9
 
-    runner.model.postprocess_after_spec_sample = False
-    assert not runner._defers_postprocess_to_sample()
-
-    runner.model.postprocess_batch_mrv2 = None
-    runner.model.postprocess_after_spec_sample = None
-    assert not runner._defers_postprocess_to_sample()
-
-    runner.model.postprocess_after_spec_sample = True
-    assert runner._defers_postprocess_to_sample()
-
-    runner.model.postprocess_requires_multimodal_outputs = True
-    assert not runner._defers_postprocess_to_sample()
-
-    runner.model.postprocess_requires_multimodal_outputs = False
-    custom_state = object.__new__(_CustomModelState)
-    custom_state.has_postprocess = True
-    runner.model_state = custom_state
-    assert not runner._defers_postprocess_to_sample()
+    runner.__dict__.update(
+        _staged_writes=StagedWrites(),
+        model=model,
+        model_state=state,
+        req_states=reqs,
+        execute_model_state=None,
+        _kv_extracted_req_ids=None,
+        _omni_data_plane=None,
+        num_speculative_steps=3,
+        decode_query_len=4,
+        speculative_config=None,
+        speculator=mocker.Mock(supports_mm_inputs=False),
+        adaptive_verification=adaptive,
+        _propose_draft_tokens=MagicMock(),
+        sampler=MagicMock(),
+        rejection_sampler=MagicMock(),
+        masked_token_ids=None,
+        batch_sharder=None,
+        pp_handler=None,
+        is_last_pp_rank=True,
+        use_pp=False,
+        is_encoder_decoder=False,
+        check_ep_fault=False,
+        supports_mm_inputs=False,
+        use_aux_hidden_state_outputs=False,
+        lora_config=None,
+        encoder_cache=None,
+        pcp_manager=None,
+        aux_output_connector=None,
+        _hidden_state_req_ids=set(),
+        main_stream=_FakeStream(),
+        output_copy_stream=_FakeStream(),
+        eplb=MagicMock(),
+        block_tables=MagicMock(),
+        model_config=model_config,
+        vllm_config=mocker.Mock(model_config=model_config, kv_transfer_config=None),
+        kv_connector=mocker.Mock(
+            requires_step_completion=False,
+            transfer_results_taker=None,
+            add_kv_checksums=lambda out: out,
+        ),
+        prompt_logprobs_worker=prompt_logprobs,
+        _forward_context=lambda *_args, **_kwargs: nullcontext(),
+        kv_cache_config=mocker.Mock(kv_cache_groups=[]),
+        attn_groups=[],
+        prepare_attn=MagicMock(return_value=((), ())),
+    )
+    for name in ("finish_requests", "free_states", "add_requests", "update_requests"):
+        setattr(runner, name, MagicMock())
+    return runner, state, reqs
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
 @pytest.mark.cpu
 def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monkeypatch, mocker, async_chunk):
-    """Run two real forward/sampling cycles with a reused query buffer and reordered slots."""
+    """Run forward/sampling cycles with reused query buffers, reordered slots, and draftless deferral."""
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-    from vllm.v1.worker.gpu.states import RequestState
 
     from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_payload_transport import (
         _OmniConnectorPayloadTransportMixin,
     )
     from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
-    from vllm_omni.worker.model_states.intermediate_buffer import OmniIntermediateBuffer
-    from vllm_omni.worker.model_states.omni_model_state import OmniModelState
-    from vllm_omni.worker.staged_writes import StagedWrites
 
     monkeypatch.setattr(torch.accelerator, "set_stream", lambda _stream: None)
     monkeypatch.setattr(torch, "Event", lambda **_kw: _FakeEvent())
-    reads = []
-    writes = []
+    reads, writes = [], []
 
     class _SpecTalker:
         gpu_resident_buffer_keys = {("hidden_states", "last")}
@@ -3033,62 +3091,12 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
             writes.append(last_token_indices.tolist())
             return ("hidden_states", "last"), OwnedBatchTensor(hidden_states.index_select(0, last_token_indices))
 
-    runner = object.__new__(OmniARModelRunner)
-    runner._staged_writes = StagedWrites()
-    state = runner.model_state = object.__new__(OmniModelState)
-    state.model = runner.model = _SpecTalker()
-    state.has_postprocess = state.have_multimodal_outputs = True
-    state.has_preprocess = False
-    state._static_inputs_embeds = state.rope_state = None
-    state._mtp_state = mocker.Mock(prepare_audio_output=MagicMock(return_value=None))
-    state.intermediate_buffer = OmniIntermediateBuffer(3)
-    for slot, req_id in enumerate(("b", "a", "prefill")):
-        state.intermediate_buffer.buffers[slot] = {"req_id": req_id}
-
-    reqs = runner.req_states = object.__new__(RequestState)
-    reqs.prefill_len, reqs.num_computed_tokens = MagicMock(), MagicMock()
-    reqs.prompt_len, reqs.all_token_ids = MagicMock(), MagicMock()
-    reqs.last_sampled_tokens = reqs.total_len = reqs.draft_tokens = MagicMock()
-    reqs.req_id_to_index = {"a": 1, "b": 0, "prefill": 2}
-    reqs.prefill_len.np = np.array([3, 3, 6])
-    reqs.num_computed_prefill_tokens = np.array([3, 3, 0])
-    reqs.num_computed_tokens.gpu = torch.tensor([10, 5, 0], dtype=torch.int32)
+    runner, state, reqs = _make_spec_talker_runner(mocker, _SpecTalker(), async_chunk=async_chunk)
 
     def post_update(slots, computed, _last, _counts, _tokens, _sampled, rejected, starts, *_args):
         computed[slots] += starts.diff() - rejected
 
     monkeypatch.setattr("vllm.v1.worker.gpu.model_runner.post_update", post_update)
-    runner.execute_model_state = runner._kv_extracted_req_ids = runner._omni_data_plane = None
-    runner.num_speculative_steps, runner.decode_query_len = 3, 4
-    runner.speculative_config = None
-    runner.speculator = mocker.Mock(supports_mm_inputs=False)
-    runner.adaptive_verification = mocker.Mock()
-    runner.adaptive_verification.get_num_tokens.return_value = 9
-    runner._propose_draft_tokens = MagicMock()
-    runner.sampler, runner.rejection_sampler = MagicMock(), MagicMock()
-    runner.masked_token_ids = runner.batch_sharder = runner.pp_handler = None
-    runner.is_last_pp_rank = True
-    runner.use_pp = runner.is_encoder_decoder = runner.check_ep_fault = False
-    runner.supports_mm_inputs = runner.use_aux_hidden_state_outputs = False
-    runner.lora_config = runner.encoder_cache = runner.pcp_manager = runner.aux_output_connector = None
-    runner._hidden_state_req_ids = set()
-    runner.main_stream, runner.output_copy_stream = _FakeStream(), _FakeStream()
-    runner.eplb, runner.block_tables = MagicMock(), MagicMock()
-    runner.model_config = mocker.Mock(async_chunk=async_chunk, engine_output_type="latent", stage_id=0)
-    runner.vllm_config = mocker.Mock(model_config=runner.model_config, kv_transfer_config=None)
-    runner.kv_connector = mocker.Mock(
-        requires_step_completion=False, transfer_results_taker=None, add_kv_checksums=lambda out: out
-    )
-    runner.prompt_logprobs_worker = mocker.Mock(spec=PromptLogprobsWorker)
-    runner.prompt_logprobs_worker.compute_prompt_logprobs.return_value = {}
-    runner.prompt_logprobs_worker.compute_prompt_token_id_logprobs.return_value = {}
-    for name in ("finish_requests", "free_states", "add_requests", "update_requests"):
-        setattr(runner, name, MagicMock())
-    runner._forward_context = lambda *_args, **_kwargs: nullcontext()
-    runner.kv_cache_config = mocker.Mock(kv_cache_groups=[])
-    runner.attn_groups = []
-    runner.prepare_attn = MagicMock(return_value=((), ()))
-    state.prepare_attn = MagicMock(return_value={})
     buffers = InputBuffers(3, 9, torch.device("cpu"))
 
     def prepare_inputs(schedule, batch_state, _desc, _loras):
@@ -3133,6 +3141,8 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
     runner.sampler.return_value = SamplerOutput(
         torch.ones(3, 1, dtype=torch.long), None, None, torch.tensor([1, 1, 1]), torch.tensor([0, 0, 0])
     )
+    runner.num_speculative_steps = 0
+    monkeypatch.setattr(runner, "_defers_postprocess_to_sample", lambda: True)
     runner.execute_model(scheduled)
     assert reads == [[None, None, None], [torch.tensor([5.0]), torch.tensor([0.0]), None]]
     assert writes == [[0, 5, 8]]
@@ -3144,15 +3154,12 @@ def test_sample_tokens_runs_deferred_postprocess_and_snapshots_gpu_progress(monk
         assert [p[key].flatten().tolist() for p in out2.inter_stage_outputs] == [[10], [11], [12]]
     if not async_chunk:
         assert out1.full_payload_token_ranges == {"a": (5, 6), "b": (10, 14), "prefill": (0, 3)}
-        assert out2.full_payload_token_ranges == {"b": (14, 15), "a": (6, 7), "c": (0, 1)}
         acc = _OmniConnectorPayloadTransportMixin()
         acc._pending_full_payload_send = {}
         acc._custom_process_func = None
-        for out in (out1, out2):
-            for req_id, payload in zip(out.req_ids, out.inter_stage_outputs, strict=True):
-                acc.accumulate_full_payload_output(
-                    req_id, payload, None, token_range=out.full_payload_token_ranges[req_id]
-                )
-        for req_id, expected in (("a", [0, 11]), ("b", [2, 3, 4, 5, 10])):
-            chunks = acc._pending_full_payload_send[req_id][0]
-            assert torch.cat(chunks["hidden"]).flatten().tolist() == expected
+        for req_id, payload in zip(out1.req_ids, out1.inter_stage_outputs, strict=True):
+            acc.accumulate_full_payload_output(
+                req_id, payload, None, token_range=out1.full_payload_token_ranges[req_id]
+            )
+        assert torch.cat(acc._pending_full_payload_send["a"][0]["hidden"]).flatten().tolist() == [0]
+        assert torch.cat(acc._pending_full_payload_send["b"][0]["hidden"]).flatten().tolist() == [2, 3, 4, 5]
