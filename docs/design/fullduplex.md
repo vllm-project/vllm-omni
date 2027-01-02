@@ -1215,7 +1215,8 @@ vllm_omni/
 │   │   ├── session.py               session-object readers; RealtimeInputDefaults (append defaults)
 │   │   ├── items.py                 conversation item shape, truncation, transcripts, camera frames
 │   │   ├── audio_input.py           decode_audio_append -> RealtimeAudioAppend; client speech hints
-│   │   ├── audio.py                 PCM / G.711 / WAV decode, resample, re-encode
+│   │   ├── audio.py                 PCM / G.711 / WAV decode, resample, re-encode;
+│   │   │                            PCM16InputStream (resampling state between appends)
 │   │   ├── errors.py                RealtimeProtocolError (the envelope's exception type)
 │   │   └── capabilities.py          RealtimeProtocolCapabilities: what one consumer can serve
 │   └── duplex/                      Tier 2 + Tier 3, and the one door a duplex consumer uses
@@ -1479,7 +1480,50 @@ for queue updates and the final validity check before delivery.
   the task awaits `_offload(decode/resample/VAD)` on a dedicated
   `ThreadPoolExecutor` owned by the manager, then `plugin.plan_append`, then
   `stage_port.submit`. The worker returns to the mailbox immediately, so a
-  later `CancelResponse` is not blocked behind an in-flight append.
+  later `CancelResponse` is not blocked behind an in-flight append. Only up to
+  200 ms of audio from a front end is resampled on the loop, because the thread
+  hop costs about as much as that work. The thread resamples with a copy of the
+  session's stream, because an append task can reset the stream meanwhile.
+- **The input a session accepts is one audio stream.** The front end unpacks
+  PCM16 and G.711 appends and leaves any rate other than 16 kHz to the runner,
+  which resamples them with one `PCM16InputStream`. Its filter state carries
+  over between appends, so append edges add no distortion and uneven appends
+  add no samples. It starts with the filter's look-ahead as silence. Each
+  append therefore still completes its units at once, with the audio at most
+  1.25 ms late.
+    - The state moves on when the input buffer takes an append. It also moves
+      on when the session hears an append but does not buffer it, such as
+      silence, or speech over a reply that is to be ignored: the microphone
+      goes on, and so does turn detection. An append that the front end, the
+      admission check or the runner refuses leaves no trace: the next one
+      continues the last accepted one. One refused only in part ends the
+      stream.
+    - A client commit that leaves the buffer empty starts a new stream. So does
+      whatever discards the buffered input: a clear, `input.cancel`, a barge-in
+      that drops the input, and a sound too short for a turn that is committed
+      during a reply or still buffered when the reply ends. An interruption
+      that keeps the input keeps the stream, and so does any other server VAD
+      commit, because the microphone goes on.
+    - A change of sample rate, an append in `pcm_f32le`, audio inside a
+      conversation item (a complete clip, converted on its own) and the first
+      append after a resume start a new stream too.
+    - A new stream drops the last 1.25 ms or less of the old one. Draining it
+      at a commit would add up to 20 samples, which opens another padded unit
+      when the audio ends on a unit boundary.
+    - A weight update can refuse a unit after the buffer took it. That starts a
+      new stream unless later audio already waits in the buffer or as a unit of
+      its own. If an append is being handled at that moment, the new stream
+      starts with it. Audio behind the refused unit was resampled as its
+      continuation and stays as it is.
+    - Admission charges an append the front end left unresampled at its size
+      in the queue or once decoded to 16 kHz, whichever is larger
+      (`AppendAudio.pending_bytes`), so both stay within the session's input
+      limit. Above 32 kHz the queued size is the larger one.
+    - The runner also decides whether such an append is speech, because the
+      loudness check needs the resampled audio. It skips the part that can
+      still hold the end of the append before it (`carried_samples`), so
+      silence after speech is not taken for speech. An append no longer than
+      that part, at most 2.5 ms, is judged whole.
 - **Re-validation after every `await`.** A tracked task captures `(epoch,
   turn_id)` when it starts and re-checks them before the stage submit and
   before committing ledgers; a task that finds the epoch advanced rolls back

@@ -22,6 +22,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
+from vllm_omni.protocol.duplex import PCM16InputStream
+
 if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
@@ -76,6 +78,9 @@ class DuplexRunState:
 
     Every field here is written by one component and read by another; that is
     the criterion for being in this object rather than private to a component.
+
+    ``input_stream`` resamples the audio that goes into the model's input
+    buffer. Whoever discards audio from that buffer resets it.
     """
 
     #: An irreversible close has begun: commands and control ops are refused.
@@ -111,6 +116,7 @@ class DuplexRunState:
     fast_path_config_generation: int | None = None
     #: Client frames dropped because the model was on the fast path.
     fast_path_dropped_frames: int = 0
+    input_stream: PCM16InputStream = field(default_factory=PCM16InputStream)
     submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
     submitted_unit_ledger_generation: int = 0
 
