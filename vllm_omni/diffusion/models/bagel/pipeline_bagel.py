@@ -546,10 +546,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
     @torch.inference_mode()
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         if len(req.prompts) > 1:
-            logger.warning(
-                """This model only supports a single prompt, not a batched request.""",
-                """Taking only the first image for now.""",
-            )
+            logger.warning("This pipeline supports a single prompt per request batch.")
         return self._forward_single(req.prompts[0], req.sampling_params)
 
     @torch.inference_mode()
