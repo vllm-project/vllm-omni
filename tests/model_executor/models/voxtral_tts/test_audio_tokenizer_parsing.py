@@ -256,3 +256,40 @@ def test_batch_decode_matches_decoder_dtype(
         assert waveform.dtype == torch.float32
         assert waveform.device.type == "cpu"
         torch.testing.assert_close(waveform, reference, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param("mps", marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS unavailable")),
+    ],
+)
+def test_attention_accepts_head_major_sdpa_output(device: str, monkeypatch: pytest.MonkeyPatch):
+    """The SDPA fallback must work when SDPA returns a (B, H, S, D)-contiguous output, as MPS does."""
+    _voxtral_tts_parsers()
+
+    from vllm_omni.model_executor.models.voxtral_tts import voxtral_tts_audio_tokenizer as module
+
+    # Take the SDPA fallback even on machines with flash_attn installed.
+    monkeypatch.setattr(module, "HAS_FLASH_ATTN", False)
+    tokenizer_args = module.AudioTokenizerArgs(dim=32, head_dim=8, n_heads=4, n_kv_heads=4, qk_norm=False)
+    attention = module.Attention(tokenizer_args, layer_id=0).eval().to(device="cpu")
+    x = torch.randn(1, 6, tokenizer_args.dim, device="cpu")
+
+    with torch.inference_mode():
+        expected = attention(x)
+
+    if device == "cpu":
+        real_sdpa = module.F.scaled_dot_product_attention
+
+        def head_major_sdpa(*sdpa_args, **sdpa_kwargs):
+            return real_sdpa(*sdpa_args, **sdpa_kwargs).contiguous()
+
+        # Imitate MPS behavior of returning output with memory layout (B, H, S, D).
+        monkeypatch.setattr(module.F, "scaled_dot_product_attention", head_major_sdpa)
+
+    with torch.inference_mode():
+        out = attention.to(device)(x.to(device))
+
+    torch.testing.assert_close(out.cpu(), expected, rtol=1e-4, atol=1e-4)
